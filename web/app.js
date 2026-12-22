@@ -18,6 +18,8 @@ async function loadMarket(symbol, limit = 1000) {
 const storageKey = "white-analysis.paper.btcusdt.1h.v1";
 const priceFormat = new Intl.NumberFormat("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const decimal = (value, digits) => value.toLocaleString("tr-TR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const marketPriceDigits = value => value >= 1 || value <= 0 ? 2 : Math.min(14, Math.max(4, 2 - Math.floor(Math.log10(value))));
+const formatMarketPrice = value => decimal(value, marketPriceDigits(value));
 const fullDate = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const date = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 const sides = { BUY: "Alış", SELL: "Satış" };
@@ -50,7 +52,7 @@ function plot(canvas, points, series) {
   const bottom = height - 27;
   const top = 14;
   const left = 5;
-  const right = width - 71;
+  const right = width - (max < 0.1 ? 111 : 71);
   const x = i => points.length === 1 ? (left + right) / 2 :
     left + (right - left) * i / (points.length - 1);
   const y = value => bottom - (bottom - top) * (value - min + pad) / (max - min + 2 * pad);
@@ -62,7 +64,7 @@ function plot(canvas, points, series) {
     ctx.strokeStyle = "#e4edeb";
     ctx.beginPath(); ctx.moveTo(left, heightAtLevel); ctx.lineTo(right, heightAtLevel); ctx.stroke();
     ctx.fillStyle = "#52686d";
-    ctx.fillText(decimal(level, max > 1000 ? 0 : 2), right + 9, heightAtLevel);
+    ctx.fillText(decimal(level, max > 1000 ? 0 : marketPriceDigits(max)), right + 9, heightAtLevel);
   }
   for (const line of series) {
     ctx.strokeStyle = line.color;
@@ -128,9 +130,13 @@ function render(candles, result) {
   metric("change", (change > 0 ? "+" : "") + priceFormat.format(change), "USDT");
   byId("change").className = "value " + (change < 0 ? "negative" : change > 0 ? "positive" : "");
   metric("cash", priceFormat.format(state.cash), "USDT");
-  metric("quantity", decimal(state.quantity, 8), "BTC");
+  const asset = (mode === "demo" ? "BTCUSDT" : symbol).slice(0, -4);
+  metric("quantity", decimal(state.quantity, 8), asset);
+  byId("quantity-label").textContent = asset + " pozisyonu";
+  byId("trade-size-label").textContent = "Miktar · " + asset;
+  byId("chart").setAttribute("aria-label", asset + "/USDT son 72 saatlik kapanış fiyatı grafiği");
   const last = candles.at(-1);
-  byId("latest").textContent = priceFormat.format(last.close) + " USDT";
+  byId("latest").textContent = formatMarketPrice(last.close) + " USDT";
   const reading = WhiteAnalysis.decision(candles.map(item => item.close), candles.length - 1);
   const trend = reading.trend > 0 ? "yukarı" : reading.trend < 0 ? "aşağı" : "yatay";
   const breakout = reading.breakout > 0 ? "üst kırılım" : reading.breakout < 0 ? "alt kırılım" : "aralık içinde";
@@ -151,7 +157,7 @@ function render(candles, result) {
   table.replaceChildren();
   for (const trade of state.trades.slice(0, 20)) {
     const row = table.insertRow();
-    for (const value of [date.format(trade.time), sides[trade.side], priceFormat.format(trade.price), decimal(trade.size, 8), decimal(trade.fee, 4), trade.realized == null ? "—" : priceFormat.format(trade.realized)]) {
+    for (const value of [date.format(trade.time), sides[trade.side], formatMarketPrice(trade.price), decimal(trade.size, 8), decimal(trade.fee, 4), trade.realized == null ? "—" : priceFormat.format(trade.realized)]) {
       row.insertCell().textContent = value;
     }
   }
@@ -256,10 +262,10 @@ byId("watch").addEventListener("click", () => {
 byId("export").addEventListener("click", () => {
   if (!reportTrades.length) return;
   const csvNumber = (value, digits) => value.toFixed(digits).replace(".", ",");
-  const rows = [["Tarih (UTC)", "İşlem", "Fiyat (USDT)", "Miktar (BTC)", "Komisyon (USDT)", "Gerçekleşen K/Z (USDT)", "Gerekçe"]];
+  const rows = [["Tarih (UTC)", "İşlem", "Fiyat (USDT)", "Miktar (" + (mode === "demo" ? "BTC" : symbol.slice(0, -4)) + ")", "Komisyon (USDT)", "Gerçekleşen K/Z (USDT)", "Gerekçe"]];
   for (const trade of reportTrades) {
     rows.push([
-      new Date(trade.time).toISOString(), sides[trade.side], csvNumber(trade.price, 2),
+      new Date(trade.time).toISOString(), sides[trade.side], csvNumber(trade.price, marketPriceDigits(trade.price)),
       csvNumber(trade.size, 8), csvNumber(trade.fee, 6),
       trade.realized == null ? "" : csvNumber(trade.realized, 6), trade.reason ?? "",
     ]);

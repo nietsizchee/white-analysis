@@ -15,6 +15,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 
 .quick-nav{display:flex;flex-wrap:wrap;gap:13px;margin:14px 0 0}.quick-nav a,.news-list a,.plain-link{color:var(--accent);text-underline-offset:3px}.lab-grid,.lab-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}.lab-controls{margin:13px 0}.lab-controls label{display:grid;gap:6px;font-size:.875rem;font-weight:650;align-content:start}.lab-controls input,.lab-controls select,.inline-select{min-height:44px;border:1px solid #b5c8c4;border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink);font:inherit;width:100%;min-width:0}.inline-select{width:auto;max-width:100%}.lab-section{scroll-margin-top:15px}.lab-summary{cursor:pointer;font-size:1.05rem;font-weight:720}.lab-help{color:var(--muted);font-size:.875rem;margin-top:8px;line-height:1.45}.lab-status{margin:8px 0;min-height:22px}.news-list{list-style:none;padding:0;margin:4px 0 0;display:grid;gap:0}.news-list li{padding:12px 0;border-top:1px solid var(--line);line-height:1.45}.news-list .small{margin-top:4px}.lab-section .panelhead{flex-wrap:wrap}.lab-section td[title]{cursor:help}.lab-grid .card{padding:11px}.lab-grid .value{font-size:1.12rem}.cloud-details{overflow-wrap:anywhere;margin:9px 0}.testnet-form{margin-top:8px}.testnet-confirm{display:block;margin:10px 0}.testnet-confirm input{width:18px;height:18px;vertical-align:middle}.table-wrap:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.lab-section a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#market-select-label{margin-top:13px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:.9rem}.live-count{font-size:.9rem;color:var(--muted)}
 </style>
+<link rel="stylesheet" href="market.css">
 </head>
 <body>
 <header><div class="bar"><div class="brand"><span aria-hidden="true" class="mark">W</span>White Analysis</div><span class="pill">Sanal işlem · Spot</span></div></header>
@@ -29,13 +30,13 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <button data-mode="paper" type="button" aria-pressed="false">Sanal portföy</button>
   </nav>
   <label id="market-select-label">İşlem çifti <select id="market-select" class="inline-select"></select></label>
-  <nav class="quick-nav" aria-label="Panel bölümleri"><a href="#risk">Strateji ve risk</a><a href="#research">Coin tarayıcı</a><a href="#news">Haberler</a><a href="#cloud">Bulut portföyü</a><a href="#testnet">Testnet</a></nav>
+  <nav class="quick-nav" aria-label="Panel bölümleri"><a href="#risk">Strateji ve risk</a><a href="#live-market">Canlı piyasa</a><a href="#research">Coin tarayıcı</a><a href="#news">Haberler</a><a href="#cloud">Bulut portföyü</a><a href="#testnet">Testnet</a></nav>
   <p id="status" class="status" role="status"></p>
   <section class="metrics" aria-label="Portföy özeti">
     <div class="card"><p class="label">Portföy değeri</p><div id="equity" class="value">—</div></div>
     <div class="card"><p class="label">Başlangıca göre</p><div id="change" class="value">—</div></div>
     <div class="card"><p class="label">Nakit bakiye</p><div id="cash" class="value">—</div></div>
-    <div class="card"><p class="label">BTC pozisyonu</p><div id="quantity" class="value">—</div></div>
+    <div class="card"><p class="label" id="quantity-label">BTC pozisyonu</p><div id="quantity" class="value">—</div></div>
   </section>
   <details class="panel lab-section" id="risk">
     <summary class="lab-summary">Strateji ve risk</summary>
@@ -70,7 +71,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
   <section class="panel" aria-labelledby="trades-heading">
     <div class="panelhead"><h2 id="trades-heading">Sanal işlemler</h2><div class="report-actions"><span class="small" id="trade-count"></span><button type="button" class="secondary" id="export" disabled>CSV indir</button></div></div>
     <div class="table-wrap"><table>
-      <thead><tr><th scope="col">Tarih · TSİ</th><th scope="col">İşlem</th><th scope="col">Fiyat · USDT</th><th scope="col">Miktar · BTC</th><th scope="col">Komisyon · USDT</th><th scope="col">Gerçekleşen kâr/zarar · USDT</th></tr></thead>
+      <thead><tr><th scope="col">Tarih · TSİ</th><th scope="col">İşlem</th><th scope="col">Fiyat · USDT</th><th scope="col" id="trade-size-label">Miktar · BTC</th><th scope="col">Komisyon · USDT</th><th scope="col">Gerçekleşen kâr/zarar · USDT</th></tr></thead>
       <tbody id="trades"></tbody>
     </table></div>
     <p class="small section-note" id="trade-details"></p>
@@ -79,6 +80,23 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <div class="panelhead"><div><h2 id="comparison-title">Strateji karşılaştırması</h2><p class="lab-help">İlk %60 ve son %40 ayrı 100 USDT testleri. Son dönemde parametreler değiştirilmez.</p></div><button id="compare" type="button">Stratejileri test et</button></div>
     <p class="small lab-status" id="compare-status" role="status"></p>
     <div class="table-wrap" tabindex="0" aria-label="Strateji karşılaştırması"><table><thead><tr><th scope="col">Strateji</th><th scope="col">İlk dönem</th><th scope="col">Test dönemi</th><th scope="col">Testte azami düşüş</th><th scope="col">Testte işlem</th></tr></thead><tbody id="compare-rows"></tbody></table></div>
+  </section>
+  <section class="panel lab-section live-market" id="live-market" aria-labelledby="market-live-title">
+    <div class="panelhead">
+      <div><h2 id="market-live-title">Canlı coin piyasası</h2><p class="small">Binance Spot · USDT çiftleri</p></div>
+      <span class="pill" id="market-live-status" role="status"></span>
+    </div>
+    <div class="market-controls">
+      <label>Coin veya çift ara<input id="market-live-search" type="search" placeholder="BTC, SOL, PEPE…" autocomplete="off"></label>
+      <label>Sırala<select id="market-live-sort" class="inline-select"><option value="volume">24 saatlik hacim</option><option value="winners">En çok yükselen</option><option value="losers">En çok düşen</option><option value="name">Coin adı · A–Z</option></select></label>
+      <label class="market-favorites"><input id="market-live-favorites" type="checkbox"> Sadece takip listem</label>
+    </div>
+    <p class="small" id="market-live-time"></p>
+    <div class="table-wrap" tabindex="0" aria-label="Canlı spot piyasa fiyatları"><table>
+      <thead><tr><th scope="col" aria-label="Takip">☆</th><th scope="col">Çift</th><th scope="col">Fiyat · USDT</th><th scope="col">24 saat</th><th scope="col">24 saat hacmi · USDT</th></tr></thead>
+      <tbody id="market-live-rows"></tbody>
+    </table></div>
+    <div class="market-pagination"><button type="button" id="market-live-prev" class="secondary">Önceki</button><span class="small" id="market-live-page"></span><button type="button" id="market-live-next" class="secondary">Sonraki</button></div>
   </section>
   <section class="panel lab-section" id="research" aria-labelledby="scan-title">
     <div class="panelhead"><div><h2 id="scan-title">Coin tarayıcı</h2><p class="lab-help">Saatlik kapanışta trend, RSI ve kırılım puanı. Puan aralığı −3 ile +3.</p></div><button id="scan" type="button">Piyasayı tara</button></div>
@@ -109,5 +127,6 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="engine.js"></script>
 <script src="app.js"></script>
 <script src="lab.js"></script>
+<script src="market.js"></script>
 </body>
 </html>
