@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="White Analysis, BTC/USDT sanal işlem ve geriye dönük test paneli.">
+<title>White Analysis</title>
+<style>
+:root{color-scheme:light;--ink:#12252b;--muted:#52686d;--line:#dbe6e5;--accent:#006554;--pale:#e5f4ef;--bg:#f2f6f5;font-family:Inter,system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}header{background:#fff;border-bottom:1px solid var(--line)}.bar,main{max-width:1152px;margin:auto;padding:0 28px}.bar{height:64px;display:flex;align-items:center;justify-content:space-between;gap:12px}.brand{display:flex;gap:11px;align-items:center;font-size:1.05rem;font-weight:760}.mark{display:grid;place-items:center;background:var(--accent);color:#fff;width:34px;height:34px;border-radius:9px;font-size:1rem}.pill{padding:7px 11px;background:var(--pale);color:var(--accent);border-radius:6px;font-size:.875rem;font-weight:680;white-space:nowrap}
+main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;justify-content:space-between;gap:16px}h1,h2,p{margin:0}h1{font-size:clamp(2rem,5vw,3.2rem);letter-spacing:-.065em;line-height:1.08}.subtitle{margin-top:9px;color:var(--muted)}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-top:24px}.tabs button{background:#fff;color:var(--ink);border:1px solid var(--line)}button{font:inherit;font-size:.9rem;font-weight:680;min-height:44px;padding:8px 14px;cursor:pointer;border:1px solid transparent;border-radius:8px;background:var(--accent);color:white}button.secondary{background:#fff;color:var(--accent);border-color:var(--line)}.tabs button[aria-pressed=true]{color:var(--accent);border-color:#9ac5b9;background:var(--pale)}button:focus-visible{outline:3px solid #559f8d;outline-offset:3px}button:disabled{opacity:.55;cursor:wait}
+.status{min-height:26px;color:var(--muted);margin:12px 0;font-size:.9rem}.error{color:#a2272e}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}.card,.panel{background:#fff;border:1px solid var(--line);border-radius:12px}.card{padding:17px;min-width:0}.label{color:var(--muted);font-size:.875rem;margin-bottom:7px}.value{font-size:clamp(1.15rem,2.5vw,1.75rem);font-weight:755;letter-spacing:-.04em;font-variant-numeric:tabular-nums;white-space:nowrap}.unit{font-size:.75rem;font-weight:650;letter-spacing:0;color:var(--muted)}.positive{color:#006554}.negative{color:#a2272e}
+.panel{padding:20px;margin-bottom:16px}h2{font-size:1.13rem;letter-spacing:-.02em}.panelhead{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px}.small{font-size:.875rem;color:var(--muted)}canvas{display:block;width:100%;height:252px}.performance-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}.performance-stats>div{padding:12px;background:#f6f9f8;border-radius:8px}.performance-stats .value{font-size:clamp(1.08rem,2.5vw,1.45rem)}.legend{display:flex;gap:14px;flex-wrap:wrap;margin:6px 0 10px}.legend span{display:flex;align-items:center;gap:6px}.legend i{width:18px;border-top:3px solid #006554}.legend .benchmark{border-top:3px dashed #8a480e}.report-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.report-actions button{min-height:40px}.section-note{margin-top:8px;line-height:1.45}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.9rem;white-space:nowrap}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}th{font-weight:650;color:var(--muted);background:#f6f9f8}tr:last-child td{border-bottom:0}.foot{color:var(--muted);font-size:.9rem;line-height:1.55}
+@media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}main{padding-top:25px}.heading{align-items:start;flex-direction:column}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:13px}.panel{padding:13px}canvas{height:218px}}
+
+.quick-nav{display:flex;flex-wrap:wrap;gap:13px;margin:14px 0 0}.quick-nav a,.news-list a,.plain-link{color:var(--accent);text-underline-offset:3px}.lab-grid,.lab-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}.lab-controls{margin:13px 0}.lab-controls label{display:grid;gap:6px;font-size:.875rem;font-weight:650;align-content:start}.lab-controls input,.lab-controls select,.inline-select{min-height:44px;border:1px solid #b5c8c4;border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink);font:inherit;width:100%;min-width:0}.inline-select{width:auto;max-width:100%}.lab-section{scroll-margin-top:15px}.lab-summary{cursor:pointer;font-size:1.05rem;font-weight:720}.lab-help{color:var(--muted);font-size:.875rem;margin-top:8px;line-height:1.45}.lab-status{margin:8px 0;min-height:22px}.news-list{list-style:none;padding:0;margin:4px 0 0;display:grid;gap:0}.news-list li{padding:12px 0;border-top:1px solid var(--line);line-height:1.45}.news-list .small{margin-top:4px}.lab-section .panelhead{flex-wrap:wrap}.lab-section td[title]{cursor:help}.lab-grid .card{padding:11px}.lab-grid .value{font-size:1.12rem}.cloud-details{overflow-wrap:anywhere;margin:9px 0}.testnet-form{margin-top:8px}.testnet-confirm{display:block;margin:10px 0}.testnet-confirm input{width:18px;height:18px;vertical-align:middle}.table-wrap:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.lab-section a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#market-select-label{margin-top:13px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:.9rem}.live-count{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<header><div class="bar"><div class="brand"><span aria-hidden="true" class="mark">W</span>White Analysis</div><span class="pill">Sanal işlem · Spot</span></div></header>
+<main>
+  <div class="heading">
+    <div><h1 id="market-heading">BTC / USDT</h1><p class="subtitle" id="market-subtitle">Saatlik mumlar · 10 ve 30 saatlik hareketli ortalama</p></div>
+    <div class="actions"><button id="refresh" type="button">Yenile</button><button id="watch" class="secondary" type="button" hidden aria-pressed="false">Otomatik izle</button></div>
+  </div>
+  <nav class="tabs" aria-label="Çalışma modu">
+    <button data-mode="demo" type="button" aria-pressed="true">Demo</button>
+    <button data-mode="backtest" type="button" aria-pressed="false">Geçmiş test</button>
+    <button data-mode="paper" type="button" aria-pressed="false">Sanal portföy</button>
+  </nav>
+  <label id="market-select-label">İşlem çifti <select id="market-select" class="inline-select"></select></label>
+  <nav class="quick-nav" aria-label="Panel bölümleri"><a href="#risk">Strateji ve risk</a><a href="#research">Coin tarayıcı</a><a href="#news">Haberler</a><a href="#cloud">Bulut portföyü</a><a href="#testnet">Testnet</a></nav>
+  <p id="status" class="status" role="status"></p>
+  <section class="metrics" aria-label="Portföy özeti">
+    <div class="card"><p class="label">Portföy değeri</p><div id="equity" class="value">—</div></div>
+    <div class="card"><p class="label">Başlangıca göre</p><div id="change" class="value">—</div></div>
+    <div class="card"><p class="label">Nakit bakiye</p><div id="cash" class="value">—</div></div>
+    <div class="card"><p class="label">BTC pozisyonu</p><div id="quantity" class="value">—</div></div>
+  </section>
+  <details class="panel lab-section" id="risk">
+    <summary class="lab-summary">Strateji ve risk</summary>
+    <form id="risk-form">
+      <div class="lab-controls">
+        <label>Strateji<select id="strategy"></select></label>
+        <label>Alım bütçesi (USDT)<input id="budget" type="number" min="1" max="100" step="0.5" required></label>
+        <label>Zarar durdur (%)<input id="stop" type="number" min="0" max="50" step="0.1" required></label>
+        <label>Kâr al (%)<input id="target" type="number" min="0" max="100" step="0.1" required></label>
+        <label>Günlük kayıp sınırı (%)<input id="dailyLoss" type="number" min="0" max="50" step="0.1" required></label>
+      </div>
+      <button type="submit">Ayarları uygula</button>
+    </form>
+    <p class="lab-help">Yüzde alanlarında sıfır, ilgili kuralı kapatır. Risk kuralları saatlik kapanışta değerlendirilir ve sanal emir sonraki açılıştan geçer. Günlük sınır Türkiye saatiyle sıfırlanır.</p>
+    <p id="decision" class="small lab-status" role="status"></p>
+  </details>
+  <section class="panel" aria-labelledby="price-heading">
+    <div class="panelhead"><div><h2 id="price-heading">Kapanış fiyatı</h2><p id="chart-range" class="small"></p></div><span id="latest" class="pill">—</span></div>
+    <canvas id="chart" aria-label="BTC/USDT son 72 saatlik kapanış fiyatı grafiği" role="img"></canvas>
+  </section>
+  <section class="panel" aria-labelledby="performance-heading">
+    <div class="panelhead"><div><h2 id="performance-heading">Portföy performansı</h2><p id="performance-range" class="small"></p></div></div>
+    <div class="performance-stats">
+      <div><p class="label">Strateji getirisi</p><div class="value" id="strategy-return">—</div></div>
+      <div><p class="label">Al ve tut getirisi</p><div class="value" id="benchmark-return">—</div></div>
+      <div><p class="label">Azami düşüş</p><div class="value" id="drawdown">—</div></div>
+    </div>
+    <div class="legend small" aria-hidden="true"><span><i></i>Strateji</span><span><i class="benchmark"></i>Al ve tut</span></div>
+    <canvas id="performance-chart" aria-label="Strateji ve al ve tut portföylerinin USDT cinsinden değer grafiği" role="img"></canvas>
+    <p class="small section-note" id="performance-note">Al ve tut, dönemin başındaki portföy değeriyle BTC alındığını varsayar. Alım komisyonu ve fiyat kayması dahildir. Azami düşüş, strateji değerinin bir zirveden sonraki en büyük düşüşüdür.</p>
+  </section>
+  <section class="panel" aria-labelledby="trades-heading">
+    <div class="panelhead"><h2 id="trades-heading">Sanal işlemler</h2><div class="report-actions"><span class="small" id="trade-count"></span><button type="button" class="secondary" id="export" disabled>CSV indir</button></div></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Tarih · TSİ</th><th scope="col">İşlem</th><th scope="col">Fiyat · USDT</th><th scope="col">Miktar · BTC</th><th scope="col">Komisyon · USDT</th><th scope="col">Gerçekleşen kâr/zarar · USDT</th></tr></thead>
+      <tbody id="trades"></tbody>
+    </table></div>
+    <p class="small section-note" id="trade-details"></p>
+  </section>
+  <section class="panel lab-section" id="comparison" aria-labelledby="comparison-title">
+    <div class="panelhead"><div><h2 id="comparison-title">Strateji karşılaştırması</h2><p class="lab-help">İlk %60 ve son %40 ayrı 100 USDT testleri. Son dönemde parametreler değiştirilmez.</p></div><button id="compare" type="button">Stratejileri test et</button></div>
+    <p class="small lab-status" id="compare-status" role="status"></p>
+    <div class="table-wrap" tabindex="0" aria-label="Strateji karşılaştırması"><table><thead><tr><th scope="col">Strateji</th><th scope="col">İlk dönem</th><th scope="col">Test dönemi</th><th scope="col">Testte azami düşüş</th><th scope="col">Testte işlem</th></tr></thead><tbody id="compare-rows"></tbody></table></div>
+  </section>
+  <section class="panel lab-section" id="research" aria-labelledby="scan-title">
+    <div class="panelhead"><div><h2 id="scan-title">Coin tarayıcı</h2><p class="lab-help">Saatlik kapanışta trend, RSI ve kırılım puanı. Puan aralığı −3 ile +3.</p></div><button id="scan" type="button">Piyasayı tara</button></div>
+    <p class="small lab-status" id="scan-status" role="status"></p>
+    <div class="table-wrap" tabindex="0" aria-label="Coin tarama sonuçları"><table><thead><tr><th scope="col">İşlem çifti</th><th scope="col">Son 24 saat</th><th scope="col">RSI</th><th scope="col">Puan</th><th scope="col">Sanal sinyal</th></tr></thead><tbody id="scan-rows"></tbody></table></div>
+  </section>
+  <section class="panel lab-section" id="news" aria-labelledby="news-title">
+    <div class="panelhead"><div><h2 id="news-title">Piyasa haberleri</h2><p class="lab-help">Kaynak başlıkları işlem çiftlerine göre etiketlenir.</p></div><div class="actions"><select id="news-symbol" class="inline-select" aria-label="Haberlerde varlık filtresi"><option value="">Tüm haberler</option></select><button id="news-load" type="button">Haberleri getir</button></div></div>
+    <p id="news-status" class="small lab-status" role="status"></p><ul id="news-items" class="news-list"></ul>
+  </section>
+  <section class="panel lab-section" id="cloud" aria-labelledby="cloud-title">
+    <div class="panelhead"><div><h2 id="cloud-title">Bulut portföyü</h2><p class="lab-help">BTC/USDT için ayrı 100 sanal USDT hesabı. Kayıtları sunucuda tutulur.</p></div><div class="actions"><button type="button" id="cloud-check" class="secondary">Durumu göster</button><button type="button" id="cloud-run">Son mumu işle</button><button type="button" class="secondary" id="cloud-settings">Panel ayarlarını aktar</button></div></div>
+    <p id="cloud-status" class="small lab-status" role="status"></p>
+    <p id="cloud-details" class="cloud-details"></p>
+    <div class="table-wrap" tabindex="0" aria-label="Bulut portföyü son işlemleri"><table><thead><tr><th scope="col">Tarih · TSİ</th><th scope="col">İşlem</th><th scope="col">Fiyat · USDT</th><th scope="col">Gerekçe</th></tr></thead><tbody id="cloud-rows"></tbody></table></div>
+  </section>
+  <section class="panel lab-section" id="testnet" aria-labelledby="testnet-title">
+    <div class="panelhead"><div><h2 id="testnet-title">Binance Spot Testnet</h2><p class="lab-help">Manuel demo emirlerini doğrula veya Testnet’e gönder.</p></div><button id="testnet-check" class="secondary" type="button">Bağlantı durumu</button></div>
+    <p id="testnet-status" class="small lab-status" role="status"></p>
+    <form id="testnet-form" class="testnet-form" hidden>
+      <div class="lab-controls"><label>İşlem çifti<select id="testnet-symbol"></select></label><label>Yön<select id="testnet-side"><option value="BUY">Alış</option><option value="SELL">Satış</option></select></label><label>Emir tutarı (USDT)<input id="testnet-amount" type="number" min="5" max="100" step="0.01" value="20" required></label></div>
+      <label class="testnet-confirm"><input id="testnet-confirm" type="checkbox"> Bu demo emrini Testnet’e göndermeyi onaylıyorum.</label>
+      <div class="actions"><button type="submit" name="kind" value="validate" class="secondary">Emri doğrula</button><button type="submit" name="kind" value="submit">Demo emri gönder</button></div>
+    </form>
+  </section>
+  <p class="foot">Başlangıç bakiyesi 100 USDT. Komisyon %0,10 ve fiyat kayması %0,05. Bu cihazdaki sanal portföy tarayıcıda saklanır ve sayfa açıkken izlenir.</p>
+</main>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+<script src="lab.js"></script>
+</body>
+</html>
