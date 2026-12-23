@@ -37,7 +37,7 @@
     const response = await fetch("./api/" + path, options);
     if (!response.headers.get("content-type")?.includes("application/json")) throw new Error("Özel White Analysis oturumunu kontrol et.");
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "İstek tamamlanamadı.");
+    if (!response.ok) throw Object.assign(new Error(result.error || "İstek tamamlanamadı."),{httpStatus:result.sourceStatus || response.status});
     return result;
   }
 
@@ -210,11 +210,12 @@
   let orderRequest = null;
   let sessionGeneration = 0;
 
+  let deviceSelected=false;
   function showTestnet(ready, editing = false) {
-    connectForm.hidden = staticHost || (configured && !editing);
-    byId("testnet-disconnect").hidden = staticHost || !configured;
-    byId("testnet-forget").hidden = staticHost || !keySaved;
-    byId("testnet-form").hidden = staticHost || !ready || editing;
+    connectForm.hidden = staticHost || deviceSelected || (configured && !editing);
+    byId("testnet-disconnect").hidden = staticHost || deviceSelected || !configured;
+    byId("testnet-forget").hidden = staticHost || deviceSelected || !keySaved;
+    byId("testnet-form").hidden = staticHost || deviceSelected || !ready || editing;
   }
 
   async function restoreTestnet() {
@@ -223,7 +224,12 @@
     if (generation !== sessionGeneration) return;
     keySaved = data.saved;
     configured = data.configured;
+    deviceSelected = !!data.deviceMode;
     showTestnet(false);
+    if(deviceSelected){
+      status("testnet-status","Cihaz modu seçili. Sunucu otomatik işlemleri ve manuel demo gönderimi kapalı.");
+      return;
+    }
     if (!configured) {
       status("testnet-status", "Spot Testnet HMAC anahtarlarını gir.");
       return;
@@ -357,7 +363,7 @@
       health.push("Veri yaşı " + Math.max(0, Math.floor((Date.now() - data.scan.capturedAt) / 60000)) + " dk");
     }
     if (data.enabled && data.nextRun) health.push("Planlanan kontrol " + at(data.nextRun));
-    if (data.failure) health.push(at(data.failure.time) + " · " + data.failure.reason);
+    if (data.failure) health.push(at(data.failure.time) + " · " + (data.failure.sourceStatus===451?"Binance sunucu konumuna erişim izni vermedi (HTTP 451).":data.failure.reason));
     if (data.scan?.blocked) health.push(data.scan.blocked);
     if (data.enabled && (!data.lastSuccess || Date.now() - data.lastSuccess > 4500000)) {
       health.push("Güncel tarama doğrulanamadı");
@@ -367,7 +373,9 @@
   }
 
   function showAuto(data) {
-    const lines = [data.enabled ? "Otomatik Testnet açık." : "Otomatik Testnet durduruldu."];
+    const lines = [data.deviceMode?"Cihaz modu seçili. Aşağıdaki değerler sunucu geçmişine aittir.":
+      data.enabled && data.failure?.sourceStatus===451?"Sunucu Testnet erişimi kısıtlı. Son tarama tamamlanamadı.":
+      data.enabled ? "Otomatik Testnet açık." : "Otomatik Testnet durduruldu."];
     if (data.checked != null) lines.push("Son değerlendirilen kapanış " + fullDate.format(data.checked + 3_600_000) + " TSİ.");
     if (data.pending) lines.push("Emir sonucu bekleniyor (" + data.pendingSymbol + " " + sides[data.pending] + ").");
     if (data.lastOrder) lines.push("Son emir " + sides[data.lastOrder.side] + " · " + data.lastOrder.status + " · " + data.lastOrder.orderId + ".");
@@ -385,8 +393,9 @@
       decimal(data.lastOrder.quoteAmount ?? 0, 2) + " sanal USDT.");
     if (data.residual) lines.push("Satış alt sınırındaki bakiye " + decimal(data.residual, 8) + " BTC.");
     if (data.note) lines.push(data.note);
-    byId("testnet-auto-start").hidden = data.enabled;
-    byId("testnet-auto-confirm").parentElement.hidden = data.enabled;
+    byId("testnet-auto-start").hidden = data.enabled || data.deviceMode;
+    byId("testnet-auto-rotate").hidden = byId("testnet-auto-check").hidden = !!data.deviceMode;
+    byId("testnet-auto-confirm").parentElement.hidden = data.enabled || data.deviceMode;
     byId("testnet-auto-stop").hidden = !data.enabled;
     status("testnet-auto-status", lines.join(" "));
     showLedger(data);
@@ -425,6 +434,13 @@
   });
   byId("testnet-auto-panel").addEventListener("toggle", event => {
     if (event.currentTarget.open) getAuto().catch(error => status("testnet-auto-status", error.message, true));
+  });
+
+  if(!staticHost) import("./device.js").then(({mountDevice})=>mountDevice({api,refresh:async()=>{
+    await Promise.all([restoreTestnet(),getAuto()]);
+  }})).catch(()=>{
+    byId("device-panel").hidden=false;
+    status("device-status","Cihaz modülü yüklenemedi. Bağlantıyı kontrol et.",true);
   });
 
   const orderForm = byId("testnet-form");

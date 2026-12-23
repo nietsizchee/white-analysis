@@ -41,3 +41,15 @@ Arşivlerin SHA-256 değerleri indirilirken kontrol edilir. 2025 itibarıyla mik
 - [CCXT Binance adaptörü](https://github.com/ccxt/ccxt/blob/master/python/ccxt/binance.py) ve [kullanım kılavuzu](https://github.com/ccxt/ccxt/wiki/Manual)
 - [Freqtrade sanal emirleri](https://github.com/freqtrade/freqtrade/blob/develop/freqtrade/exchange/exchange.py)
 - [Jesse emir modeli](https://github.com/jesse-ai/jesse/blob/master/jesse/models/Order.py) ve [RSI](https://github.com/jesse-ai/jesse/blob/master/jesse/indicators/rsi.py)
+
+## Testnet bağlantısı ve cihaz modu
+
+Özel paneldeki `/api/testnet/health` iki resmî Spot Testnet REST adresinin saat yanıtını sınar. Hesaba erişmez. HTTP 451 alındığında sunucu imzalı istek göndermez. Spot simülasyon ve BTC kapanış kaydı bağımsız kalır.
+
+**Cihazı test et** aynı cihazda Testnet saatini ve resmî WebSocket API bağlantısını doğrular. Kullanıcı kendi Testnet HMAC anahtarını cihazda doğrular. Secret Key tarayıcıda imzalama için kullanılır. Sunucu kasasındaki bilgiler bu akışa aktarılmaz. İsteğe bağlı hatırlama, dışa aktarılamayan Web Crypto anahtarları ile IndexedDB kullanır. Paylaşılan cihazda bu seçeneği kullanmayın. Tarayıcı profiline erişebilen biri cihaz oturumunu kullanabilir.
+
+**Cihazda başlat** açık onayla sunucu otomatik Testnet işlemlerini durdurur. Sunucuda açık pozisyon, bekleyen emir veya artık bakiye varsa geçiş engellenir. Tek cihaz seçimi ve sekme kilidi birlikte uygulanır. Sunucu ve cihaz işlem defterleri ayrıdır. Cihaz ayrı bir 100 sanal USDT bütçesiyle aynı strateji ve risk kontrollerini çalıştırır. Bekleyen emir önce yerel kayda alınır. Bağlantı kesilirse aynı kimlik yalnızca durum sorgusunda kullanılır.
+
+Sekmenin ön planda ve çevrimiçi olması, buluttaki BTC kapanışının güncel olması gerekir. Yenileme sonrası otomatik işlemler için yeniden onay verilir. Cihaz modunu kapatmak bulut işlemlerini kendiliğinden başlatmaz. Tarayıcı verilerini silmek yerel defteri kaybettirir. Cihaz kaybında önce Testnet hesabındaki demo emirlerini kontrol edin.
+
+[Binance Spot Testnet bağlantı adresleri](https://github.com/binance/binance-spot-api-docs/blob/master/testnet/general-info.md) ve [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md).

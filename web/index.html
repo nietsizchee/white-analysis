@@ -14,6 +14,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 @media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}main{padding-top:25px}.heading{align-items:start;flex-direction:column}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:13px}.panel{padding:13px}canvas{height:218px}}
 
 .quick-nav{display:flex;flex-wrap:wrap;gap:13px;margin:14px 0 0}.quick-nav a,.news-list a,.plain-link{color:var(--accent);text-underline-offset:3px}.lab-grid,.lab-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}.lab-controls{margin:13px 0}.lab-controls label{display:grid;gap:6px;font-size:.875rem;font-weight:650;align-content:start}.lab-controls input,.lab-controls select,.inline-select{min-height:44px;border:1px solid #b5c8c4;border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink);font:inherit;width:100%;min-width:0}.inline-select{width:auto;max-width:100%}.lab-section{scroll-margin-top:15px}.lab-summary{cursor:pointer;font-size:1.05rem;font-weight:720}.lab-help{color:var(--muted);font-size:.875rem;margin-top:8px;line-height:1.45}.lab-status{margin:8px 0;min-height:22px}.news-list{list-style:none;padding:0;margin:4px 0 0;display:grid;gap:0}.news-list li{padding:12px 0;border-top:1px solid var(--line);line-height:1.45}.news-list .small{margin-top:4px}.lab-section .panelhead{flex-wrap:wrap}.lab-section td[title]{cursor:help}.lab-grid .card{padding:11px}.lab-grid .value{font-size:1.12rem}.cloud-details{overflow-wrap:anywhere;margin:9px 0}.testnet-form{margin-top:8px}.testnet-confirm{display:block;margin:10px 0}.testnet-confirm input{width:18px;height:18px;vertical-align:middle}.table-wrap:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.lab-section a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#market-select-label{margin-top:13px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:.9rem}.live-count{font-size:.9rem;color:var(--muted)}
+[hidden]{display:none!important} #device-panel{margin:12px 0} #device-panel h3{margin:0} #device-panel .panelhead>div{flex:1 1 240px} #device-panel .actions{flex-wrap:wrap}
 </style>
 <link rel="stylesheet" href="market.css?v=30051a620a60">
 </head>
@@ -163,6 +164,30 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
   <section class="panel lab-section" id="testnet" aria-labelledby="testnet-title">
     <div class="panelhead"><div><h2 id="testnet-title">Binance Spot Testnet</h2><p class="lab-help">Manuel demo emirlerini doğrula veya Testnet’e gönder.</p></div><button id="testnet-check" class="secondary" type="button">Bağlantı durumu</button></div>
     <p id="testnet-status" class="small lab-status" role="status"></p>
+    <section id="device-panel" hidden class="card" aria-labelledby="device-title">
+      <div class="panelhead"><div><h3 id="device-title">Bu cihazdan Testnet</h3>
+      <p class="lab-help">Binance izin verirse tabletin doğrudan Spot Testnet’e bağlanır. Sunucu anahtarı bu cihaza aktarılmaz.</p></div>
+      <button class="secondary" type="button" id="device-test">Cihazı test et</button></div>
+      <p class="small lab-status" role="status" id="device-status">Önce bu cihazın bağlantısını test et.</p>
+      <form id="device-form" autocomplete="off" method="post" hidden>
+        <div class="lab-controls">
+          <label>Testnet API Key<input type="password" id="device-key" autocomplete="off" minlength="16" maxlength="160" required></label>
+          <label>Testnet Secret Key<input type="password" id="device-secret" autocomplete="off" minlength="16" maxlength="160" required></label>
+        </div>
+        <label class="testnet-confirm"><input type="checkbox" id="device-remember"> Anahtarı bu kişisel cihazda şifreli sakla</label>
+        <button id="device-connect" type="submit">Cihazda doğrula</button>
+      </form>
+      <p id="device-ledger" class="lab-help"></p>
+      <p class="lab-help">Cihaz modu sunucudaki otomatik Testnet işlemlerini durdurur. Sekme açık ve ön plandayken çalışır. Yenileme sonrası tekrar başlat. İşlem kayıtları bu tarayıcıda tutulur. Açık pozisyon varken tarayıcı verilerini silme.</p>
+      <label class="testnet-confirm" id="device-approval" hidden><input type="checkbox" id="device-consent"> Sunucuyu durdurup bu cihazda otomatik Testnet demo işlemlerini başlatmayı onaylıyorum.</label>
+      <div class="actions">
+        <button id="device-start" type="button" hidden>Cihazda başlat</button>
+        <button id="device-stop" type="button" hidden>Durdur</button>
+        <button id="device-release" type="button" class="secondary" hidden>Cihaz modunu kapat</button>
+        <button id="device-reset" type="button" class="secondary" hidden>Önceki cihazı durdur</button>
+        <button id="device-forget" type="button" class="secondary" hidden>Cihaz anahtarını kaldır</button>
+      </div>
+    </section>
     <form id="testnet-connect" method="post" autocomplete="off" hidden>
       <div class="lab-controls">
         <label>Testnet API Key<input id="testnet-key" type="password" autocomplete="off" minlength="16" maxlength="160" required></label>
@@ -179,7 +204,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
       <div class="actions"><button type="submit" name="kind" value="validate" class="secondary">Emri doğrula</button><button type="submit" name="kind" value="submit">Demo emri gönder</button></div>
     </form>
     <details id="testnet-auto-panel" class="testnet-form" open hidden>
-      <summary class="lab-summary">Otomatik Testnet</summary>
+      <summary class="lab-summary">Otomatik Testnet · Sunucu</summary>
       <p class="lab-help">Aktif USDT çiftlerini saatlik kapanışta tarar. Sinyal, likidite ve Testnet kuralları uygunsa en fazla beş demo pozisyonu açar. Her alım en fazla 20 sanal USDT.</p>
       <p id="testnet-auto-status" class="small lab-status" role="status"></p>
       <div id="auto-values" class="metrics" aria-label="Otomatik Testnet portföyü"></div>
@@ -206,7 +231,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="risk.js?v=1c4b00635d47"></script>
 <script src="multi-replay.js?v=197871c756d9"></script>
 <script src="research.js?v=41938bfb5ebe"></script>
-<script src="lab.js?v=9a8f6585f608"></script>
+<script src="lab.js?v=b380fc880ade"></script>
 <script src="paper-auto.js?v=54fe3f7f29a0"></script>
 <script src="market.js?v=f395d2566216"></script>
 </body>

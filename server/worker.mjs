@@ -112,6 +112,28 @@ async function news(url) {
   return { items, availableSources: available.length, totalSources: feeds.length, fetchedAt: Date.now() };
 }
 
+// Read-only diagnosis of the two documented Spot Testnet REST origins.
+// Never include account information, raw response bodies or request headers.
+const testnetHosts = [testnetOrigin, "https://api1.testnet.binance.vision"];
+async function testnetHealth() {
+  const routes = await Promise.all(testnetHosts.map(async origin => {
+    const host = new URL(origin).hostname;
+    const start = Date.now();
+    try {
+      const response = await fetch(origin + "/api/v3/time", {
+        redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(6000)
+      });
+      const end = Date.now();
+      const data = await response.json().catch(() => null);
+      const validClock = Number.isSafeInteger(data?.serverTime) && end >= start && end - start < 4500 &&
+        Math.abs(data.serverTime - (end + start) / 2) <= 15000;
+      return {host, status:response.status, ok:response.ok && validClock,
+        locationDenied:response.status === 451 && /restricted location|eligibility/i.test(data?.msg ?? "")};
+    } catch { return {host, status:null, ok:false}; }
+  }));
+  return {routes, checkedAt: Date.now()};
+}
+
 function testnetConfigured(env) {
   return Boolean(env.BINANCE_TESTNET_KEY && env.BINANCE_TESTNET_SECRET);
 }
@@ -119,7 +141,9 @@ function testnetConfigured(env) {
 function upstream(error){
   if(error instanceof ApiError)return error;
   if(error instanceof SpotExchange.ExchangeError){
-    const e=new ApiError(error.message,[418,429,451].includes(error.httpStatus)?error.httpStatus:502);
+    const message=error.httpStatus===451 && error.message.startsWith("Testnet") ?
+      "Binance bu sunucudan Testnet erişimine izin vermiyor (HTTP 451). Cihaz bağlantısını ayrı kontrol edebilirsin." : error.message;
+    const e=new ApiError(message,[418,429,451].includes(error.httpStatus)?error.httpStatus:502);
     e.sourceStatus=error.httpStatus;
     e.retryAt=error.retryAt;
     return e;
@@ -194,6 +218,7 @@ async function testnetSession(request, env) {
   const { credentials, forget } = await request.json();
   const db = database(env);
   const current = await autoLoad(db);
+  if(current.deviceId) throw new ApiError("Cihaz modu seçili. Sunucudaki kayıt korunuyor.",409);
   if (forget === true) {
     await forgetTestnetConnection(db, current);
     return { connected: false, saved: false };
@@ -209,6 +234,7 @@ async function testnetSession(request, env) {
 async function testnetOrder(request, env) {
   requireTestnetUser(request, env);
   const { symbol, side, amount, kind, id, credentials } = await request.json();
+  if ((await autoLoad(database(env))).deviceId) throw new ApiError("Cihaz modunda sunucu emri kapalı.",409);
   const access = credentials === undefined ? await savedTestnetAccess(env, await autoLoad(database(env))) : testnetCredentials(credentials, env);
   if (!Object.hasOwn(WhiteAnalysis.assets, symbol) || !["BUY", "SELL"].includes(side) ||
       typeof amount !== "number" || !Number.isFinite(amount) || amount < 5 || amount > 100 ||
@@ -273,7 +299,7 @@ export default {
         const [type, body] = webAssets[path];
         return new Response(body, { headers: {
           "Content-Type": type, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
-          "Content-Security-Policy": "default-src 'self'; connect-src 'self' https://data-api.binance.vision wss://data-stream.binance.vision; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'",
+          "Content-Security-Policy": "default-src 'self'; connect-src 'self' https://data-api.binance.vision wss://data-stream.binance.vision https://testnet.binance.vision wss://ws-api.testnet.binance.vision; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'",
         } });
       }
       if (request.method === "POST" && path === "/mcp") return await mcp(request, env);
@@ -354,6 +380,11 @@ export default {
         if (!body || Array.isArray(body) || typeof body !== "object") throw new ApiError("Tarama verisi geçersiz.");
         return json(autoStatus(await autoTick(env, body.scan)));
       }
+      if (request.method === "POST" && path === "/api/testnet/device") {
+        requireTestnetUser(request,env);
+        const db = database(env);
+        return json(await deviceMode(db,await autoLoad(db),await request.json()));
+      }
       if (request.method === "POST" && path === "/api/testnet/auto/check") {
         requireTestnetUser(request, env);
         return json(await autoCheck(env, await autoLoad(database(env))));
@@ -365,6 +396,7 @@ export default {
         if (request.method === "GET") return json(autoStatus(current));
         if (request.method === "POST") return json(autoStatus(await autoConfigure(request, env, db, current)));
       }
+      if (request.method === "GET" && path === "/api/testnet/health") return json(await testnetHealth());
       if (request.method === "GET" && path === "/api/testnet/catalog") {
         const catalog = await testnetPublic("/api/v3/exchangeInfo", { permissions: "SPOT" });
         return json({ symbols: catalog.symbols.filter(item => item.quoteAsset === "USDT").map(item => ({
@@ -375,7 +407,7 @@ export default {
       if (request.method === "GET" && path === "/api/testnet") {
         requireTestnetUser(request, env);
         const current = await autoLoad(database(env));
-        return json({ configured: Boolean(current.sealed) || testnetConfigured(env), saved: Boolean(current.sealed), environment: "Binance Spot Testnet" });
+        return json({ deviceMode:Boolean(current.deviceId), configured: Boolean(current.sealed) || testnetConfigured(env), saved: Boolean(current.sealed), environment: "Binance Spot Testnet" });
       }
       if (request.method === "POST" && path === "/api/testnet/session") return json(await testnetSession(request, env));
       if (request.method === "POST" && path === "/api/testnet/order") return json(await testnetOrder(request, env));

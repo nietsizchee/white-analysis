@@ -1,3 +1,4 @@
+// shared-demo:start
 const autoSymbol = "BTCUSDT";
 const autoMaxPositions = 5;
 const autoHour = 3_600_000;
@@ -7,6 +8,8 @@ const autoId = "btc-spot";
 const assetCode = /^[\p{Lu}\p{Lo}0-9]{1,30}$/u;
 const pairCode = /^[\p{Lu}\p{Lo}0-9]{1,30}USDT$/u;
 
+
+// shared-demo:end
 async function autoLoad(db) {
   const row = await db.prepare("SELECT revision, state FROM white_testnet_auto WHERE id = ?").bind(autoId).first();
   const state = row ? { revision: row.revision, ...JSON.parse(row.state) } :
@@ -29,6 +32,7 @@ async function autoSave(db, current, change) {
   return { revision: revision + 1, ...state };
 }
 
+// shared-demo:start
 function valuation(state, marks) {
   let cost = 0, value = 0;
   let known = true, priced = true;
@@ -50,7 +54,7 @@ function valuation(state, marks) {
 function autoStatus(state) {
   const { enabled, checked, positions, dust, pending, lastOrder, note, recentOrders, scan, ledger } = state;
   return {
-    enabled, checked: scan ? checked : null,
+    enabled, deviceMode: Boolean(state.deviceId), checked: scan ? checked : null,
     skipped: state.skipThrough === Math.floor(Date.now() / autoHour) * autoHour - autoHour, quantity: positions[autoSymbol]?.amount ?? 0, residual: dust[autoSymbol] ?? 0,
     ...valuation(state, state.marks), markedAt: state.markedAt, session: state.session,
     lastSuccess: state.lastSuccess, failure: state.failure, dustCost: state.dustCost ?? 0,
@@ -61,6 +65,8 @@ function autoStatus(state) {
   };
 }
 
+
+// shared-demo:end
 async function autoEncryptionKey(env) {
   if (!env.WHITE_TESTNET_VAULT_KEY) throw new ApiError("Otomatik Testnet anahtar kasası hazır değil.", 503);
   const bytes = Uint8Array.from(atob(env.WHITE_TESTNET_VAULT_KEY), ch => ch.charCodeAt(0));
@@ -129,6 +135,7 @@ async function forgetTestnetConnection(db, current) {
 
 async function autoConfigure(request, env, db, current) {
   const { enabled, credentials, rotate } = await request.json();
+  if (current.deviceId && (enabled || rotate)) throw new ApiError("Önce cihaz modunu kapat.", 409);
   if (rotate === true) {
     if (current.pending || Object.keys(current.positions).length || Object.values(current.dust).some(n => n > 0)) {
       throw new ApiError("Açık pozisyon, artık bakiye veya bekleyen emir varken anahtar değiştirilemez.", 409);
@@ -161,6 +168,27 @@ async function autoConfigure(request, env, db, current) {
   }), skipThrough: Math.floor(Date.now() / autoHour) * autoHour - autoHour, note: null });
 }
 
+// The owner selects one execution location. No secret, trade or signed request
+// crosses this boundary. The browser owns its own local demo ledger.
+async function deviceMode(db, current, {action, deviceId}) {
+  if (!/^[a-f0-9-]{36}$/.test(deviceId ?? "") || !["claim","check","release","reset"].includes(action))
+    throw new ApiError("Cihaz seçimi geçersiz.", 400);
+  const mine = current.deviceId === deviceId;
+  if (action === "check") return {active:mine && !current.enabled, occupied:Boolean(current.deviceId)};
+  if (action === "reset" && current.deviceId && !mine) {
+    await autoSave(db,current,{deviceId:null,enabled:false,note:"Önceki cihaz durduruldu."});
+    return {active:false};
+  }
+  if (current.deviceId && !mine) throw new ApiError("Testnet başka bir cihazda etkin.", 409);
+  if (action === "release") {
+    if (mine) await autoSave(db,current,{deviceId:null, enabled:false,note:"Cihaz modu kapatıldı."});
+    return {active:false};
+  }
+  if (!canReplaceTestnetKey(current)) throw new ApiError("Bekleyen emir veya açık Testnet pozisyonu varken cihaz değiştirilemez.",409);
+  if (!mine) await autoSave(db,current,{deviceId,enabled:false, note:"Cihaz modu seçildi. Sunucuda demo işlemler durduruldu."});
+  return {active:true};
+}
+
 async function autoCheck(env, current) {
   const check = async task => {
     try { await task(); return { ok: true }; }
@@ -181,6 +209,7 @@ async function autoCheck(env, current) {
   return { market, account, checkedAt: Date.now() };
 }
 
+// shared-demo:start
 function marketSellAmount(quantity, info) {
   if (!info || !Number.isInteger(info.baseAssetPrecision) || info.baseAssetPrecision < 0 ||
       info.baseAssetPrecision > 8) throw new ApiError("Testnet miktar kuralı doğrulanamadı.", 502);
@@ -197,6 +226,8 @@ function marketSellAmount(quantity, info) {
   return (units / scale).toFixed(info.baseAssetPrecision);
 }
 
+
+// shared-demo:end
 async function testnetPublic(path, query) {
   const url = new URL(path, testnetOrigin);
   url.search = new URLSearchParams(query);
@@ -204,6 +235,7 @@ async function testnetPublic(path, query) {
   catch(error){throw upstream(error);}
 }
 
+// shared-demo:start
 async function autoSettle(db, current, access, place = false) {
   const pending = current.pending;
   const symbol = pending.symbol ?? autoSymbol;
@@ -216,6 +248,10 @@ async function autoSettle(db, current, access, place = false) {
       }) :
       await testnetCall(access, "GET", "/api/v3/order", { symbol, origClientOrderId: pending.id });
   } catch (error) {
+    if (place && error.beforeDispatch === true) {
+      await autoSave(db,current,{pending:null,note:"Cihaz durdu. Emir gönderilmedi."});
+      throw error;
+    }
     // A transport failure is reconciled against the saved client ID before any new order.
     if (!place || ![-1013, -1021, -1022, -1102, -1111, -2010, -2015].includes(error.binanceCode)) throw error;
     const enabled = current.enabled && ![-1022, -2015].includes(error.binanceCode);
@@ -334,6 +370,8 @@ function positionExit(signal, position) {
   return signal.exit ? "Trend veya destek kırılımı" : null;
 }
 
+
+// shared-demo:end
 async function autoTick(env, scan) {
   try {
     return await runScan(env, scan);
@@ -348,6 +386,7 @@ async function autoTick(env, scan) {
   }
 }
 
+// shared-demo:start
 async function runScan(env, scan) {
   const db = database(env);
   let current = await autoLoad(db);
@@ -481,3 +520,5 @@ async function runScan(env, scan) {
   const finalSession = finalEquity == null ? session : PortfolioRisk.session(session, now, finalEquity);
   return autoSave(db, current, { session: finalSession, lastSuccess: Date.now(), failure: null, marks: finalMarks, checked: latest, scan: { ...stats, buyCandidates: entries.length, exitCandidates: exits.length } });
 }
+
+// shared-demo:end

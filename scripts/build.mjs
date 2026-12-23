@@ -33,6 +33,12 @@ if(existsSync(".openai/hosting.json")){
 await mkdir("dist/server", { recursive: true });
 const worker = await readFile("server/worker.mjs", "utf8");
 const auto = await readFile("server/testnet-auto.mjs", "utf8");
+// Build the same strategy, sizing, pending-order and settlement functions
+// for both runtimes, excluding all server storage and credential handlers.
+const core = [...auto.matchAll(/\/\/ shared-demo:start\n([\s\S]*?)\/\/ shared-demo:end/g)].map(m=>m[1]);
+if(core.length!==5)throw new Error("Testnet ortak modül eksik");
+const device = await readFile("server/device-client.mjs","utf8");
+assets["/device.js"]=["text/javascript; charset=utf-8",device.replace("/* shared engine */",()=>core.join("\n"))];
 const paper = await readFile("server/paper-auto.mjs", "utf8");
 await writeFile("dist/server/index.js",
   assets["/exchange.js"][1] + "\n" + assets["/engine.js"][1] + "\n" + assets["/technical.js"][1] + "\nconst webAssets = " + JSON.stringify(assets) + ";\n" + assets["/risk.js"][1] + "\n" + auto + "\n" + assets["/strategy-multi.js"][1] + "\n" + paper + "\n" + worker);
