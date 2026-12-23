@@ -120,7 +120,7 @@
       link.textContent = item.title;
       const meta = document.createElement("div");
       meta.className = "small";
-      meta.textContent = [item.source, date.format(item.time) + " TSİ", ...item.assets].join(" · ");
+      meta.textContent = [item.source, fullDate.format(item.time) + " TSİ", ...item.assets].join(" · ");
       row.append(link, meta);
       list.append(row);
     }
@@ -137,7 +137,7 @@
     const table = byId("cloud-rows");
     table.replaceChildren();
     for (const trade of state.trades.slice(0, 8)) {
-      addRow(table, [date.format(trade.time), sides[trade.side], priceFormat.format(trade.price), trade.reason || "—"]);
+      addRow(table, [fullDate.format(trade.time), sides[trade.side], priceFormat.format(trade.price), trade.reason || "—"]);
     }
     status("cloud-status", state.last === null ? "İşlenen mum yok." :
       "Son işlenen kapanış " + fullDate.format(state.last + 3_600_000) + " TSİ");

@@ -22,6 +22,17 @@ const marketPriceDigits = value => value >= 1 || value <= 0 ? 2 : Math.min(14, M
 const formatMarketPrice = value => decimal(value, marketPriceDigits(value));
 const fullDate = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const date = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+const exportDate = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Istanbul", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+  hourCycle: "h23", timeZoneName: "longOffset",
+});
+function csvTimestamp(time) {
+  const fields = Object.fromEntries(exportDate.formatToParts(time).map(({ type, value }) => [type, value]));
+  const offset = fields.timeZoneName.replace(/^GMT$/, "Z").replace(/^GMT/, "");
+  return fields.year + "-" + fields.month + "-" + fields.day + "T" + fields.hour + ":" +
+    fields.minute + ":" + fields.second + "." + fields.fractionalSecond + offset;
+}
 const sides = { BUY: "Alış", SELL: "Satış" };
 let mode = "demo";
 let symbol = "BTCUSDT";
@@ -145,7 +156,7 @@ function render(candles, result) {
     "Bir sonraki mum: " + summary + (state.pendingReason ? " · " + state.pendingReason : "") +
     " · Trend " + trend + " · RSI " + decimal(reading.momentum, 1) + " · " + breakout +
     " · Birleşik puan " + reading.score;
-  plotted = candles.slice(-72);
+  plotted = candles.slice(-72).map(candle => ({ ...candle, time: candle.time + 3_600_000 }));
   byId("chart-range").textContent = "Son " + plotted.length + " kapalı mum · TSİ";
   renderPerformance(state.history);
   reportTrades = state.trades;
@@ -157,7 +168,7 @@ function render(candles, result) {
   table.replaceChildren();
   for (const trade of state.trades.slice(0, 20)) {
     const row = table.insertRow();
-    for (const value of [date.format(trade.time), sides[trade.side], formatMarketPrice(trade.price), decimal(trade.size, 8), decimal(trade.fee, 4), trade.realized == null ? "—" : priceFormat.format(trade.realized)]) {
+    for (const value of [fullDate.format(trade.time), sides[trade.side], formatMarketPrice(trade.price), decimal(trade.size, 8), decimal(trade.fee, 4), trade.realized == null ? "—" : priceFormat.format(trade.realized)]) {
       row.insertCell().textContent = value;
     }
   }
@@ -220,8 +231,8 @@ async function run() {
       await paperUpdate(candles, pair, rules) : WhiteAnalysis.simulate(candles, undefined, true, rules);
     if (id !== request) return;
     render(candles, result);
-    const lastClose = date.format(candles.at(-1).time + 3_600_000);
-    status.textContent = selected === "demo" ? "Örnek veri · 100 sanal USDT ile senaryo" :
+    const lastClose = fullDate.format(candles.at(-1).time + 3_600_000);
+    status.textContent = selected === "demo" ? "Demo · " + fullDate.format(candles[0].time + 3_600_000) + " – " + lastClose + " TSİ · 100 sanal USDT" :
       (selected === "backtest" ? "Binance geçmiş verisi" : "Binance piyasa verisi") +
       " · Son kapanış " + lastClose + " TSİ";
   } catch (error) {
@@ -262,10 +273,10 @@ byId("watch").addEventListener("click", () => {
 byId("export").addEventListener("click", () => {
   if (!reportTrades.length) return;
   const csvNumber = (value, digits) => value.toFixed(digits).replace(".", ",");
-  const rows = [["Tarih (UTC)", "İşlem", "Fiyat (USDT)", "Miktar (" + (mode === "demo" ? "BTC" : symbol.slice(0, -4)) + ")", "Komisyon (USDT)", "Gerçekleşen K/Z (USDT)", "Gerekçe"]];
+  const rows = [["Tarih (TSİ)", "İşlem", "Fiyat (USDT)", "Miktar (" + (mode === "demo" ? "BTC" : symbol.slice(0, -4)) + ")", "Komisyon (USDT)", "Gerçekleşen K/Z (USDT)", "Gerekçe"]];
   for (const trade of reportTrades) {
     rows.push([
-      new Date(trade.time).toISOString(), sides[trade.side], csvNumber(trade.price, marketPriceDigits(trade.price)),
+      csvTimestamp(trade.time), sides[trade.side], csvNumber(trade.price, marketPriceDigits(trade.price)),
       csvNumber(trade.size, 8), csvNumber(trade.fee, 6),
       trade.realized == null ? "" : csvNumber(trade.realized, 6), trade.reason ?? "",
     ]);

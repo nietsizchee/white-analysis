@@ -28,7 +28,7 @@
   let lastError = "";
   let updateTimer = null;
   let drawnSignature = "";
-  const timeFormat = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const timeFormat = new Intl.DateTimeFormat("tr-TR", { timeZone: "Europe/Istanbul", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const volumeFormat = new Intl.NumberFormat("tr-TR", { notation: "compact", maximumFractionDigits: 2 });
 
   function addQuote(pair, last, open, volume, timestamp) {
@@ -205,7 +205,8 @@
       last ? "30 sn’de bir güncelleniyor" : "Binance verisi yükleniyor";
     const display = state + (last ? " · " + quotes.size + " çift" : "");
     if (byId("market-live-status").textContent !== display) byId("market-live-status").textContent = display;
-    byId("market-live-time").textContent = last ? "Son veri " + timeFormat.format(last) + " TSİ" : "";
+    const latestQuote = Math.max(0, ...[...quotes.values()].map(quote => quote.timestamp));
+    byId("market-live-time").textContent = latestQuote ? "Binance fiyat zamanı " + timeFormat.format(latestQuote) + " TSİ" : "";
   }
 
   function openChart(pair) {

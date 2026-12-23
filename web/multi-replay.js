@@ -52,7 +52,7 @@ const MultiReplay = (() => {
       peak = Math.max(peak, equity);
       drawdown = Math.max(drawdown, (peak - equity) / peak);
     }
-    return { start: history[start].time, end: history[end - 1].time + hour, equity, drawdown, realized,
+    return { firstClose: history[start].time + hour, lastClose: history[end - 1].time + hour, equity, drawdown, realized,
       buys, sells, wins, fees, open: positions.size };
   }
 
@@ -103,9 +103,6 @@ if (typeof document !== "undefined") (() => {
   const button = byId("replay-run");
   const status = byId("replay-status");
   const body = byId("replay-rows");
-  const date = new Intl.DateTimeFormat("tr-TR", {
-    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Istanbul",
-  });
   const endpoint = "https://data-api.binance.vision/api/v3/";
   async function read(path) {
     const response = await fetch(endpoint + path, { signal: AbortSignal.timeout(15_000), cache: "no-store" });
@@ -136,7 +133,7 @@ if (typeof document !== "undefined") (() => {
       result.periods.forEach((period, index) => {
         const row = body.insertRow();
         for (const value of [
-          ["İlk %60", "Son %40"][index], date.format(period.start) + " – " + date.format(period.end),
+          ["İlk %60", "Son %40"][index], fullDate.format(period.firstClose) + " – " + fullDate.format(period.lastClose),
           decimal(period.equity, 2), decimal(period.realized, 2), "%" + decimal(period.drawdown * 100, 2),
           period.buys + " / " + period.sells + " / " + period.open,
           period.sells ? "%" + decimal(period.wins / period.sells * 100, 1) : "—", decimal(period.fees, 3),
