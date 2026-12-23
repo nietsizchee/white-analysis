@@ -30,7 +30,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <button data-mode="paper" type="button" aria-pressed="false">Sanal portföy</button>
   </nav>
   <label id="market-select-label">İşlem çifti <select id="market-select" class="inline-select"></select></label>
-  <nav class="quick-nav" aria-label="Panel bölümleri"><a href="#risk">Strateji ve risk</a><a href="#live-market">Canlı piyasa</a><a href="#research">Coin tarayıcı</a><a href="#news">Haberler</a><a href="#cloud">Bulut portföyü</a><a href="#testnet">Testnet</a></nav>
+  <nav class="quick-nav" aria-label="Panel bölümleri"><a href="#risk">Strateji ve risk</a><a href="#live-market">Canlı piyasa</a><a href="#research">Coin tarayıcı</a><a href="#multi-replay">Çoklu geçmiş test</a><a href="#news">Haberler</a><a href="#cloud">Bulut portföyü</a><a href="#testnet">Testnet</a></nav>
   <p id="status" class="status" role="status"></p>
   <section class="metrics" aria-label="Portföy özeti">
     <div class="card"><p class="label">Portföy değeri</p><div id="equity" class="value">—</div></div>
@@ -103,6 +103,12 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <p class="small lab-status" id="scan-status" role="status"></p>
     <div class="table-wrap" tabindex="0" aria-label="Coin tarama sonuçları"><table><thead><tr><th scope="col">İşlem çifti</th><th scope="col">Son 24 saat</th><th scope="col">RSI</th><th scope="col">Puan</th><th scope="col">Sanal sinyal</th><th scope="col">Teyitler</th></tr></thead><tbody id="scan-rows"></tbody></table></div>
   </section>
+  <section class="panel lab-section" id="multi-replay" aria-labelledby="replay-title">
+    <div class="panelhead"><div><h2 id="replay-title">Çoklu coin geçmiş testi</h2><p class="lab-help">İki dönem ayrı ayrı 100 sanal USDT ile başlar. Saatlik kapanıştaki sinyal sonraki açılışta işlenir. Her işlemde %0,10 komisyon ve %0,05 fiyat kayması uygulanır.</p></div><button id="replay-run" type="button">Testi çalıştır</button></div>
+    <p class="small lab-status" id="replay-status" role="status"></p>
+    <div class="table-wrap" tabindex="0" aria-label="Çoklu coin geçmiş test sonuçları"><table><thead><tr><th scope="col">Dönem</th><th scope="col">Tarih · TSİ</th><th scope="col">Son değer · USDT</th><th scope="col">Gerçekleşen K/Z · USDT</th><th scope="col">Azami düşüş</th><th scope="col">Alış / Satış / Açık</th><th scope="col">Kârlı satış</th><th scope="col">Komisyon · USDT</th></tr></thead><tbody id="replay-rows"></tbody></table></div>
+    <p class="lab-help">Örneklem güncel hacme göre seçilen en fazla 12 Spot çiftinden oluşur. Açık pozisyonlar son kapanış fiyatıyla değerlenir. Geçmiş Testnet emir defteri ve anlık makas filtreleri simülasyona dahil değildir.</p>
+  </section>
   <section class="panel lab-section" id="news" aria-labelledby="news-title">
     <div class="panelhead"><div><h2 id="news-title">Piyasa haberleri</h2><p class="lab-help">Kaynak başlıkları işlem çiftlerine göre etiketlenir.</p></div><div class="actions"><select id="news-symbol" class="inline-select" aria-label="Haberlerde varlık filtresi"><option value="">Tüm haberler</option></select><button id="news-load" type="button">Haberleri getir</button></div></div>
     <p id="news-status" class="small lab-status" role="status"></p><ul id="news-items" class="news-list"></ul>
@@ -127,6 +133,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="engine.js"></script>
 <script src="app.js"></script>
 <script src="technical.js"></script>
+<script src="multi-replay.js"></script>
 <script src="lab.js"></script>
 <script src="market.js"></script>
 </body>
