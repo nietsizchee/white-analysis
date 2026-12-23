@@ -41,11 +41,7 @@
     return true;
   }
 
-  async function get(path) {
-    const response = await fetch(rest + path, { signal: AbortSignal.timeout(12_000), cache: "no-store" });
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    return response.json();
-  }
+  const get = path => SpotExchange.read(rest+path);
 
   async function snapshot() {
     if (fetching || document.hidden) return;

@@ -2,29 +2,9 @@
 
 const byId = id => document.getElementById(id);
 const buttons = [...document.querySelectorAll("[data-mode]")];
-const marketBase = "https://data-api.binance.vision/api/v3/klines";
 const fallbackSite = "https://white-analysis.pristinehotel32.chatgpt.site";
-async function exchangeTime() {
-  const start = Date.now();
-  const response = await fetch("https://data-api.binance.vision/api/v3/time", {
-    cache: "no-store", signal: AbortSignal.timeout(12000),
-  });
-  if (!response.ok) throw new Error("Binance saati doğrulanamadı.");
-  const { serverTime } = await response.json();
-  if (!Number.isSafeInteger(serverTime) || serverTime < start - 15000 || serverTime > Date.now() + 15000) {
-    throw new Error("Binance saat farkı yüksek. Cihaz saatini kontrol et.");
-  }
-  return serverTime;
-}
-
-async function loadMarketRows(symbol, limit = 1000, endTime) {
-  const url = new URL(marketBase);
-  url.search = new URLSearchParams({ symbol, interval: "1h", limit: String(limit) });
-  if (endTime !== undefined) url.searchParams.set("endTime", endTime);
-  const response = await fetch(url, { signal: AbortSignal.timeout(15_000), cache: "no-store" });
-  if (!response.ok) throw new Error("Binance verisi alınamadı (HTTP " + response.status + ").");
-  return response.json();
-}
+const exchangeTime = () => SpotExchange.time(undefined,true);
+const loadMarketRows = (symbol,limit=1000,endTime) => SpotExchange.rows(symbol,"1h",limit,endTime);
 async function loadMarket(symbol, limit = 1000) {
   const requestedAt = await exchangeTime();
   return WhiteAnalysis.marketCandles(await loadMarketRows(symbol, limit), requestedAt);

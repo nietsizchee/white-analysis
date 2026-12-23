@@ -42,6 +42,7 @@
   }
 
   if (staticHost) {
+    for(const id of ["testnet-check","testnet-disconnect","testnet-forget","testnet-form","testnet-connect"])byId(id).hidden=true;
     for (const id of ["news", "cloud", "testnet"]) {
       const link = document.createElement("a");
       link.className = "plain-link";
@@ -66,11 +67,7 @@
       " – " + fullDate.format(comparison[0].to) + " TSİ");
   });
 
-  async function marketJSON(url) {
-    const response = await fetch(url, { signal: AbortSignal.timeout(20000), cache: "no-store" });
-    if (!response.ok) throw new Error("Piyasa kaynağı yanıt vermedi (HTTP " + response.status + ").");
-    return response.json();
-  }
+  const marketJSON = url => SpotExchange.read(url);
 
   handle("scan", "scan-status", async () => {
     const table = byId("scan-rows");
@@ -79,13 +76,13 @@
     const [catalog, tickers, demo] = await Promise.all([
       marketJSON(root + "exchangeInfo?permissions=SPOT&symbolStatus=TRADING"),
       marketJSON(root + "ticker/24hr?symbolStatus=TRADING"),
-      staticHost ? marketJSON("https://testnet.binance.vision/api/v3/exchangeInfo?permissions=SPOT") :
-        api("testnet/catalog"),
+      (staticHost ? marketJSON("https://testnet.binance.vision/api/v3/exchangeInfo?permissions=SPOT") :
+        api("testnet/catalog")).then(data=>Array.isArray(data?.symbols)&&data.symbols.length?data:null).catch(()=>null),
     ]);
     const now = await exchangeTime();
     const active = item => item.quoteAsset === "USDT" && item.status === "TRADING" && item.isSpotTradingAllowed;
     const universe = catalog.symbols.filter(active);
-    const supported = new Set(demo.symbols.filter(x => active(x) && x.orderTypes.includes("MARKET") &&
+    const supported = new Set((demo?.symbols??[]).filter(x => active(x) && x.orderTypes.includes("MARKET") &&
       x.quoteOrderQtyMarketAllowed).map(x => x.symbol));
     const market = new Map(tickers.map(row => [row.symbol, row]));
     const excluded = { Testnet: 0, hacim: 0, makas: 0, veri: 0, mum: 0, sınır: 0 };
@@ -94,7 +91,7 @@
       const item = market.get(symbol);
       const bid = Number(item?.bidPrice), ask = Number(item?.askPrice);
       const volume = Number(item?.quoteVolume), age = now - Number(item?.closeTime);
-      if (!supported.has(symbol)) excluded.Testnet++;
+      if (demo && !supported.has(symbol)) excluded.Testnet++;
       else if (![bid, ask, volume, age].every(Number.isFinite) || age < -5000 || age > 120000 || bid <= 0 || ask < bid) excluded.veri++;
       else if (volume < 1000000) excluded.hacim++;
       else if (ask / bid > 1.004) excluded.makas++;
@@ -133,7 +130,7 @@
         stale ? "Eski veri" : item.entry ? (blocked ? "Alım kapalı" : "Alım adayı") : item.exit ? "Çıkış sinyali" : "Bekle",
         item.entry ? formatMarketPrice(item.invalidation) : "—", item.reasons.join(" · ") || "—"]);
     }
-    status("scan-status", fullDate.format(end) + " TSİ · Mum kapanışı " + fullDate.format(cutoff) +
+    status("scan-status", (demo?"":"Yalnız Spot · Testnet uygunluğu doğrulanamadı. ")+fullDate.format(end) + " TSİ · Mum kapanışı " + fullDate.format(cutoff) +
       " TSİ · " + universe.length + " aktif · " + results.length + " analiz · " +
       (universe.length - results.length) + " elendi (" +
       Object.entries(excluded).map(([key,n]) => key + " " + n).join(", ") + ") · " +
@@ -207,14 +204,229 @@
   });
   handle("cloud-settings", "cloud-status", async () => displayCloud(await api("cloud/settings", config)));
 
-  handle("testnet-check", "testnet-status", async () => {
+  const connectForm = byId("testnet-connect");
+  let keySaved = false;
+  let configured = false;
+  let orderRequest = null;
+  let sessionGeneration = 0;
+
+  function showTestnet(ready, editing = false) {
+    connectForm.hidden = staticHost || (configured && !editing);
+    byId("testnet-disconnect").hidden = staticHost || !configured;
+    byId("testnet-forget").hidden = staticHost || !keySaved;
+    byId("testnet-form").hidden = staticHost || !ready || editing;
+  }
+
+  async function restoreTestnet() {
+    const generation = ++sessionGeneration;
     const data = await api("testnet");
-    byId("testnet-form").hidden = !data.configured;
-    status("testnet-status", data.configured ? "Testnet emir arayüzü hazır." :
-      "Testnet hesabı henüz bağlı değil. Binance Spot Testnet anahtarları sunucu ayarlarına eklenmeli.");
+    if (generation !== sessionGeneration) return;
+    keySaved = data.saved;
+    configured = data.configured;
+    showTestnet(false);
+    if (!configured) {
+      status("testnet-status", "Spot Testnet HMAC anahtarlarını gir.");
+      return;
+    }
+    status("testnet-status", "Kayıtlı Testnet bağlantısı kontrol ediliyor…");
+    try {
+      await api("testnet/session", {});
+      if (generation !== sessionGeneration) return;
+      showTestnet(true);
+      status("testnet-status", "Testnet bağlantısı doğrulandı. Anahtarı tekrar girmen gerekmiyor.");
+    } catch (error) {
+      if (generation !== sessionGeneration) return;
+      showTestnet(false);
+      status("testnet-status", (keySaved ? "Anahtar şifreli kasada kayıtlı. " : "") + error.message, true);
+    }
+  }
+
+  if (!staticHost) {
+    showTestnet(false);
+    restoreTestnet().catch(error => status("testnet-status", error.message, true));
+  }
+  handle("testnet-check", "testnet-status", restoreTestnet);
+
+  connectForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const fields = connectForm.querySelectorAll("input, button");
+    const pending = { key: byId("testnet-key").value.trim(), secret: byId("testnet-secret").value.trim() };
+    const generation = ++sessionGeneration;
+    fields.forEach(field => field.disabled = true);
+    status("testnet-status", "Testnet bağlantısı doğrulanıyor…");
+    try {
+      const result = await api("testnet/session", { credentials: pending });
+      if (generation !== sessionGeneration) return;
+      keySaved = result.saved;
+      configured = true;
+      orderRequest = null;
+      showTestnet(true);
+      status("testnet-status", "Testnet doğrulandı ve anahtar şifreli olarak kaydedildi.");
+    } catch (error) {
+      if (generation === sessionGeneration) status("testnet-status", error.message, true);
+    } finally {
+      pending.key = pending.secret = "";
+      connectForm.reset();
+      fields.forEach(field => field.disabled = false);
+    }
   });
 
-  let orderRequest = null;
+  function editTestnet() {
+    sessionGeneration += 1;
+    orderRequest = null;
+    connectForm.reset();
+    showTestnet(false, true);
+    status("testnet-status", "Yeni anahtar doğrulanana kadar kayıtlı anahtar korunur.");
+  }
+
+  byId("testnet-disconnect").addEventListener("click", editTestnet);
+  handle("testnet-forget", "testnet-status", async () => {
+    if (!window.confirm("Şifreli Testnet anahtarı kaldırılsın ve otomatik demo işlemleri durdurulsun mu?")) return;
+    ++sessionGeneration;
+    await api("testnet/session", { forget: true });
+    orderRequest = null;
+    await restoreTestnet();
+    await getAuto();
+  });
+  window.addEventListener("pagehide", () => { ++sessionGeneration; connectForm.reset(); });
+
+  byId("testnet-auto-panel").hidden = staticHost;
+
+  const feeText = fees => Object.entries(fees).map(([asset, value]) => decimal(value, 8) + " " + asset).join(" · ");
+
+  function showLedger(data) {
+    const ledger = data.ledger;
+    const totals = byId("testnet-ledger-totals");
+    const fees = byId("testnet-ledger-fees");
+    const body = byId("testnet-ledger-rows");
+    body.replaceChildren();
+    if (ledger?.since != null) {
+      const summary = [fullDate.format(ledger.since) + " TSİ itibarıyla " +
+        ledger.buys + " alış · " + ledger.sells + " satış"];
+      if (ledger.knownSells) summary.push("Gerçekleşen K/Z " + decimal(ledger.realized, 4) + " USDT");
+      if (ledger.knownSells < ledger.sells) summary.push((ledger.sells - ledger.knownSells) + " satışta maliyet eksik");
+      if (ledger.unpricedSells) summary.push(ledger.unpricedSells + " satışta ayrı varlık komisyonu var");
+      totals.textContent = summary.join(" · ");
+      fees.textContent = "Toplam komisyon · " + (feeText(ledger.fees) || "0");
+    } else {
+      totals.textContent = "Henüz ayrıntılı gerçekleşme kaydı yok.";
+      fees.textContent = "";
+    }
+    for (const order of data.recentOrders ?? []) {
+      addRow(body, [
+        Number.isFinite(order.timestamp) ? fullDate.format(order.timestamp) : "—",
+        order.symbol, (sides[order.side] ?? order.side) + " · " + order.status,
+        decimal(order.executedQty ?? 0, 8), decimal(order.quoteAmount ?? 0, 4),
+        Number.isFinite(order.averagePrice) ? formatMarketPrice(order.averagePrice) : "—",
+        Number.isFinite(order.slippage) ? percent(order.slippage * 100) : "—",
+        order.fees ? feeText(order.fees) || "0" : "—",
+        Number.isFinite(order.realized) ? decimal(order.realized, 4) + (order.unpriced ? " (ayrı varlık komisyonu hariç)" : "") : "—",
+      ]);
+    }
+  }
+
+  function portfolioSummary(data) {
+    const container = byId("auto-values");
+    container.replaceChildren();
+    const realized = data.ledger?.knownSells === data.ledger?.sells ? data.ledger?.realized : null;
+    for (const [label, amount] of [["Toplam · USDT", data.equity], ["Nakit · USDT", data.cash],
+      ["Gerçekleşen K/Z", realized], ["Açık K/Z", data.unrealized]]) {
+      const card = document.createElement("div");
+      card.className = "card";
+      const title = document.createElement("p");
+      title.className = "label";
+      title.textContent = label;
+      const value = document.createElement("strong");
+      value.textContent = Number.isFinite(amount) ? decimal(amount, 4) : "—";
+      card.append(title, value);
+      container.append(card);
+    }
+    const rows = byId("auto-positions");
+    rows.replaceChildren();
+    for (const position of data.positions) {
+      const numbers = [position.basis, position.mark, position.stop, position.target];
+      addRow(rows, [position.symbol, decimal(position.quantity, 8),
+        ...numbers.map(price => Number.isFinite(price) ? formatMarketPrice(price) : "—")]);
+    }
+    const health = [];
+    const at = timestamp => fullDate.format(timestamp) + " TSİ";
+    if (data.lastSuccess) health.push("Başarılı tarama " + at(data.lastSuccess));
+    else health.push("Başarılı tarama zamanı henüz kaydedilmedi");
+    if (data.scan?.capturedAt) {
+      health.push("Veri zamanı " + at(data.scan.capturedAt));
+      health.push("Veri yaşı " + Math.max(0, Math.floor((Date.now() - data.scan.capturedAt) / 60000)) + " dk");
+    }
+    if (data.enabled && data.nextRun) health.push("Planlanan kontrol " + at(data.nextRun));
+    if (data.failure) health.push(at(data.failure.time) + " · " + data.failure.reason);
+    if (data.scan?.blocked) health.push(data.scan.blocked);
+    if (data.enabled && (!data.lastSuccess || Date.now() - data.lastSuccess > 4500000)) {
+      health.push("Güncel tarama doğrulanamadı");
+    }
+    if (data.dustCost) health.push("Satış sınırı altındaki maliyet " + decimal(data.dustCost, 6) + " USDT değerleme dışında");
+    byId("auto-health").textContent = health.join(" · ");
+  }
+
+  function showAuto(data) {
+    const lines = [data.enabled ? "Otomatik Testnet açık." : "Otomatik Testnet durduruldu."];
+    if (data.checked != null) lines.push("Son değerlendirilen kapanış " + fullDate.format(data.checked + 3_600_000) + " TSİ.");
+    if (data.pending) lines.push("Emir sonucu bekleniyor (" + data.pendingSymbol + " " + sides[data.pending] + ").");
+    if (data.lastOrder) lines.push("Son emir " + sides[data.lastOrder.side] + " · " + data.lastOrder.status + " · " + data.lastOrder.orderId + ".");
+    if (data.scan) lines.push("Piyasa " + data.scan.universe + " çift · Likidite/Testnet filtresi " + data.scan.eligible +
+      " · Geçerli mum analizi " + data.scan.evaluated + " · Alım adayı " + (data.scan.buyCandidates ?? data.scan.signals) +
+      (data.scan.riskOff ? " · Piyasa rejimi yeni alımları kapattı." : "."));
+    if (data.scan?.excluded) {
+      const x = data.scan.excluded;
+      lines.push("Elenenler · Testnet " + x.testnet + " · Hacim " + x.volume + " · Makas " + x.spread +
+        " · Eksik veya eski veri " + (x.missing + x.quality) + ".");
+    }
+    if (data.positions?.length) lines.push("Açık pozisyonlar (" + data.positions.length + "/5) " +
+      data.positions.map(item => item.symbol + " " + decimal(item.quantity, 8)).join(", ") + ".");
+    if (data.lastOrder?.symbol) lines.push("Son emir paritesi " + data.lastOrder.symbol + " · " +
+      decimal(data.lastOrder.quoteAmount ?? 0, 2) + " sanal USDT.");
+    if (data.residual) lines.push("Satış alt sınırındaki bakiye " + decimal(data.residual, 8) + " BTC.");
+    if (data.note) lines.push(data.note);
+    byId("testnet-auto-start").hidden = data.enabled;
+    byId("testnet-auto-confirm").parentElement.hidden = data.enabled;
+    byId("testnet-auto-stop").hidden = !data.enabled;
+    status("testnet-auto-status", lines.join(" "));
+    showLedger(data);
+    portfolioSummary(data);
+  }
+
+  async function getAuto() { showAuto(await api("testnet/auto")); }
+  if (!staticHost) {
+    const refreshAuto = () => getAuto().catch(error => status("testnet-auto-status", error.message, true));
+    refreshAuto();
+    setInterval(() => {
+      if (!document.hidden && byId("testnet-auto-panel").open) refreshAuto();
+    }, 60000);
+  }
+  handle("testnet-auto-refresh", "testnet-auto-status", getAuto);
+  handle("testnet-auto-check", "testnet-auto-status", async () => {
+    const result = await api("testnet/auto/check", {});
+    status("testnet-auto-status", "Emirsiz kontrol · Piyasa: " + (result.market.ok ? "bağlı" : result.market.reason) +
+      " · Hesap: " + (result.account.ok ? "yetkili" : result.account.reason), !result.market.ok || !result.account.ok);
+  });
+  handle("testnet-auto-rotate", "testnet-auto-status", async () => {
+    editTestnet();
+    connectForm.scrollIntoView({ block: "center" });
+    status("testnet-auto-status", "Yeni anahtar üstteki formdan doğrulanınca ortak kasaya kaydedilir.");
+  });
+  handle("testnet-auto-stop", "testnet-auto-status", async () => showAuto(await api("testnet/auto", { enabled: false })));
+  handle("testnet-auto-start", "testnet-auto-status", async () => {
+    const consent = byId("testnet-auto-confirm");
+    if (!consent.checked) throw new Error("Başlatmak için otomatik demo işlemlerini onayla.");
+    if (!configured) {
+      const state = await api("testnet/auto");
+      if (!state.positions?.length && !state.pending) throw new Error("Önce üstteki formdan Testnet’e bağlan.");
+    }
+    showAuto(await api("testnet/auto", { enabled: true }));
+    consent.checked = false;
+  });
+  byId("testnet-auto-panel").addEventListener("toggle", event => {
+    if (event.currentTarget.open) getAuto().catch(error => status("testnet-auto-status", error.message, true));
+  });
+
   const orderForm = byId("testnet-form");
   orderForm.addEventListener("input", event => {
     if (event.target.id !== "testnet-confirm") orderRequest = null;

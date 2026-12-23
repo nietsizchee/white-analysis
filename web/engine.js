@@ -52,7 +52,7 @@ const WhiteAnalysis = (() => {
       const quote = Number(row[7]);
       if (![open, high, low, close, volume, quote].every(Number.isFinite) ||
           low <= 0 || high < Math.max(open, close) || low > Math.min(open, close) ||
-          volume < 0 || quote < 0 || [row[5], row[7]].some(v => v == null || v === "")) {
+          volume < 0 || quote < 0 || [...row.slice(1,6), row[7]].some(v => !["number","string"].includes(typeof v)||String(v).trim()==="")) {
         throw new Error("Mum fiyatı veya hacmi geçersiz.");
       }
       closed.push(row);
@@ -71,15 +71,18 @@ const WhiteAnalysis = (() => {
     return values.slice(end - period, end).reduce((sum, value) => sum + value, 0) / period;
   }
 
-  function rsi(closes, i) {
-    let gains = 0;
-    let losses = 0;
-    for (let j = i - 13; j <= i; j += 1) {
-      const move = closes[j] - closes[j - 1];
-      gains += Math.max(move, 0);
-      losses -= Math.min(move, 0);
+  // Wilder RSI, seeded on the first 14 changes. Never read beyond the decision candle.
+  function rsi(closes, i=closes.length-1, smoothing="wilder") {
+    if(!Number.isInteger(i)||i<14||i>=closes.length)return null;
+    let gains=0,losses=0;
+    const start=smoothing==="simple"?i-13:1;
+    for(let j=start;j<=i;j++){
+      const d=closes[j]-closes[j-1];
+      if(!Number.isFinite(d))return null;
+      if(j<start+14){gains+=Math.max(0,d)/14;losses+=Math.max(0,-d)/14;}
+      else {gains=(13*gains+Math.max(0,d))/14;losses=(13*losses+Math.max(0,-d))/14;}
     }
-    return gains + losses > 0 ? 100 * gains / (gains + losses) : 50;
+    return gains+losses?100*gains/(gains+losses):50;
   }
 
   function decision(closes, i) {
@@ -222,7 +225,10 @@ const WhiteAnalysis = (() => {
           state.entryCost = null;
           state.quantity = 0;
         }
-        state.trades.unshift({ time, side: state.pending, price, size, fee, realized, reason: state.pendingReason ?? null });
+        if(![price,size,fee,state.cash].every(Number.isFinite)||state.cash<0||size<=0)
+          throw new Error("Sanal bakiye doğrulanamadı.");
+        state.trades.unshift({ id:"local-"+time+"-"+state.pending, status:"closed", filled:size, remaining:0,
+          cashAfter:state.cash,executedAt:time, time, side: state.pending, price, size, fee, realized, reason: state.pendingReason ?? null });
         state.trades.length = Math.min(state.trades.length, 200);
         state.count += 1;
       }
@@ -253,7 +259,7 @@ const WhiteAnalysis = (() => {
     });
   }
 
-  return { closedRows, demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
+  return { rsi, closedRows, demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
 })();
 
 if (typeof module !== "undefined") module.exports = WhiteAnalysis;

@@ -1,0 +1,8 @@
+{
+  "name": "white-analysis",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/dev.mjs"
+  }
+}

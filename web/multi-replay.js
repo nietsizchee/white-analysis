@@ -129,11 +129,7 @@ if (typeof document !== "undefined") (() => {
   const status = byId("replay-status");
   const body = byId("replay-rows");
   const endpoint = "https://data-api.binance.vision/api/v3/";
-  async function read(path) {
-    const response = await fetch(endpoint + path, { signal: AbortSignal.timeout(15_000), cache: "no-store" });
-    if (!response.ok) throw new Error("Binance verisi alınamadı (HTTP " + response.status + ").");
-    return response.json();
-  }
+  const read = path => SpotExchange.read(endpoint+path);
 
   button.addEventListener("click", async () => {
     button.disabled = true;

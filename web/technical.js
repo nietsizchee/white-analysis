@@ -24,6 +24,8 @@ const Technical = (() => {
       }
       const [open, high, low, close] = row.slice(1, 5).map(Number);
       const volume = Number(row[row.length === 6 ? 5 : 7]);
+      if ([...row.slice(1,6),row.length===12?row[7]:volume].some(x=>
+          !["string","number"].includes(typeof x)||String(x).trim()===""||!Number.isFinite(Number(x))||Number(x)<0))return null;
       if (t % hour || ![t, open, high, low, close, volume].every(Number.isFinite) || low <= 0 ||
           high < Math.max(open, close) || low > Math.min(open, close) || volume < 0 ||
           (row.length === 12 && Number(row[6]) !== t + hour - 1)) return null;
@@ -65,10 +67,7 @@ const Technical = (() => {
     const macd = slow.map((value, i) => fast[i + 14] - value);
     const signal = series(macd, 9);
     const difference = macd.at(-1) - signal.at(-1);
-    const moves = close.slice(1).map((value, i) => value - close[i]);
-    const gain = series(moves.map(n => Math.max(n, 0)), 14, 1 / 14).at(-1);
-    const loss = series(moves.map(n => Math.max(-n, 0)), 14, 1 / 14).at(-1);
-    const rsi = gain + loss ? 100 * gain / (gain + loss) : 50;
+    const rsi=(typeof module!=="undefined"?require("./engine.js"):WhiteAnalysis).rsi(close);
     const atr = series(bars.slice(1).map((bar, i) => Math.max(bar.high - bar.low,
       Math.abs(bar.high - close[i]), Math.abs(bar.low - close[i]))), 14, 1 / 14).at(-1);
     const volatility = atr / last.close;
