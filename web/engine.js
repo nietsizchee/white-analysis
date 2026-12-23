@@ -33,15 +33,38 @@ const WhiteAnalysis = (() => {
     }));
   }
 
-  function marketCandles(rows, requestedAt) {
-    if (!Array.isArray(rows)) throw new Error("Binance geçerli bir mum listesi döndürmedi.");
-    const candles = rows.filter(row => Number(row[6]) < requestedAt).map(row => ({
-      time: Number(row[0]), open: Number(row[1]), close: Number(row[4]),
-    }));
-    if (candles.at(-1)?.time !== (Math.floor(requestedAt / hour) - 1) * hour) {
-      throw new Error("Son kapanan mum henüz hazır değil.");
+  function closedRows(rows, now, interval = hour) {
+    if (!Array.isArray(rows) || !Number.isSafeInteger(now) || !Number.isSafeInteger(interval) || interval <= 0) {
+      throw new Error("Geçersiz zaman veya mum listesi.");
     }
-    return candles;
+    const cutoff = Math.floor(now / interval) * interval;
+    let previous;
+    const closed = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 12 || !Number.isSafeInteger(row[0]) ||
+          row[0] < 0 || row[0] % interval || row[0] > cutoff || row[6] !== row[0] + interval - 1 ||
+          (previous !== undefined && row[0] !== previous + interval)) {
+        throw new Error("Mum zamanı geçersiz, eksik veya tekrarlı.");
+      }
+      previous = row[0];
+      if (row[0] === cutoff) continue;
+      const [open, high, low, close, volume] = row.slice(1, 6).map(Number);
+      const quote = Number(row[7]);
+      if (![open, high, low, close, volume, quote].every(Number.isFinite) ||
+          low <= 0 || high < Math.max(open, close) || low > Math.min(open, close) ||
+          volume < 0 || quote < 0 || [row[5], row[7]].some(v => v == null || v === "")) {
+        throw new Error("Mum fiyatı veya hacmi geçersiz.");
+      }
+      closed.push(row);
+    }
+    if (closed.at(-1)?.[0] !== cutoff - interval) throw new Error("Son kapanan mum henüz hazır değil.");
+    return closed;
+  }
+
+  function marketCandles(rows, requestedAt) {
+    return closedRows(rows, requestedAt).map(row => ({
+      time: row[0], open: Number(row[1]), close: Number(row[4]),
+    }));
   }
 
   function average(values, period, end) {
@@ -230,7 +253,7 @@ const WhiteAnalysis = (() => {
     });
   }
 
-  return { demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
+  return { closedRows, demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
 })();
 
 if (typeof module !== "undefined") module.exports = WhiteAnalysis;

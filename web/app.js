@@ -4,15 +4,29 @@ const byId = id => document.getElementById(id);
 const buttons = [...document.querySelectorAll("[data-mode]")];
 const marketBase = "https://data-api.binance.vision/api/v3/klines";
 const fallbackSite = "https://white-analysis.pristinehotel32.chatgpt.site";
-async function loadMarketRows(symbol, limit = 1000) {
+async function exchangeTime() {
+  const start = Date.now();
+  const response = await fetch("https://data-api.binance.vision/api/v3/time", {
+    cache: "no-store", signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) throw new Error("Binance saati doğrulanamadı.");
+  const { serverTime } = await response.json();
+  if (!Number.isSafeInteger(serverTime) || serverTime < start - 15000 || serverTime > Date.now() + 15000) {
+    throw new Error("Binance saat farkı yüksek. Cihaz saatini kontrol et.");
+  }
+  return serverTime;
+}
+
+async function loadMarketRows(symbol, limit = 1000, endTime) {
   const url = new URL(marketBase);
   url.search = new URLSearchParams({ symbol, interval: "1h", limit: String(limit) });
+  if (endTime !== undefined) url.searchParams.set("endTime", endTime);
   const response = await fetch(url, { signal: AbortSignal.timeout(15_000), cache: "no-store" });
   if (!response.ok) throw new Error("Binance verisi alınamadı (HTTP " + response.status + ").");
   return response.json();
 }
 async function loadMarket(symbol, limit = 1000) {
-  const requestedAt = Date.now();
+  const requestedAt = await exchangeTime();
   return WhiteAnalysis.marketCandles(await loadMarketRows(symbol, limit), requestedAt);
 }
 const storageKey = "white-analysis.paper.btcusdt.1h.v1";
@@ -93,8 +107,9 @@ function plot(canvas, points, series) {
     else ctx.stroke();
   }
   ctx.fillStyle = "#52686d";
-  ctx.fillText(date.format(points[0].time), left, height - 9);
-  if (points.length > 1) {
+  const showBoth = points.length > 1 && right - left > 210;
+  ctx.fillText(date.format(showBoth ? points[0].time : points.at(-1).time), left, height - 9);
+  if (showBoth) {
     ctx.textAlign = "right";
     ctx.fillText(date.format(points.at(-1).time), right, height - 9);
   }
@@ -232,9 +247,9 @@ async function run() {
     if (id !== request) return;
     render(candles, result);
     const lastClose = fullDate.format(candles.at(-1).time + 3_600_000);
-    status.textContent = selected === "demo" ? "Demo · " + fullDate.format(candles[0].time + 3_600_000) + " – " + lastClose + " TSİ · 100 sanal USDT" :
+    status.textContent = selected === "demo" ? "Kurgusal örnek · " + fullDate.format(candles[0].time + 3_600_000) + " – " + lastClose + " TSİ · 100 sanal USDT" :
       (selected === "backtest" ? "Binance geçmiş verisi" : "Binance piyasa verisi") +
-      " · Son kapanış " + lastClose + " TSİ";
+      " · Mum açılışı " + fullDate.format(candles.at(-1).time) + " · Kapanış " + lastClose + " TSİ";
   } catch (error) {
     if (id !== request) return;
     status.className = "status error";

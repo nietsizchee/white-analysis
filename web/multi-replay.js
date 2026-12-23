@@ -1,6 +1,7 @@
 "use strict";
 
 const MultiReplay = (() => {
+  const risk = typeof module !== "undefined" ? require("./risk.js") : PortfolioRisk;
   const feeRate = .001;
   const slippage = .0005;
   const initialCash = 100;
@@ -9,10 +10,20 @@ const MultiReplay = (() => {
 
   function simulate(history, start, end) {
     const positions = new Map();
+    let session, gain = 0, loss = 0, previousValue = initialCash;
+    const returns = [];
+    const baseline = new Map();
+    for (const [symbol, bar] of history[start].bars) {
+      baseline.set(symbol, initialCash / history[start].bars.size / (bar.open * (1 + slippage) * (1 + feeRate)));
+    }
     let cash = initialCash, peak = cash, equity = cash, drawdown = 0;
     let buys = 0, sells = 0, wins = 0, fees = 0, realized = 0;
     for (let index = start; index < end; index++) {
       const { bars, riskOff } = history[index];
+      session = risk.session(session, history[index].time, equity);
+      let available = cash;
+      let operations = 0;
+      const sold = new Set();
       for (const [symbol, position] of positions) {
         const bar = bars.get(symbol);
         const signal = bar.previous;
@@ -26,18 +37,25 @@ const MultiReplay = (() => {
         fees += fee;
         sells++;
         if (profit > 0) wins++;
+        gain += Math.max(0, profit);
+        loss += Math.max(0, -profit);
+        operations++;
+        sold.add(symbol);
         positions.delete(symbol);
       }
-      if (!riskOff && positions.size < 5) {
+      if (!riskOff && !session.locked && positions.size < 5) {
         const candidates = [...bars].filter(([symbol, bar]) =>
-          !positions.has(symbol) && bar.previous.entry && bar.volume >= 1_000_000 &&
+          !sold.has(symbol) && !positions.has(symbol) && bar.previous.entry && bar.volume >= 1_000_000 &&
           Math.abs(bar.open / bar.previous.price - 1) <= .025);
         candidates.sort(([, a], [, b]) => b.previous.score - a.previous.score || b.volume - a.volume);
         for (const [symbol, bar] of candidates) {
-          if (positions.size === 5 || cash < 5) break;
-          const riskBudget = .8 * bar.previous.price / (2 * bar.previous.atr);
-          const budget = Math.floor(Math.min(20, riskBudget, cash / 1.002) * 100) / 100;
-          if (!Number.isFinite(budget) || budget < 5) continue;
+          if (positions.size === 5 || available < 5 || operations >= 8) break;
+          const held = [...positions].map(([pair, pos]) =>
+            ({ ...pos, amount: pos.quantity, changes: bars.get(pair).changes }));
+          const budget = risk.budget(bar.previous, available, held, bar.changes);
+          if (!budget) continue;
+          available -= budget * 1.002;
+          operations++;
           const fee = budget * feeRate;
           const quantity = budget / (bar.open * (1 + slippage));
           const cost = budget + fee;
@@ -49,16 +67,23 @@ const MultiReplay = (() => {
       }
       equity = cash;
       for (const [symbol, position] of positions) equity += bars.get(symbol).close * position.quantity;
+      returns.push(equity / previousValue - 1);
+      previousValue = equity;
       peak = Math.max(peak, equity);
       drawdown = Math.max(drawdown, (peak - equity) / peak);
     }
-    return { firstClose: history[start].time + hour, lastClose: history[end - 1].time + hour, equity, drawdown, realized,
+    let benchmark = 0;
+    for (const [symbol, amount] of baseline) benchmark += history[end - 1].bars.get(symbol).close * amount;
+    const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+    const volatility = Math.sqrt(returns.reduce((sum, r) => sum + (r - mean) ** 2, 0) / returns.length);
+    return { benchmark, gain, loss, volatility, firstClose: history[start].time + hour, lastClose: history[end - 1].time + hour, equity, drawdown, realized,
       buys, sells, wins, fees, open: positions.size };
   }
 
   function run(rawSeries, now, technical) {
     const cutoff = Math.floor(now / hour) * hour;
-    const closed = rows => rows.filter(row => Array.isArray(row) && Number(row[0]) < cutoff);
+    const engine = typeof module !== "undefined" ? require("./engine.js") : WhiteAnalysis;
+    const closed = rows => engine.closedRows(rows, now);
     const btc = closed(rawSeries.BTCUSDT ?? []);
     if (btc.length < 720 || Number(btc.at(-1)[0]) !== cutoff - hour) {
       throw new Error("BTC için en az 720 güncel, kesintisiz saatlik mum gerekiyor.");
@@ -86,7 +111,7 @@ const MultiReplay = (() => {
         if (!previous) throw new Error(symbol + " için geçmiş mum verisi doğrulanamadı.");
         const volume = rows.slice(i - 24, i).reduce((sum, row) => sum + Number(row[7]), 0);
         if (previous.price > Number(rows[i - 25][4])) advances++;
-        bars.set(symbol, { previous, volume, open: Number(rows[i][1]), close: Number(rows[i][4]) });
+        bars.set(symbol, { previous, volume, changes: risk.returns(rows.slice(i - 49, i)), open: Number(rows[i][1]), close: Number(rows[i][4]) });
       }
       history.push({ time: time[i], bars, riskOff: !bars.get("BTCUSDT").previous.upperTrend && advances / bars.size < .48 });
     }
@@ -94,7 +119,7 @@ const MultiReplay = (() => {
     return { pairs: [...markets.keys()], periods: [simulate(history, 0, split), simulate(history, split, history.length)] };
   }
 
-  return { run };
+  return { run, simulate };
 })();
 
 if (typeof module !== "undefined") module.exports = MultiReplay;
@@ -116,7 +141,7 @@ if (typeof document !== "undefined") (() => {
     status.classList.remove("error");
     status.textContent = "Saatlik Binance geçmişi alınıyor…";
     try {
-      const now = Date.now();
+      const now = await exchangeTime();
       const [catalog, tickers] = await Promise.all([
         read("exchangeInfo?permissions=SPOT&symbolStatus=TRADING"),
         read("ticker/24hr?type=MINI&symbolStatus=TRADING"),
@@ -137,6 +162,8 @@ if (typeof document !== "undefined") (() => {
           decimal(period.equity, 2), decimal(period.realized, 2), "%" + decimal(period.drawdown * 100, 2),
           period.buys + " / " + period.sells + " / " + period.open,
           period.sells ? "%" + decimal(period.wins / period.sells * 100, 1) : "—", decimal(period.fees, 3),
+          percent(period.equity - 100), percent(period.benchmark - 100),
+          period.loss ? decimal(period.gain / period.loss, 2) : "—", percent(period.volatility * 100),
         ]) row.insertCell().textContent = value;
       });
       status.textContent = result.pairs.length + "/" + symbols.length + " çift değerlendirildi · " + result.pairs.join(", ");

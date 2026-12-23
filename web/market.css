@@ -19,3 +19,21 @@
   .market-controls .market-favorites input { width: 18px; }
   .live-market th, .live-market td { padding: 7px; }
 }
+
+#auto-values { margin: 1rem 0; }
+#auto-values strong { font-variant-numeric: tabular-nums; font-size: 1.2rem; }
+#auto-health, #testnet-auto-status { line-height: 1.65; overflow-wrap: anywhere; }
+#testnet-auto-panel .table-wrap { margin: 1rem 0; }
+#testnet-auto-panel { border-top: 1px solid var(--line); padding-top: 1rem; }
+#testnet-auto-panel summary { font-size: 1.1rem; }
+#walk-forward .table-wrap, #multi-replay .table-wrap { margin-bottom: .8rem; }
+#research td:last-child { white-space: normal; min-width: 18rem; }
+.table-wrap { max-width: 100%; overflow-x: auto; }
+#walk-forward select { max-width: 100%; }
+@media (max-width: 720px) {
+  .panelhead, .actions, .tabs { flex-wrap: wrap; }
+  .panel, .card, .lab-controls > *, .panelhead > * { min-width: 0; }
+  .panelhead select, .lab-controls input { max-width: 100%; }
+  .tabs button { font-size: .875rem; padding: .6rem; }
+  .lab-help, .small { overflow-wrap: anywhere; }
+}

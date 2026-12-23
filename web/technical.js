@@ -11,19 +11,24 @@ const Technical = (() => {
   }
 
   function candles(rows, now = Date.now()) {
-    if (!Array.isArray(rows) || rows.length > 140) return null;
+    if (!Number.isSafeInteger(now) || !Array.isArray(rows) || rows.length > 140) return null;
     const last = Math.floor(now / hour) * hour - hour;
-    const bars = rows.flatMap(row => {
-      if (!Array.isArray(row) || ![6, 12].includes(row.length)) return [];
+    const bars = [];
+    for (const [index, row] of rows.entries()) {
+      if (!Array.isArray(row) || ![6, 12].includes(row.length)) return null;
       const t = Number(row[0]);
-      if (t > last) return [];
+      if (!Number.isSafeInteger(row[0]) || t < 0 || t > last + hour || row[row.length === 6 ? 5 : 7] == null) return null;
+      if (t === last + hour) {
+        if (index !== rows.length - 1 || row.length !== 12 || row[6] !== t + hour - 1) return null;
+        continue;
+      }
       const [open, high, low, close] = row.slice(1, 5).map(Number);
       const volume = Number(row[row.length === 6 ? 5 : 7]);
       if (t % hour || ![t, open, high, low, close, volume].every(Number.isFinite) || low <= 0 ||
           high < Math.max(open, close) || low > Math.min(open, close) || volume < 0 ||
-          (row.length === 12 && Number(row[6]) !== t + hour - 1)) return [];
-      return [{ t, open, high, low, close, volume }];
-    });
+          (row.length === 12 && Number(row[6]) !== t + hour - 1)) return null;
+      bars.push({ t, open, high, low, close, volume, baseVolume: row.length === 12 ? Number(row[5]) : NaN });
+    }
     if (bars.length < 96 || bars.at(-1)?.t !== last ||
         bars.some((bar, i) => i && bar.t - bars[i - 1].t !== hour)) return null;
     return bars;
@@ -99,7 +104,17 @@ const Technical = (() => {
     const exit = last.close < support || (!trend && difference < 0) || (bearishEngulf && difference < 0);
     const entry = upperTrend && trend && difference > 0 && rsi >= 48 && rsi <= 72 &&
       relativeVolume >= 1.15 && setup && volatility >= .001 && volatility <= .065 && !exit;
-    return { time: last.t, price: last.close, rsi, atr, score, entry, exit, upperTrend, reasons, fib };
+    const session = bars.filter(bar => Math.floor(bar.t / 86400000) === Math.floor(last.t / 86400000));
+    const baseVolume = session.reduce((sum, bar) => sum + bar.baseVolume, 0);
+    const vwap = baseVolume > 0 ? session.reduce((sum, bar) => sum + bar.volume, 0) / baseVolume : null;
+    const band = close.slice(-20);
+    const middle = avg(band);
+    const deviation = Math.sqrt(avg(band.map(value => (value - middle) ** 2)));
+    const indicators = { trend, upperTrend, macd: difference > 0, momentum: rsi >= 48 && rsi <= 72,
+      volatility: volatility >= .001 && volatility <= .065, volume: relativeVolume >= 1.15,
+      breakout, baseBreak, hammer, engulf, fibBounce, vwap: vwap == null ? null : last.close > vwap,
+      bollinger: last.close > middle + 2 * deviation };
+    return { indicators, support, resistance, invalidation: last.close - 2 * atr, time: last.t, price: last.close, rsi, atr, score, entry, exit, upperTrend, reasons, fib };
   }
 
   return { evaluate, hour };

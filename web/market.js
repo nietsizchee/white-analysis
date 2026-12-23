@@ -21,6 +21,7 @@
   let socket = null;
   let droppedAt = 0;
   let liveAt = 0;
+  let clockOffset = null;
   let refreshedAt = 0;
   let metadataAt = 0;
   let attemptedAt = 0;
@@ -32,7 +33,8 @@
   const volumeFormat = new Intl.NumberFormat("tr-TR", { notation: "compact", maximumFractionDigits: 2 });
 
   function addQuote(pair, last, open, volume, timestamp) {
-    if (!pairs.has(pair) || ![last, open, volume, timestamp].every(Number.isFinite) ||
+    const age = Date.now() + clockOffset - timestamp;
+    if (clockOffset === null || age < -5000 || age > 120000 || !pairs.has(pair) || ![last, open, volume, timestamp].every(Number.isFinite) ||
         last <= 0 || open <= 0 || volume < 0 || timestamp <= 0 ||
         (quotes.get(pair)?.timestamp ?? 0) > timestamp) return false;
     quotes.set(pair, { pair, last, change: (last / open - 1) * 100, volume, timestamp });
@@ -51,9 +53,10 @@
     attemptedAt = Date.now();
     try {
       const refreshPairs = !pairs.size || Date.now() - metadataAt >= 600_000;
-      const [list, tickers] = await Promise.all([
+      const [list, tickers, clock] = await Promise.all([
         refreshPairs ? get("exchangeInfo?permissions=SPOT&symbolStatus=TRADING") : null,
         get("ticker/24hr?type=MINI&symbolStatus=TRADING"),
+        exchangeTime(),
       ]);
       if (!Array.isArray(tickers)) throw new Error("Geçersiz fiyat listesi");
       if (list) {
@@ -66,6 +69,7 @@
         for (const symbol of quotes.keys()) if (!pairs.has(symbol)) quotes.delete(symbol);
         metadataAt = Date.now();
       }
+      clockOffset = clock - Date.now();
       tickers.forEach(row => addQuote(row.symbol, Number(row.lastPrice), Number(row.openPrice),
         Number(row.quoteVolume), Number(row.closeTime)));
       if (!quotes.size) throw new Error("Binance fiyat döndürmedi");
@@ -203,9 +207,11 @@
     const last = Math.max(refreshedAt, liveAt);
     const state = connected ? "Canlı akış" : lastError ? (quotes.size ? "Bağlantı kesildi · Son alınan fiyatlar" : "Binance verisi alınamadı") :
       last ? "30 sn’de bir güncelleniyor" : "Binance verisi yükleniyor";
-    const display = state + (last ? " · " + quotes.size + " çift" : "");
+    const newest = Math.max(0, ...[...quotes.values()].map(quote => quote.timestamp));
+    const stale = newest && Date.now() + clockOffset - newest > 120000;
+    const display = (stale ? "Gecikmiş veri" : state) + (last ? " · " + quotes.size + " çift" : "");
     if (byId("market-live-status").textContent !== display) byId("market-live-status").textContent = display;
-    const latestQuote = Math.max(0, ...[...quotes.values()].map(quote => quote.timestamp));
+    const latestQuote = newest;
     byId("market-live-time").textContent = latestQuote ? "Binance fiyat zamanı " + timeFormat.format(latestQuote) + " TSİ" : "";
   }
 

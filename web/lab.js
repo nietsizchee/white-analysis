@@ -66,45 +66,101 @@
       " – " + fullDate.format(comparison[0].to) + " TSİ");
   });
 
+  async function marketJSON(url) {
+    const response = await fetch(url, { signal: AbortSignal.timeout(20000), cache: "no-store" });
+    if (!response.ok) throw new Error("Piyasa kaynağı yanıt vermedi (HTTP " + response.status + ").");
+    return response.json();
+  }
+
   handle("scan", "scan-status", async () => {
-    const catalog = await fetch("https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING", {
-      signal: AbortSignal.timeout(12000), cache: "no-store",
-    });
-    if (!catalog.ok) throw new Error("Binance işlem çifti listesi alınamadı.");
-    const universe = (await catalog.json()).symbols.filter(item =>
-      item.quoteAsset === "USDT" && item.status === "TRADING" && item.isSpotTradingAllowed).map(item => item.symbol);
-    const now = Date.now();
-    const results = [];
-    let next = 0, processed = 0, limited = false;
-    status("scan-status", "Tarama başladı · " + universe.length + " çift");
-    await Promise.all(Array.from({ length: 12 }, async () => {
-      while (!limited && next < universe.length) {
-        const pair = universe[next++];
-        try {
-          const rows = await loadMarketRows(pair, 105);
-          const reading = Technical.evaluate(rows, now);
-          if (reading) {
-            const closed = rows.filter(row => Number(row[6]) < now);
-            results.push({ pair, change: (Number(closed.at(-1)[4]) / Number(closed.at(-25)[4]) - 1) * 100, ...reading });
-          }
-        } catch (error) {
-          if (/HTTP (418|429)/.test(error.message)) limited = true;
-        }
-        processed++;
-        if (processed % 15 === 0) status("scan-status", processed + "/" + universe.length + " çift kontrol edildi · " + results.length + " geçerli");
-      }
-    }));
-    if (!results.length) throw new Error("Geçerli kapanmış mum alınamadı.");
     const table = byId("scan-rows");
     table.replaceChildren();
-    for (const item of results.sort((a, b) => Number(b.entry) - Number(a.entry) || b.score - a.score || a.pair.localeCompare(b.pair))) {
-      addRow(table, [item.pair, percent(item.change), decimal(item.rsi, 1), item.score,
-        item.entry ? "Alım adayı" : item.exit ? "Çıkış sinyali" : "Bekle", item.reasons.join(" · ") || "—"]);
+    const root = "https://data-api.binance.vision/api/v3/";
+    const [catalog, tickers, demo] = await Promise.all([
+      marketJSON(root + "exchangeInfo?permissions=SPOT&symbolStatus=TRADING"),
+      marketJSON(root + "ticker/24hr?symbolStatus=TRADING"),
+      staticHost ? marketJSON("https://testnet.binance.vision/api/v3/exchangeInfo?permissions=SPOT") :
+        api("testnet/catalog"),
+    ]);
+    const now = await exchangeTime();
+    const active = item => item.quoteAsset === "USDT" && item.status === "TRADING" && item.isSpotTradingAllowed;
+    const universe = catalog.symbols.filter(active);
+    const supported = new Set(demo.symbols.filter(x => active(x) && x.orderTypes.includes("MARKET") &&
+      x.quoteOrderQtyMarketAllowed).map(x => x.symbol));
+    const market = new Map(tickers.map(row => [row.symbol, row]));
+    const excluded = { Testnet: 0, hacim: 0, makas: 0, veri: 0, mum: 0, sınır: 0 };
+    const targets = [];
+    for (const { symbol } of universe) {
+      const item = market.get(symbol);
+      const bid = Number(item?.bidPrice), ask = Number(item?.askPrice);
+      const volume = Number(item?.quoteVolume), age = now - Number(item?.closeTime);
+      if (!supported.has(symbol)) excluded.Testnet++;
+      else if (![bid, ask, volume, age].every(Number.isFinite) || age < -5000 || age > 120000 || bid <= 0 || ask < bid) excluded.veri++;
+      else if (volume < 1000000) excluded.hacim++;
+      else if (ask / bid > 1.004) excluded.makas++;
+      else targets.push(symbol);
     }
-    status("scan-status", results.length + "/" + universe.length + " çift analiz edildi · " +
-      results.filter(item => item.entry).length + " alım adayı" +
-      (limited ? " · Binance istek sınırına ulaşıldı" : " · " + (universe.length - results.length) + " çiftte veri yetersiz veya eksik"));
+    const cutoff = Math.floor(now / Technical.hour) * Technical.hour;
+    const results = [];
+    let limited = false, processed = 0;
+    for (let start = 0; start < targets.length && !limited; start += 6) {
+      const batch = targets.slice(start, start + 6);
+      await Promise.all(batch.map(async (pair, i) => {
+        await new Promise(resolve => setTimeout(resolve, i * 120));
+        if (limited) return;
+        try {
+          const raw = await loadMarketRows(pair, 105, cutoff - 1);
+          const rows = WhiteAnalysis.closedRows(raw, now);
+          const reading = Technical.evaluate(rows, now);
+          if (!reading || rows.length !== 105) throw new Error("Eksik veri");
+          results.push({ pair, change: (reading.price / Number(rows.at(-25)[4]) - 1) * 100, ...reading });
+        } catch (error) {
+          if (/HTTP (418|429)/.test(error.message)) limited = true;
+          excluded.mum++;
+        }
+        processed++;
+      }));
+      status("scan-status", universe.length + " aktif çift · " + processed + "/" + targets.length + " uygun çift tarandı");
+    }
+    excluded.sınır = targets.length - processed;
+    const end = await exchangeTime();
+    const stale = Math.floor(end / Technical.hour) * Technical.hour !== cutoff || end - now > 480000;
+    const breadth = universe.filter(x => Number(market.get(x.symbol)?.priceChangePercent) > 0).length / universe.length;
+    const bitcoin = results.find(x => x.pair === "BTCUSDT");
+    const blocked = stale || limited || !bitcoin || (!bitcoin.upperTrend && breadth < .48);
+    for (const item of results.sort((a,b) => Number(b.entry) - Number(a.entry) || b.score - a.score)) {
+      addRow(table, [item.pair, percent(item.change), decimal(item.rsi, 1), item.score,
+        stale ? "Eski veri" : item.entry ? (blocked ? "Alım kapalı" : "Alım adayı") : item.exit ? "Çıkış sinyali" : "Bekle",
+        item.entry ? formatMarketPrice(item.invalidation) : "—", item.reasons.join(" · ") || "—"]);
+    }
+    status("scan-status", fullDate.format(end) + " TSİ · Mum kapanışı " + fullDate.format(cutoff) +
+      " TSİ · " + universe.length + " aktif · " + results.length + " analiz · " +
+      (universe.length - results.length) + " elendi (" +
+      Object.entries(excluded).map(([key,n]) => key + " " + n).join(", ") + ") · " +
+      (blocked ? "Alım kapalı · " + (stale ? "veri eski" : limited ? "istek sınırı" : !bitcoin ? "BTC eksik" : "piyasa zayıf") :
+        results.filter(x => x.entry).length + " teknik aday"), stale || limited || !bitcoin);
   });
+
+  const labels = { current: "1 saat + 4 saat", hourly: "Yalnız 1 saat", short: "15 dk teyidi",
+    daily: "Günlük teyit", vwap: "Günlük VWAP", bands: "Bollinger üst bant", breakout: "Direnç kırılımı",
+    candles: "Çekiç veya yutan", fib: "Fibonacci", doubleBottom: "Çift dip", selected: "Eğitimde seçilen" };
+  selectOptions("study-filter", Object.entries(labels));
+  function renderStudy() {
+    const body = byId("study-body");
+    body.replaceChildren();
+    const filter = byId("study-filter").value;
+    for (const fold of Research.folds) {
+      const name = filter === "selected" ? fold.selected : filter;
+      const x = fold.test[name];
+      const training = fold.train.find(row => row[0] === name);
+      addRow(body, [fullDate.format(x.firstClose) + " – " + fullDate.format(x.lastClose), labels[name],
+        percent(training[1] - 100), percent(x.equity - 100), percent(x.benchmark - 100), percent(100 * x.drawdown),
+        x.loss > 0 ? decimal(x.gain / x.loss, 2) : "—", x.sells ? percent(x.wins * 100 / x.sells) : "—",
+        x.sells, percent(x.volatility * 100), decimal(x.fees, 3)]);
+    }
+  }
+  byId("study-filter").addEventListener("change", renderStudy);
+  renderStudy();
 
   handle("news-load", "news-status", async () => {
     const filter = byId("news-symbol").value;
