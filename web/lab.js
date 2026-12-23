@@ -67,22 +67,43 @@
   });
 
   handle("scan", "scan-status", async () => {
-    const readings = await Promise.allSettled(pairs.map(async ([pair]) => {
-      const candles = await loadMarket(pair, 55);
-      const closes = candles.map(candle => candle.close);
-      const change24h = (closes.at(-1) / closes.at(-25) - 1) * 100;
-      return { pair, change24h, ...WhiteAnalysis.decision(closes, closes.length - 1) };
+    const catalog = await fetch("https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING", {
+      signal: AbortSignal.timeout(12000), cache: "no-store",
+    });
+    if (!catalog.ok) throw new Error("Binance işlem çifti listesi alınamadı.");
+    const universe = (await catalog.json()).symbols.filter(item =>
+      item.quoteAsset === "USDT" && item.status === "TRADING" && item.isSpotTradingAllowed).map(item => item.symbol);
+    const now = Date.now();
+    const results = [];
+    let next = 0, processed = 0, limited = false;
+    status("scan-status", "Tarama başladı · " + universe.length + " çift");
+    await Promise.all(Array.from({ length: 12 }, async () => {
+      while (!limited && next < universe.length) {
+        const pair = universe[next++];
+        try {
+          const rows = await loadMarketRows(pair, 105);
+          const reading = Technical.evaluate(rows, now);
+          if (reading) {
+            const closed = rows.filter(row => Number(row[6]) < now);
+            results.push({ pair, change: (Number(closed.at(-1)[4]) / Number(closed.at(-25)[4]) - 1) * 100, ...reading });
+          }
+        } catch (error) {
+          if (/HTTP (418|429)/.test(error.message)) limited = true;
+        }
+        processed++;
+        if (processed % 15 === 0) status("scan-status", processed + "/" + universe.length + " çift kontrol edildi · " + results.length + " geçerli");
+      }
     }));
-    const good = readings.filter(item => item.status === "fulfilled").map(item => item.value)
-      .sort((a, b) => b.score - a.score || b.change24h - a.change24h);
+    if (!results.length) throw new Error("Geçerli kapanmış mum alınamadı.");
     const table = byId("scan-rows");
     table.replaceChildren();
-    for (const item of good) {
-      addRow(table, [item.pair, percent(item.change24h), decimal(item.momentum, 1),
-        item.score > 0 ? "+" + item.score : item.score, item.action ? sides[item.action] : "Bekle"]);
+    for (const item of results.sort((a, b) => Number(b.entry) - Number(a.entry) || b.score - a.score || a.pair.localeCompare(b.pair))) {
+      addRow(table, [item.pair, percent(item.change), decimal(item.rsi, 1), item.score,
+        item.entry ? "Alım adayı" : item.exit ? "Çıkış sinyali" : "Bekle", item.reasons.join(" · ") || "—"]);
     }
-    if (!good.length) throw new Error("Binance verisi alınamadı. Biraz sonra tekrar dene.");
-    status("scan-status", good.length + "/" + pairs.length + " çift tarandı · " + date.format(Date.now()) + " TSİ");
+    status("scan-status", results.length + "/" + universe.length + " çift analiz edildi · " +
+      results.filter(item => item.entry).length + " alım adayı" +
+      (limited ? " · Binance istek sınırına ulaşıldı" : " · " + (universe.length - results.length) + " çiftte veri yetersiz veya eksik"));
   });
 
   handle("news-load", "news-status", async () => {

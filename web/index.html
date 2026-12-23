@@ -99,9 +99,9 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <div class="market-pagination"><button type="button" id="market-live-prev" class="secondary">Önceki</button><span class="small" id="market-live-page"></span><button type="button" id="market-live-next" class="secondary">Sonraki</button></div>
   </section>
   <section class="panel lab-section" id="research" aria-labelledby="scan-title">
-    <div class="panelhead"><div><h2 id="scan-title">Coin tarayıcı</h2><p class="lab-help">Saatlik kapanışta trend, RSI ve kırılım puanı. Puan aralığı −3 ile +3.</p></div><button id="scan" type="button">Piyasayı tara</button></div>
+    <div class="panelhead"><div><h2 id="scan-title">Coin tarayıcı</h2><p class="lab-help">Aktif USDT spot çiftlerinde kapanmış 1 ve 4 saatlik mumları, hacmi ve formasyonları tarar.</p></div><button id="scan" type="button">Piyasayı tara</button></div>
     <p class="small lab-status" id="scan-status" role="status"></p>
-    <div class="table-wrap" tabindex="0" aria-label="Coin tarama sonuçları"><table><thead><tr><th scope="col">İşlem çifti</th><th scope="col">Son 24 saat</th><th scope="col">RSI</th><th scope="col">Puan</th><th scope="col">Sanal sinyal</th></tr></thead><tbody id="scan-rows"></tbody></table></div>
+    <div class="table-wrap" tabindex="0" aria-label="Coin tarama sonuçları"><table><thead><tr><th scope="col">İşlem çifti</th><th scope="col">Son 24 saat</th><th scope="col">RSI</th><th scope="col">Puan</th><th scope="col">Sanal sinyal</th><th scope="col">Teyitler</th></tr></thead><tbody id="scan-rows"></tbody></table></div>
   </section>
   <section class="panel lab-section" id="news" aria-labelledby="news-title">
     <div class="panelhead"><div><h2 id="news-title">Piyasa haberleri</h2><p class="lab-help">Kaynak başlıkları işlem çiftlerine göre etiketlenir.</p></div><div class="actions"><select id="news-symbol" class="inline-select" aria-label="Haberlerde varlık filtresi"><option value="">Tüm haberler</option></select><button id="news-load" type="button">Haberleri getir</button></div></div>
@@ -126,6 +126,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 </main>
 <script src="engine.js"></script>
 <script src="app.js"></script>
+<script src="technical.js"></script>
 <script src="lab.js"></script>
 <script src="market.js"></script>
 </body>
