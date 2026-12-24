@@ -19,6 +19,9 @@ const files = {
   "/strategy-research.json": ["application/json; charset=utf-8", "strategy-research.json"],
   "/technical.js": ["text/javascript; charset=utf-8", "technical.js"],
 };
+for(const f of ["terminal.js","quant.js","filters.js","icons.js","vendor/lightweight-charts.js","terminal.css","spot-history.json","vendor/NOTICE.txt","vendor/LICENSE.txt"]){
+  files["/"+f]=[(f.endsWith(".js")?"text/javascript":f.endsWith(".json")?"application/json":f.endsWith(".css")?"text/css":"text/plain")+"; charset=utf-8",f];
+}
 const assets = {};
 for (const [route, [type, file]] of Object.entries(files)) {
   assets[route] = [type, await readFile("web/" + file, "utf8")];
@@ -26,12 +29,12 @@ for (const [route, [type, file]] of Object.entries(files)) {
 assets["/index.html"] = assets["/"];
 // Pinned collectors remain in the owner-only deployment.
 if(existsSync(".openai/hosting.json")){
-  for(const name of ["market-collector.py","paper-collector.py","multi-strategy-collector.py"]){
+  for(const name of ["market-collector.py","paper-collector.py","multi-strategy-collector.py","terminal-collector.py"]){
     assets["/"+name]=["text/plain; charset=utf-8",await readFile("scripts/"+name,"utf8")];
   }
 }
 await mkdir("dist/server", { recursive: true });
-const worker = await readFile("server/worker.mjs", "utf8");
+const worker = (await readFile("server/control.mjs","utf8"))+"\n"+ await readFile("server/worker.mjs", "utf8");
 const auto = await readFile("server/testnet-auto.mjs", "utf8");
 // Build the same strategy, sizing, pending-order and settlement functions
 // for both runtimes, excluding all server storage and credential handlers.
@@ -41,4 +44,4 @@ const device = await readFile("server/device-client.mjs","utf8");
 assets["/device.js"]=["text/javascript; charset=utf-8",device.replace("/* shared engine */",()=>core.join("\n"))];
 const paper = await readFile("server/paper-auto.mjs", "utf8");
 await writeFile("dist/server/index.js",
-  assets["/exchange.js"][1] + "\n" + assets["/engine.js"][1] + "\n" + assets["/technical.js"][1] + "\nconst webAssets = " + JSON.stringify(assets) + ";\n" + assets["/risk.js"][1] + "\n" + auto + "\n" + assets["/strategy-multi.js"][1] + "\n" + paper + "\n" + worker);
+  assets["/quant.js"][1]+"\n"+assets["/filters.js"][1]+"\n"+assets["/exchange.js"][1] + "\n" + assets["/engine.js"][1] + "\n" + assets["/technical.js"][1] + "\nconst webAssets = " + JSON.stringify(assets) + ";\n" + assets["/risk.js"][1] + "\n" + auto + "\n" + assets["/strategy-multi.js"][1] + "\n" + paper + "\n" + worker);

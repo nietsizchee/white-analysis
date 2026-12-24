@@ -106,10 +106,15 @@
         await new Promise(resolve => setTimeout(resolve, i * 120));
         if (limited) return;
         try {
-          const raw = await loadMarketRows(pair, 105, cutoff - 1);
+          const raw = await loadMarketRows(pair, 240, cutoff - 1);
           const rows = WhiteAnalysis.closedRows(raw, now);
-          const reading = Technical.evaluate(rows, now);
-          if (!reading || rows.length !== 105) throw new Error("Eksik veri");
+          const reading = Technical.evaluate(rows.slice(-105), now);
+          const q=Quant.analyze(Quant.compact(rows),cutoff);
+          if(!q||!reading)throw Error("Yetersiz kapanış");
+          reading.entry=reading.entry&&q.ready&&!q.exit&&q.score>=(window.waPolicy?.threshold??70);
+          reading.exit=reading.exit||q.exit;reading.score=q.score;
+          reading.reasons=[...reading.reasons,...q.reasons];
+          if (!reading || rows.length !== 240) throw new Error("Eksik veri");
           results.push({ pair, change: (reading.price / Number(rows.at(-25)[4]) - 1) * 100, ...reading });
         } catch (error) {
           if (/HTTP (418|429)/.test(error.message)) limited = true;
@@ -187,6 +192,7 @@
     byId("cloud-details").textContent = priceFormat.format(equity) + " sanal USDT · " + state.count +
       " işlem · " + WhiteAnalysis.strategies[cloudRules.strategy] +
       (state.pending ? " · Bekleyen " + sides[state.pending].toLowerCase() : "");
+    if(state.analysis)byId("cloud-details").textContent+=" · "+state.analysis.score+"/100 · "+state.analysis.outcome;
     const table = byId("cloud-rows");
     table.replaceChildren();
     for (const trade of state.trades.slice(0, 8)) {
@@ -200,7 +206,9 @@
   handle("cloud-run", "cloud-status", async () => {
     if (staticHost) throw new Error("Bu özellik özel White Analysis sunucusunda çalışıyor.");
     const rows = await loadMarketRows("BTCUSDT");
-    displayCloud(await api("cloud/tick", { rows }));
+    const quote=await SpotExchange.read("https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=BTCUSDT");
+    const at=await exchangeTime();
+    displayCloud(await api("cloud/tick",{rows:rows.slice(-72),context:WhiteAnalysis.closedRows(rows,at).slice(-240),book:{bid:+quote.bidPrice,ask:+quote.askPrice,at}}));
   });
   handle("cloud-settings", "cloud-status", async () => displayCloud(await api("cloud/settings", config)));
 
@@ -356,6 +364,10 @@
     }
     const health = [];
     const at = timestamp => fullDate.format(timestamp) + " TSİ";
+    if(data.deviceMode){
+      byId("auto-health").textContent="Sunucu beklemede. Cihazın son taraması üstteki cihaz panelindedir.";
+      return;
+    }
     if (data.lastSuccess) health.push("Başarılı tarama " + at(data.lastSuccess));
     else health.push("Başarılı tarama zamanı henüz kaydedilmedi");
     if (data.scan?.capturedAt) {

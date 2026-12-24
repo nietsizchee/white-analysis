@@ -4,6 +4,10 @@ const paperFee = .001, paperSlip = .0005;
 const paperNet = (1-paperFee)*(1-paperSlip);
 const limits = {trade:.4,book:1.5,day:1.5};
 function protection(p,trail=false){
+  if(p.protect){
+    const a=p.protect;
+    return {...a,target:a.partial?a.final:a.target,loss:Math.max(0,p.basis-a.stop*paperNet)*p.amount};
+  }
   const base=p.basis-2*p.atr, target=p.basis+3*p.atr, breakEven=p.basis/paperNet;
   const trailing=trail&&p.peakBid>=p.basis+2*p.atr;
   const stop=trailing?Math.max(base,breakEven,p.peakBid-1.5*p.atr):base;
@@ -33,18 +37,18 @@ async function multiPaperLoad(db) {
   const row = await db.prepare("SELECT revision, portfolio FROM white_paper WHERE workspace = ?").bind(multiPaperId).first();
   return row ? {...JSON.parse(row.portfolio), revision:row.revision} : multiPaperInitial();
 }
-async function multiPaperSave(db, current, next) {
+async function multiPaperSave(db, current, next,guard=null) {
   const {revision, ...state} = next;
   const payload = JSON.stringify(state);
-  const query = current.revision ? db.prepare("UPDATE white_paper SET revision=revision+1, portfolio=?, updated_at=? WHERE workspace=? AND revision=?").bind(payload,Date.now(),multiPaperId,current.revision)
-  : db.prepare("INSERT INTO white_paper (workspace,revision,portfolio,updated_at) VALUES (?,1,?,?) ON CONFLICT(workspace) DO NOTHING").bind(multiPaperId,payload,Date.now());
+  const query = current.revision ? db.prepare("UPDATE white_paper SET revision=revision+1, portfolio=?, updated_at=? WHERE workspace=? AND revision=? AND (? IS NULL OR COALESCE((SELECT revision FROM white_paper WHERE workspace=?),0)=?)").bind(payload,Date.now(),multiPaperId,current.revision,guard,controlId,guard)
+  : db.prepare("INSERT INTO white_paper (workspace,revision,portfolio,updated_at) SELECT ?,1,?,? WHERE ? IS NULL OR COALESCE((SELECT revision FROM white_paper WHERE workspace=?),0)=? ON CONFLICT(workspace) DO NOTHING").bind(multiPaperId,payload,Date.now(),guard,controlId,guard);
   if (!(await query.run()).meta.changes) throw new ApiError("Sanal portföy başka bir istekle güncellendi.",409);
   return {...state,revision:current.revision+1};
 }
 function multiPaperStatus(s) {
   const positions = Object.entries(s.positions).map(([symbol,p])=>({...p,symbol,plan:protection(p),mark:s.marks[symbol]??null,value:(s.marks[symbol]??0)*p.amount*paperNet}));
   const equity = positions.every(p=>p.mark>0) ? s.cash+positions.reduce((n,p)=>n+p.value,0) : null;
-  return {...s, limits, positions, equity, unrealized:equity===null?null:positions.reduce((n,p)=>n+p.value-p.amount*p.basis,0)};
+  return {...s, limits:s.activeLimits??limits, positions, equity, unrealized:equity===null?null:positions.reduce((n,p)=>n+p.value-p.amount*p.basis,0)};
 }
 // Display valuation uses the same estimated exit cost as a simulated sale.
 function paperQuoteStatus(state, quotes, quoteMode, quotedAt) {
@@ -82,8 +86,8 @@ async function livePaperStatus(state) {
     return paperQuoteStatus(state, state.marks, "stale", lastScanPrice);
   }
 }
-// Policy is supplied only by the offline comparison. HTTP requests pass no policy.
-function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=false}={}) {
+// Only trusted server settings can select the live policy. Historical studies retain their original rules.
+function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=false,policy=null,control=null}={}) {
   const latest=Math.floor(now/autoHour)*autoHour-autoHour;
   if (!current.enabled || (current.checked!==null && current.checked>=latest)) return current;
   if (Math.floor(scan?.capturedAt/autoHour)!==Math.floor(now/autoHour)) throw new ApiError("Sanal tarama dönemi uyuşmuyor.",422);
@@ -93,13 +97,13 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
       scan.markets.length<scan.eligible || !evaluated.has(autoSymbol) || Object.keys(current.positions).some(k=>!evaluated.has(k))) throw new ApiError("Eksik veya geçersiz sanal piyasa verisi.",422);
   const s=structuredClone(current);
   s.marks=Object.fromEntries([...evaluated].map(([k,v])=>[k,v.bid]));
-  const checkDay=legacy?PortfolioRisk.session:paperSession;
+  const checkDay=legacy||policy?PortfolioRisk.session:paperSession;
   const equity=()=>s.cash+Object.entries(s.positions).reduce((n,[k,p])=>n+s.marks[k]*p.amount*(legacy?1:paperNet),0);
   s.session=checkDay(s.session,now,equity());
   const sold=new Set();
-  const record=(symbol,side,price,amount,fee,reason,realized=null)=>{
+  const record=(symbol,side,price,amount,fee,reason,realized=null,partial=false)=>{
     const id="paper-"+latest+"-"+symbol+"-"+side;
-    const order={id,symbol,side,price,amount,filled:amount,remaining:0,status:"closed",type:"market",
+    const order={id,symbol,side,price,amount,partial,filled:amount,remaining:0,status:"closed",type:"market",
       fee,cost:price*amount,cashAfter:s.cash,reason,realized,time:now,executedAt:now,
       quotedAt:scan.quotedAt??scan.capturedAt,candle:latest+autoHour};
     if(s.orders.some(o=>o.id===id)||![price,amount,fee,s.cash,order.cost].every(Number.isFinite)||
@@ -109,17 +113,22 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
   };
   for(const [symbol,p] of Object.entries(s.positions)) {
     const item=evaluated.get(symbol);
-    const reason=protectedExit(p,item,trail);
-    if(!reason) continue;
-    const price=item.bid*(1-paperSlip), gross=price*p.amount, fee=gross*paperFee;
-    const realized=gross-fee-p.amount*p.basis;
-    s.cash+=gross-fee; s.realized+=realized; s.sells++; delete s.positions[symbol]; sold.add(symbol);
-    record(symbol,"SELL",price,p.amount,fee,reason,realized);
+    if(policy)p.protect??=Quant.plan(p.basis,p.atr,policy);
+    const action=policy?Quant.manage(p,item.bid,item.technical.exit||item.q?.exit):{reason:protectedExit(p,item,trail),fraction:1};
+    if(!action?.reason) continue;
+    const partial=action.fraction<1,amount=p.amount*action.fraction;
+    const price=item.bid*(1-paperSlip), gross=price*amount, fee=gross*paperFee;
+    const realized=gross-fee-amount*p.basis;
+    s.cash+=gross-fee; s.realized+=realized; s.sells++;
+    if(partial){p.amount-=amount;p.protect.partial=true;}else delete s.positions[symbol];
+    sold.add(symbol);
+    record(symbol,"SELL",price,amount,fee,action.reason,realized,partial);
   }
-  const rejects={signal:0,riskOff:0,quality:0,price:0,risk:0,cost:0,fastMissing:0};
+  const rejects={score:0,signal:0,riskOff:0,quality:0,price:0,risk:0,cost:0,fastMissing:0};
   const counts={classic:0,momentum:0,breakout:0,pullback:0}, matches=[];
   const multi=scan.multiFrame===true;
   let fastEvaluated=0;
+  const decisions=[];
   const candidates=[...evaluated.values()].map(item=>{
     if(!multi)return item;
     const signal=MultiStrategy.evaluate(item.technical,item.fastRows,scan.capturedAt,smoothing);
@@ -127,6 +136,18 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     fastEvaluated++;
     for(const key of Object.keys(counts))if(signal.flags[key]&&signal.feasible)counts[key]++;
     return {...item,technical:{...item.technical,entry:signal.chosen.length>0&&signal.feasible,price:signal.price,score:signal.score,reasons:signal.reasons},strategies:signal.chosen,review:signal.review};
+  }).map(item=>{
+    if(!policy)return item;
+    const q=item.q,meets=q?.ready&&!q.exit&&q.score>=policy.threshold;
+    if(!meets&&item.technical.entry&&!s.positions[item.symbol]&&!sold.has(item.symbol))rejects.score++;
+    const line={symbol:item.symbol,score:q?.score??null,trend:q?.trend??null,fvg:q?.fvg??null,
+      reasons:q?.reasons??[],time:now,outcome:!q?"history":!q.ready?"quality":q.exit?"exit":!meets?"score":
+      item.fastMissing?"missing":!item.technical.entry?"setup":"candidate"};
+    if(s.positions[item.symbol])line.outcome="holding";
+    if(sold.has(item.symbol))line.outcome="sold";
+    decisions.push(line);
+    return {...item,line,filtered:!meets&&item.technical.entry,technical:{...item.technical,entry:!!meets&&item.technical.entry,
+      score:q?.score??0,reasons:[...item.technical.reasons,"Skor "+(q?.score??0)+"/100"]}};
   }).sort((a,b)=>b.technical.score-a.technical.score||b.volume-a.volume||a.symbol.localeCompare(b.symbol));
   if(multi&&fastEvaluated===0)throw new ApiError("5/15 dakikalık hiçbir mum doğrulanamadı.",422);
   if(multi)stats.signals=candidates.filter(x=>x.technical.entry).length;
@@ -134,7 +155,7 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     const {symbol,technical:t}=item;
     if(item.fastMissing) continue;
     if(!t.entry){
-      if(!s.positions[symbol] && !sold.has(symbol)) rejects.signal++;
+      if(!item.filtered&&!s.positions[symbol] && !sold.has(symbol)) rejects.signal++;
       continue;
     }
     const decision = {symbol, strategies:item.strategies ?? ["classic"], score:t.score,review:item.review};
@@ -163,7 +184,12 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     }
     const holdings=Object.entries(s.positions).map(([k,p])=>({...p,changes:PortfolioRisk.returns(evaluated.get(k).rows)}));
     const changes = PortfolioRisk.returns(item.rows);
-    const budget=legacy?PortfolioRisk.budget(t,s.cash,holdings,changes):paperBudget(t,s.cash,holdings,changes,item.ask,trail);
+    let budget=legacy?PortfolioRisk.budget(t,s.cash,holdings,changes):paperBudget(t,s.cash,holdings,changes,item.ask,trail);
+    if(policy){
+      const open=holdings.reduce((n,p)=>n+protection(p).loss,0);
+      const blocked=holdings.length>=5||holdings.some(p=>PortfolioRisk.correlated(p.changes,changes));
+      budget=blocked?0:Quant.size(equity(),s.cash,item.ask,t.atr,policy,open);
+    }
     if(budget<5||budget*(1+paperFee)>s.cash){
       const outcome = holdings.length >= 5 ? "positionLimit" :
         s.cash < 5.01 ? "cashLimit" :
@@ -175,6 +201,7 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     decision.budget = budget;
     const price=item.ask*(1+paperSlip), fee=budget*paperFee, amount=budget/price;
     s.cash-=budget+fee; s.positions[symbol]={peakBid:item.bid,amount,basis:(budget+fee)/amount,atr:t.atr,strategies:item.strategies??["classic"]}; s.buys++;
+    if(policy)s.positions[symbol].protect=Quant.plan(s.positions[symbol].basis,t.atr,policy);
     record(symbol,"BUY",price,amount,fee,t.reasons.join(" · "));
   }
   // Reconcile cash, cost basis and realized P/L against the prior ledger, including legacy positions.
@@ -182,6 +209,14 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
   const drift=bookValue(s)-bookValue(current);
   if(!Number.isFinite(drift)||Math.abs(drift)>1e-7)throw new ApiError("Sanal bakiye mutabakatı başarısız.",409);
   s.session=checkDay(s.session,now,equity());
+  if(policy){
+    const byPair=new Map(matches.map(m=>[m.symbol,m]));
+    for(const line of decisions)if(byPair.has(line.symbol)&&line.outcome!=="sold")line.outcome=byPair.get(line.symbol).outcome;
+    s.decisions=decisions.sort((a,b)=>Number(byPair.has(b.symbol))-Number(byPair.has(a.symbol))||b.score-a.score);
+    s.history=[...(s.history??[]),{time:latest+autoHour,equity:equity(),quotedAt:scan.quotedAt}].slice(-1000);
+    s.activeLimits={trade:equity()*policy.risk/100,book:equity()*.03,day:s.session.opening*.03};
+    s.policy=policy;
+  }
   s.checked=latest;s.lastSuccess=now;s.failure=null;s.scan={...stats,rejects,mode:multi?"multi":"classic",quotedAt:scan.quotedAt??null,fastEvaluated,strategies:counts,candidates:matches.sort((a,b)=>b.score-a.score).slice(0,20)};s.orders=s.orders.slice(0,200);
   s.marks=Object.fromEntries(Object.keys(s.positions).map(k=>[k,s.marks[k]]));
   return s;
@@ -192,10 +227,13 @@ async function multiPaperTick(env,scan) {
     const latest=Math.floor(Date.now()/autoHour)*autoHour-autoHour;
     if (!current.enabled || current.checked===latest) return multiPaperStatus(current);
     if ((await loadCloud(db)).state.last!==latest) throw new ApiError("BTC bulut kapanışı güncel değil.",409);
-    const next=multiPaperStep(current,scan,Date.now());
-    return multiPaperStatus(next===current?current:await multiPaperSave(db,current,next));
+    const c=await allowTrading(db);
+    if(!scan?.multiFrame||!scan.markets?.every(m=>m.rows?.length===240))throw new ApiError("Çoklu tarama için 240 saatlik mum gerekiyor.",422);
+    const next=multiPaperStep(current,scan,Date.now(),{policy:c.settings});
+    await allowTrading(db,c.epoch);
+    return multiPaperStatus(next===current?current:await multiPaperSave(db,current,next,c.revision));
   } catch(error) {
-    if(error instanceof ApiError && error.status!==409) await multiPaperSave(db,current,{...current,failure:{time:Date.now(),reason:error.message}});
+    if(error instanceof ApiError && ![409,423].includes(error.status)) await multiPaperSave(db,current,{...current,failure:{time:Date.now(),reason:error.message}});
     throw error;
   }
 }

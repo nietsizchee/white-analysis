@@ -161,6 +161,7 @@
   }
 
   function render() {
+    if(typeof window!=="undefined"&&window.dispatchEvent)window.dispatchEvent(new CustomEvent("wa-market",{detail:quotes}));
     const rows = matching();
     const pages = Math.max(1, Math.ceil(rows.length / size));
     page = Math.min(page, pages - 1);
@@ -213,6 +214,7 @@
 
   function openChart(pair) {
     if (!pairs.has(pair)) return;
+    if(window.waChart)return window.waChart(pair);
     const selector = byId("market-select");
     if (![...selector.options].some(option => option.value === pair)) {
       selector.add(new Option(pairs.get(pair) + " · " + pair, pair));

@@ -7,9 +7,8 @@ GitHub Pages yalnızca web klasörünü sunar. Sunucuda kayıtlı hesaplar, Test
 Node.js 24 ile çalıştırın.
 
 ```sh
-node --test tests/*.test.cjs
-npm run build
-node --check dist/server/index.js
+npm test
+python3 -B tests/test_terminal_collector.py
 npm run dev
 ```
 
@@ -21,7 +20,22 @@ Yerel deneme bellekteki boş bir SQLite veritabanıyla başlar. Canlı hesap ana
 - CCXT'nin Python sürümü, bağımsız ve salt okunur Spot doğrulaması için kullanılır. Sunucudaki JavaScript katmanı aynı veri ve hata yönetimi yaklaşımını uygular. Standart altı alanlı OHLCV dizisinde hacim baz varlık cinsindendir. Strateji girdilerinde ise ham dizinin 7 numaralı alanındaki USDT hacmi korunur.
 - RSI, 14 değişimle başlar. Saatlik göstergelerde Wilder ortalaması, kısa vadeli giriş kurallarında son 14 değişimin basit ortalaması kullanılır. Düz seride nötr değer 50'dir. Mum teyitleri yalnızca kapanmış verilere dayanır.
 - Çoklu sanal hesapta işlem kimliği kapanan mum, parite ve yönden oluşur. Alış maliyetine ücret eklenir. Satıştan ücret çıkarılır. Nakit ve açık maliyetler toplamından gerçekleşen kâr çıkarıldığında hesap değeri işlem öncesiyle aynı kalmalıdır. Eş zamanlı güncellemeler revizyon numarasıyla kontrol edilir. En son 200 kayıt saklanır.
-- Yeni girişlerde planlanan kayıp işlem başına 0,40 USDT ve toplam 1,50 USDT ile sınırlanır. Günlük ilk değerlemeye göre 1,50 USDT düşüş yeni girişleri Türkiye saatiyle sonraki güne kadar kilitler. Mevcut pozisyonlar zorla kapatılmaz. Fiyat boşlukları ve saatlik kontroller nedeniyle gerçek simülasyon kaybı bu bütçeyi aşabilir.
+- Varsayılan işlem riski özsermayenin %0,5'idir. İzin verilen üst sınır %1, toplam açık risk ve günlük kayıp eşiği %3'tür. Günlük kilit TSİ gece yarısına kadar yeni alışları durdurur. Satış kuralları çalışmaya devam eder. Acil durdurma ise iki yönü de engeller. Gönderilmiş emirleri geri almaz veya pozisyonları kendiliğinden kapatmaz.
+- 100 sanal USDT, parite başına en fazla 20 USDT anapara, eşzamanlı en fazla beş pozisyon. İki yönde %0,10 komisyon ve %0,05 kayma ile tahmini net değer hesaplanır. Testnet için işlem kayıtlarındaki gerçekleşen fiyat ve ücretler kullanılır. Son 48 saatlik getirilerin korelasyonu 0,80 ve üstündeyse yeni giriş reddedilir.
+- İlk hedef masraf sonrası en az 2R, ikinci hedef en az 3R seviyesindedir. İlk satış yarım pozisyondur. Borsanın en küçük emir kuralları iki parçayı desteklemiyorsa Testnet için tam kapanış denenir. Koruma seviyeleri saatlik kontrol edilir. Fiyat boşluklarında ve veri kesintisinde kayıp planlanan sınırı aşabilir.
+
+## Terminal 3.0
+
+Mevcut JavaScript ve Cloudflare Worker yapısı korunur. GitHub Pages yalnız statik piyasa, yerel simülasyon ve geçmiş test sunar. Özel panelde tek kullanıcı erişimi, D1 ve sunucuya özel yapılandırma gerekir. Sunucu kasası için yönetilen gizli değer WHITE_TESTNET_VAULT_KEY, Base64 kodlu 32 rastgele bayt olmalıdır. Bu değer istemciye verilmez. Aynı anahtar saklanmalıdır. Her kayıtta ayrı rastgele IV ile AES-256-GCM kullanılır. Bölgesel izin, IP ve işlem yetkisi Binance tarafından belirlenir.
+
+- Komuta merkezi canlı mumları Binance Spot veri akışından çizer. Tarayıcıda salt okunur REST ve özel panelde sınırlı /api/market/series desteği vardır. Arşiv etiketi son doğrulanmış kapanışları gösterir. Arşiv işlem kaynağı olamaz.
+- web/quant.js içindeki puanlama sadece kapanmış mum kullanır. EMA 9/21, 21/50 ve fiyat/200 toplam 28, RSI 10, MACD 10, Bollinger 6, ATR 6, ADX ve yön 10, VWAP 8, Supertrend 8, BOS veya CHoCH 6, FVG 4, yutan mum veya pinbar 4 puandır. BOS ve CHoCH sırasıyla 20 ve 10 mumluk fiyat kırılımı ve önceki trendle tanımlanır. Puan bir koşul sayacıdır, kâr olasılığı ölçmez. Varsayılan eşik 70'tir. Mevcut giriş stratejilerine ve maliyet filtrelerine ek olarak uygulanır.
+- EMA hesapları basit ortalamadan başlar. RSI, ATR ve ADX Wilder düzeltmesi kullanır. VWAP UTC gününe göre USDT hacminin baz hacme oranıdır. Fiyat, miktar ve piyasa emirleri için ondalık adımlar tamsayı aritmetiğiyle denetlenir. MARKET emirlerine fiyat parametresi eklenmez.
+- Performans hesabında açık işlemler kazanılmış sayılmaz. Parçalı satışların sonuçları pozisyon kapanana dek biriktirilir. Kayıp yoksa kâr faktörü boş gösterilir. Sharpe için en az 24 saatlik getiri gözlemi gerekir. Risksiz oran sıfır varsayılır ve yıllık katsayı 8760'ın kareköküdür. Geçmiş testin ikinci dönemi bağımsız başlangıç bakiyesiyle çalışır. Saatlik tek parite karşılaştırması çoklu parite portföyünün tam simülasyonu değildir.
+- scripts/terminal-collector.py standart Python 3 ile çalışan bağımsız saatlik işçidir. --check seçeneği yalnızca herkese açık Spot verisini doğrular. Normal çalıştırmada özel Site erişimi kontrollü standart girdiden alınır. İstekler yönlendirme takip etmez. Gizli değer komuta, günlük dosyasına veya GitHub'a konmaz.
+- Saatin 7. dakikasında bağlı zamanlayıcı özel adresten sabit SHA-256 ile sürümü doğrular. GET /api/health kilit, hata, gecikme ve çalışma bilgisini verir. POST /api/cron son 72 ham satırı 240 kapalı mum ve güncel fiyatla karşılaştırır. GET /api/cloud doğrulaması sonrası önce bağımsız çoklu Spot, sonra etkinse Testnet değerlendirilir. Sonuç belirsizse aynı emri göndermez. Saatlik çalışma zamanlayıcıya, kullanılan platform limitlerine ve erişilebilir verilere bağlıdır. Cihaz Testnet modu sadece etkin sekmede çalışır.
+- POST /api/control oturum, aynı köken ve X-WA-Action doğrulamasıyla ayarları ve kilidi günceller. D1 içindeki terminal-policy-v1 kaydı diğer portföylerden ayrıdır. Revizyon denetimi gecikmiş bir açma komutunu reddeder. Acil durdurmadan sonra yeniden başlatma yalnızca etkin olan hesaplara izin verir.
+- tests/fixtures/spot-sample.json piyasadan alınan altı paritenin sınırlı test örneğidir. Üretim taraması aktif USDT listesini her seferinde yeniden alır.
 
 ## Geçmiş karşılaştırma
 
@@ -37,6 +51,10 @@ node scripts/exit-test.cjs /tmp/wa-history
 Arşivlerin SHA-256 değerleri indirilirken kontrol edilir. 2025 itibarıyla mikrosaniye alanları milisaniyeye çevrilir. Karşılaştırma, sabit dört USDT çifti üzerinde sekiz ayrı ayı kullanır. Aylık sonuçlar birleştirilmiş yıllık getiri sayılmaz. Aynı örneklerle seçenekler değerlendirildiği için bağımsız ileri test gerekir. Eski formasyon raporunun deney düzeni farklıdır.
 
 ## Mimari kaynakları
+
+- [OctoBot Trading](https://github.com/Drakkar-Software/OctoBot-Trading), [OpenBB](https://github.com/OpenBB-finance/OpenBB), [TechnicalIndicators](https://github.com/anandanand84/technicalindicators)
+- [Binance filtreleri](https://github.com/binance/binance-spot-api-docs/blob/master/filters.md) ve [herkese açık piyasa verileri](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/market_data_only.md)
+- [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts) 5.0.9 Apache-2.0 lisansıyla web/vendor altında dağıtılır. Lucide simgelerinin lisansı web/icons.js içindedir.
 
 - [CCXT Binance adaptörü](https://github.com/ccxt/ccxt/blob/master/python/ccxt/binance.py) ve [kullanım kılavuzu](https://github.com/ccxt/ccxt/wiki/Manual)
 - [Freqtrade sanal emirleri](https://github.com/freqtrade/freqtrade/blob/develop/freqtrade/exchange/exchange.py)

@@ -39,39 +39,45 @@ async function loadCloud(db) {
     { revision: 0, state: WhiteAnalysis.initialState(), config: WhiteAnalysis.defaults, lastUpdate: null };
 }
 
-async function writeCloud(db, current, state, config) {
+async function writeCloud(db, current, state, config, guard=null) {
   const saved = JSON.stringify({ state, config });
   const time = Date.now();
   const query = current.lastUpdate ?
-    db.prepare("UPDATE white_paper SET revision = revision + 1, portfolio = ?, updated_at = ? WHERE workspace = ? AND revision = ?")
-      .bind(saved, time, sitePortfolio, current.revision) :
-    db.prepare("INSERT INTO white_paper (workspace, revision, portfolio, updated_at) VALUES (?, 1, ?, ?) ON CONFLICT(workspace) DO NOTHING")
-      .bind(sitePortfolio, saved, time);
+    db.prepare("UPDATE white_paper SET revision = revision + 1, portfolio = ?, updated_at = ? WHERE workspace = ? AND revision = ? AND (? IS NULL OR COALESCE((SELECT revision FROM white_paper WHERE workspace=?),0)=?)")
+      .bind(saved, time, sitePortfolio, current.revision, guard,controlId,guard) :
+    db.prepare("INSERT INTO white_paper (workspace, revision, portfolio, updated_at) SELECT ?,1,?,? WHERE ? IS NULL OR COALESCE((SELECT revision FROM white_paper WHERE workspace=?),0)=? ON CONFLICT(workspace) DO NOTHING")
+      .bind(sitePortfolio, saved, time,guard,controlId,guard);
   const result = await query.run();
   if (!result.meta.changes) throw new ApiError("Portföy başka bir istekle güncellendi. Tekrar deneyebilirsin.", 409);
   return { revision: current.revision + 1, state, config, lastUpdate: time };
 }
 
-async function cloudTick(env, supplied) {
-  const db = database(env);
-  const current = await loadCloud(db);
-  let candles;
-  if (supplied !== undefined) {
-    if (!Array.isArray(supplied) || supplied.length < 31 || supplied.length > 1000 ||
-        supplied.some(row => !Array.isArray(row) || row.length < 7)) {
-      throw new ApiError("BTC/USDT için 31 ile 1.000 arasında Binance mum kaydı gerekiyor.");
-    }
-    try { candles = WhiteAnalysis.marketCandles(supplied, Date.now()); }
-    catch { throw new ApiError("Gelen Binance verisi son kapanan saati kapsamıyor."); }
-  } else {
-    candles = await marketFetch("BTCUSDT");
+async function cloudTick(env,supplied,context,book) {
+  const db=database(env),control=await allowTrading(db),current=await loadCloud(db);
+  const now=Date.now(),cutoff=Math.floor(now/autoHour)*autoHour;
+  if(current.state.last===cutoff-autoHour)return current;
+  if(current.state.last>cutoff-autoHour)throw new ApiError("Kayıtta ileri tarih var.",409);
+  let recent;
+  if(supplied!==undefined){
+    try{recent=WhiteAnalysis.closedRows(supplied,now);if(recent.length<30)throw Error();}
+    catch{throw new ApiError("BTC saatlik kapanışları doğrulanamadı.",422);}
   }
-  if (current.state.last === candles.at(-1).time) return current;
-  if (supplied && current.state.last != null && current.state.last < candles[0].time + 29 * 3600000) {
-    candles = await marketFetch("BTCUSDT");
+  if(!context){
+    const at=await SpotExchange.time();
+    context=recent?.length>=240?recent.slice(-240):await SpotExchange.rows(autoSymbol,"1h",240,cutoff-1);
+    if(Math.floor(at/autoHour)*autoHour!==cutoff)throw new ApiError("Kapanış değişti.",409);
   }
-  const { state } = WhiteAnalysis.simulate(candles, current.state, false, current.config);
-  return writeCloud(db, current, state, current.config);
+  try{
+    const bars=WhiteAnalysis.closedRows(context,now);
+    if(bars.length!==240||recent?.slice(-240).some((r,i,a)=>[0,1,2,3,4,5,7].some(k=>Number(r[k])!==Number(bars.at(i-a.length)[k]))))throw Error();
+  }catch{throw new ApiError("BTC analiz geçmişi uyuşmuyor.",422);}
+  if(!book){
+    const q=await SpotExchange.read(marketOrigin+"/api/v3/ticker/bookTicker?symbol=BTCUSDT");
+    book={bid:+q.bidPrice,ask:+q.askPrice,at:await SpotExchange.time()};
+  }
+  const state=cloudDecision(current,context,Date.now(),control.settings,book);
+  await allowTrading(db,control.epoch);
+  return writeCloud(db,current,state,current.config,control.revision);
 }
 
 function unescapeXml(value) {
@@ -173,6 +179,7 @@ async function signedTestnet(env,method,path,parameters,timestamp) {
   const url = new URL(path, testnetOrigin);
   const headers = { "X-MBX-APIKEY": env.BINANCE_TESTNET_KEY };
   if (method === "GET") url.search = query;
+  if(method==="POST"&&env.db)await allowTrading(env.db,env.epoch);
   const response = await fetch(url, {
     method, headers, body: method === "POST" ? query : undefined,
     signal: AbortSignal.timeout(10_000), redirect: "error",
@@ -235,13 +242,21 @@ async function testnetOrder(request, env) {
   requireTestnetUser(request, env);
   const { symbol, side, amount, kind, id, credentials } = await request.json();
   if ((await autoLoad(database(env))).deviceId) throw new ApiError("Cihaz modunda sunucu emri kapalı.",409);
-  const access = credentials === undefined ? await savedTestnetAccess(env, await autoLoad(database(env))) : testnetCredentials(credentials, env);
+  const control=await allowTrading(database(env));
+  const vault = credentials === undefined ? await savedTestnetAccess(env, await autoLoad(database(env))) : testnetCredentials(credentials, env);
+  const access={...vault,db:database(env),epoch:control.epoch};
   if (!Object.hasOwn(WhiteAnalysis.assets, symbol) || !["BUY", "SELL"].includes(side) ||
-      typeof amount !== "number" || !Number.isFinite(amount) || amount < 5 || amount > 100 ||
+      typeof amount !== "number" || !Number.isFinite(amount) || amount < 5 || amount > 20 ||
       !["validate", "submit"].includes(kind) || typeof id !== "string" || !/^wa-[a-f0-9]{32}$/.test(id)) {
     throw new ApiError("Testnet emir bilgileri geçersiz.");
   }
-  const parameters = { symbol, side, type: "MARKET", quoteOrderQty: amount.toFixed(2), newClientOrderId: id };
+  const [catalog,q]=await Promise.all([testnetPublic("/api/v3/exchangeInfo",{symbol}),testnetPublic("/api/v3/ticker/bookTicker",{symbol})]);
+  let parameters;
+  try{
+    if(q.symbol!==symbol||!(+q.bidPrice>0&&+q.askPrice>=+q.bidPrice))throw Error("Fiyat doğrulanamadı.");
+    const order=SpotRules.prepare(catalog.symbols.find(x=>x.symbol===symbol),side,side==="BUY"?q.askPrice:q.bidPrice,amount);
+    parameters={symbol,side,type:"MARKET",...order.params,newClientOrderId:id};
+  }catch(e){throw new ApiError(e.message,422);}
   if (kind === "validate") {
     await testnetCall(access, "POST", "/api/v3/order/test", parameters);
     return { mode: "validate" };
@@ -307,16 +322,28 @@ export default {
         const origin = request.headers.get("Origin");
         if (request.headers.get("X-WA-Action") !== "1" || (origin && origin !== url.origin)) throw new ApiError("İstek doğrulanamadı.", 403);
       }
+      if(request.method==="GET"&&path==="/api/health")return json(await terminalHealth(env));
+      if(request.method==="GET"&&path==="/api/market/series")return json(await marketSeries(url));
+      if(request.method==="POST"&&path==="/api/control")return json(await setControl(request,env));
       if (request.method === "GET" && path === "/api/news") return json(await news(url));
       if (request.method === "GET" && path === "/api/cloud") return json(await loadCloud(database(env)));
-      if (request.method === "POST" && path === "/api/cloud/tick") {
+      if (request.method === "POST" && ["/api/cloud/tick","/api/cron"].includes(path)) {
         if (Number(request.headers.get("Content-Length")) > 350_000) throw new ApiError("Mum verisi çok büyük.", 413);
         const raw = await request.text();
         if (raw.length > 350_000) throw new ApiError("Mum verisi çok büyük.", 413);
         let update;
         try { update = JSON.parse(raw || "{}"); }
         catch { throw new ApiError("Mum verisi okunamadı."); }
-        return json(await cloudTick(env, update.rows));
+        return json(await cloudTick(env, update.rows,update.context,update.book));
+      }
+      if(request.method==="POST"&&path==="/api/cron/failure"){
+        const db=database(env),c=await loadCloud(db),now=Date.now(),hour=Math.floor(now/autoHour)*autoHour-autoHour;
+        const info=await request.json();
+        if(c.state.last!==hour&&info.hour===hour&&!(await readControl(db)).halted){
+          const reason=({limit:"Spot istek sınırı",access:"Spot erişimi kısıtlı",fetch:"Spot kapanışı alınamadı veya doğrulanamadı"})[info.code]||"BTC verisi eksik";
+          await writeCloud(db,c,{...c.state,failure:{time:now,reason}},c.config);
+        }
+        return json({ok:true});
       }
       if (request.method === "POST" && path === "/api/cloud/settings") {
         const config = WhiteAnalysis.settings(await request.json());
@@ -333,6 +360,7 @@ export default {
         const body=await request.json();
         if(typeof body.enabled!=="boolean") throw new ApiError("Sanal mod ayarı geçersiz.");
         const db=database(env), current=await multiPaperLoad(db);
+        if(body.enabled)await allowTrading(db);
         return json(multiPaperStatus(current.enabled===body.enabled?current:await multiPaperSave(db,current,{...current,enabled:body.enabled})));
       }
       if (request.method === "POST" && path === "/api/paper/auto/failure") {
@@ -343,9 +371,9 @@ export default {
         return json({ok:true});
       }
       if (request.method === "POST" && path === "/api/paper/auto/tick") {
-        if(Number(request.headers.get("Content-Length"))>9000000) throw new ApiError("Tarama verisi çok büyük.",413);
+        if(Number(request.headers.get("Content-Length"))>18000000) throw new ApiError("Tarama verisi çok büyük.",413);
         const raw=await request.text();
-        if(raw.length>9000000) throw new ApiError("Tarama verisi çok büyük.",413);
+        if(raw.length>18000000) throw new ApiError("Tarama verisi çok büyük.",413);
         let body; try {body=JSON.parse(raw);} catch {throw new ApiError("Tarama verisi geçersiz.");}
         return json(await multiPaperTick(env,body?.scan));
       }
@@ -371,9 +399,9 @@ export default {
         return json({ ok: true });
       }
       if (request.method === "POST" && path === "/api/testnet/auto/tick") {
-        if (Number(request.headers.get("Content-Length")) > 9_000_000) throw new ApiError("Tarama verisi çok büyük.", 413);
+        if (Number(request.headers.get("Content-Length")) > 18_000_000) throw new ApiError("Tarama verisi çok büyük.", 413);
         const raw = await request.text();
-        if (raw.length > 9_000_000) throw new ApiError("Tarama verisi çok büyük.", 413);
+        if (raw.length > 18_000_000) throw new ApiError("Tarama verisi çok büyük.", 413);
         let body;
         try { body = JSON.parse(raw || "{}"); }
         catch { throw new ApiError("Tarama verisi geçersiz."); }

@@ -259,7 +259,7 @@ const WhiteAnalysis = (() => {
     });
   }
 
-  return { rsi, closedRows, demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
+  return { nextSignal, rsi, closedRows, demoCandles, marketCandles, initialState, simulate, performance, startCash, strategies, assets, defaults, settings, decision, compare };
 })();
 
 if (typeof module !== "undefined") module.exports = WhiteAnalysis;

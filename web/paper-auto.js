@@ -42,7 +42,7 @@
     el("paper-plans").replaceChildren(...(plans.length?plans.map(({symbol,plan:p})=>row([symbol,num(p.stop,8),num(p.breakEven,8),
       num(p.target,8),num(p.loss,4),p.trailing?"İz süren stop":"Sabit stop"])):[row(["Açık plan yok","—","—","—","—","—"])]));
     const scan=s.scan;
-    el("paper-scan").textContent=scan?"Piyasa: "+scan.universe+" · Uygun: "+scan.eligible+" · Analiz: "+scan.evaluated+" · Al sinyali: "+scan.signals+" · Ret: "+[...Object.entries(scan.excluded||{}),...Object.entries(scan.rejects||{})].map(([k,v])=>({volume:"hacim",spread:"makas",quality:"kalite",missing:"veri eksik",testnet:"Testnet",signal:"sinyal yok",cost:"masraf",fastMissing:"kısa mum eksik",riskOff:"piyasa/günlük risk",price:"fiyat sapması",risk:"portföy riski"}[k]||k)+": "+v).join(" · "):"Henüz doğrulanmış tarama yok.";
+    el("paper-scan").textContent=scan?"Piyasa: "+scan.universe+" · Uygun: "+scan.eligible+" · Analiz: "+scan.evaluated+" · Al sinyali: "+scan.signals+" · Ret: "+[...Object.entries(scan.excluded||{}),...Object.entries(scan.rejects||{})].map(([k,v])=>({volume:"hacim",spread:"makas",quality:"kalite",missing:"veri eksik",testnet:"Testnet",score:"skor veya teknik filtre",signal:"sinyal yok",cost:"masraf",fastMissing:"kısa mum eksik",riskOff:"piyasa/günlük risk",price:"fiyat sapması",risk:"portföy riski"}[k]||k)+": "+v).join(" · "):"Henüz doğrulanmış tarama yok.";
     const multi=scan?.mode==="multi";
     el("paper-strategies").textContent=multi?"5/15 dakika doğrulanan: "+scan.fastEvaluated+" · "+Object.entries(scan.strategies||{}).map(([k,v])=>(names[k]||k)+": "+v).join(" · "):"Henüz yeni çoklu strateji taraması tamamlanmadı.";
     const key=JSON.stringify(scan?.candidates??[]);
@@ -84,16 +84,17 @@
       cells[3].textContent=num(mark,8);
       cells[4].textContent=num(value,4);
       cells[5].textContent=num(profit,4);
-      cells[5].style.color=profit<0?"#ae3131":profit>0?"#006857":"";
+      cells[5].style.color=profit<0?"#ff6578":profit>0?"#3eddb7":"";
       cells[6].textContent=(live?"":"Son kayıt · ")+(at?clock.format(at):"—");
     });
     const cards=el("paper-metrics").children;
     cards[1].children[1].textContent=num(complete?total:null,4)+" USDT";
     cards[3].children[1].textContent=num(complete?pnl:null,4)+" USDT";
-    cards[3].children[1].style.color=complete&&pnl<0?"#ae3131":complete&&pnl>0?"#006857":"";
+    cards[3].children[1].style.color=complete&&pnl<0?"#ff6578":complete&&pnl>0?"#3eddb7":"";
     el("paper-live-status").textContent=!positions.length?"Açık pozisyon yok":
       "Canlı Spot "+fresh+"/"+positions.length+(latest?" · "+clock.format(latest)+" TSİ":"")+
       (fresh<positions.length?" · Eksik fiyatlar için son kayıt kullanılıyor. Bağlantı yeniden deneniyor.":" · Tahmini satış masrafları dahil");
+    if(typeof window!=="undefined"&&window.dispatchEvent)window.dispatchEvent(new CustomEvent("wa-paper",{detail:{...state,equity:complete?total:null,unrealized:complete?pnl:null,fresh,latest}}));
     dirty=false;lastPaint=now;
   }
   function closeFeed(){
@@ -138,11 +139,23 @@
     }catch(error){if(error.retryAt)nextPoll=error.retryAt;else fullBook=!fullBook;}
     finally{pending=false;}
   }
+  let backupAt=0;
+  async function backup(){
+    if(!state?.positions.length||Date.now()<backupAt||state.positions.every(p=>Date.now()-(quotes.get(p.symbol)?.at||0)<15000))return;
+    backupAt=Date.now()+10000;
+    try{
+      const r=await fetch("./api/paper/auto?live=1",{cache:"no-store",signal:AbortSignal.timeout(7500)});
+      if(!r.ok)return;
+      const s=await r.json();
+      if(s.quoteMode==="live"&&Math.abs(Date.now()-s.quotedAt)<15000)
+        for(const p of s.positions)accept(p.symbol,p.mark,s.quotedAt);
+    }catch{}
+  }
   function tick(){
     if(!state||document.hidden)return;
     const now=Date.now();
     if(socket&&now-(lastEvent||started)>30000){closeFeed();retry=now+2000;}
-    connect();poll();
+    connect();poll();backup();
     if(dirty||now-lastPaint>=1000)paint();
   }
   function sync(s){
@@ -174,7 +187,7 @@
       return row([r.month,value(r.before),value(r.fixed),value(r.after),value(r.wilder),pct(r.buyHold),
         pct(r.before.drawdownPct)+" / "+pct(selected.drawdownPct),String(selected.closed),pct(selected.winPct),num(selected.factor)]);
     }));
-    el("exit-summary").textContent="Etkin ayarlar "+results.filter(r=>r[active].returnPct>0).length+"/"+results.length+
+    el("exit-summary").textContent="Arşivdeki sabit stop "+results.filter(r=>r[active].returnPct>0).length+"/"+results.length+
       " ayda artıda kapandı. "+results.filter(r=>r[active].drawdownPct<r.before.drawdownPct).length+
       " ayda azami düşüş küçüldü. Bu karşılaştırma ileriye dönük kâr garantisi vermez.";
   }).catch(()=>{el("exit-summary").textContent="Karşılaştırma yüklenemedi.";});
@@ -188,7 +201,7 @@
   }).catch(()=>{el("paper-research-note").textContent="Geçmiş test raporu alınamadı.";});
   el("paper-refresh").addEventListener("click",()=>load());
   el("paper-toggle").addEventListener("click",()=>load(!state.enabled));
-  if(location.hostname.endsWith(".chatgpt.site")){
+  if(!location.hostname.endsWith(".github.io")){
     load();
     setInterval(tick,250);
     setInterval(()=>{if(!document.hidden)load();},12000);

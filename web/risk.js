@@ -38,10 +38,10 @@ const PortfolioRisk = (() => {
   function session(previous, time, equity) {
     const id = day(time);
     const opening = previous?.id === id ? previous.opening : equity;
-    const locked = (previous?.id === id && previous.locked) || equity <= opening - 3;
+    const locked = (previous?.id === id && previous.locked) || equity <= opening * .97;
     return { id, opening, locked: Boolean(locked) };
   }
 
-  return { capital, budget, returns, correlated, session };
+  return { day, capital, budget, returns, correlated, session };
 })();
 if (typeof module !== "undefined") module.exports = PortfolioRisk;

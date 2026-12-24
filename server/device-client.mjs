@@ -127,17 +127,23 @@ async function collectLocal(positions,active,progress){
   for(let i=0;i<markets.length;i+=5){
     if(!active())throw new ApiError("Cihaz taraması durdu.");
     await Promise.all(markets.slice(i,i+5).map(async m=>{
-      m.rows=await SpotExchange.rows(m.symbol,"1h",105,end);
-      if(!Array.isArray(m.rows)||m.rows.length!==105||m.rows.at(-1)[6]!==end)throw new ApiError("Kapanmış mumlar eksik.");
+      const raw=await SpotExchange.rows(m.symbol,"1h",240,end);
+      m.rows=Quant.compact(WhiteAnalysis.closedRows(raw,capturedAt));
+      if(m.rows.length!==240){
+        if(m.symbol===autoSymbol||Object.hasOwn(positions,m.symbol))throw new ApiError("Kapanmış mumlar eksik.");
+        m.skip=true;eligible--;excluded.quality++;
+      }
     }));
     progress(Math.min(i+5,markets.length),markets.length);
   }
+  for(let j=markets.length-1;j>=0;j--)if(markets[j].skip)markets.splice(j,1);
   const quotes=new Map((await SpotExchange.read(spot+"ticker/bookTicker")).map(q=>[q.symbol,q]));
   for(const item of markets){
     item.bid=Number(quotes.get(item.symbol)?.bidPrice);
     item.ask=Number(quotes.get(item.symbol)?.askPrice);
   }
-  return {markets,universe:pairs.length,eligible,excluded,breadth:higher/pairs.length,capturedAt,complete:true};
+  const quotedAt=await SpotExchange.time(undefined,true);
+  return {quotedAt,markets,universe:pairs.length,eligible,excluded,breadth:higher/pairs.length,capturedAt,complete:true};
 }
 
 // Shared core has the same position caps, filters, fees and pending-order checks.
@@ -214,7 +220,7 @@ export async function mountDevice({api,refresh}) {
     try {return await api("testnet/device",{action,deviceId});}
     catch(error){throw new ApiError(error.message||"Cihaz yetkisi doğrulanamadı.");}
   };
-  const active=()=>running&&!document.hidden&&navigator.onLine;
+  const active=()=>!window.waBlocked&&running&&!document.hidden&&navigator.onLine;
   const render=state=>{
     const data=autoStatus(state);
     const rows=data.positions.map(p=>p.symbol+" × "+p.quantity.toLocaleString("tr-TR",{maximumFractionDigits:8})).join(" · ");
@@ -296,14 +302,18 @@ export async function mountDevice({api,refresh}) {
             (n,total)=>say("Cihaz taraması · "+n+" / "+total+" çift"));
           await check();
           session=await openDemo();
+          const policy=(await api("health")).control;
+          if(policy.halted)throw new ApiError("Acil durdurma etkin.");
           const authorize=async id=>{
+            const latest=(await api("health")).control;
+            if(latest.halted||latest.epoch!==policy.epoch)throw new ApiError("Güncel risk izni yok.");
             await check();
             const stored=await ledger.load();
             if(!active()||stored.pending?.id!==id||Date.now()-stored.pending.started>15000||
               Math.floor(Date.now()/autoHour)*autoHour-autoHour!==hour)
               throw new ApiError("Emir için güncel cihaz onayı doğrulanamadı.");
           };
-          const result=await runScan({...ledger,cloud,access:{...access,socket:session,authorize,active}},scan);
+          const result=await runScan({...ledger,cloud,policy:policy.settings,access:{...access,socket:session,authorize,active}},scan);
           render(result);
           if(!result.enabled)running=false;
           say(result.pending?"Emir yanıtı bekleniyor. Yalnız durum sorgulanacak.":result.note||
@@ -316,6 +326,7 @@ export async function mountDevice({api,refresh}) {
       });
     });
   }
+  window.addEventListener("wa-stop",()=>{if(!running)return;running=false;buttons();say("Acil durdurma etkin. Yeni cihaz emri gönderilmez.");});
   el("test").onclick=()=>action(async()=>{
     say("Bu cihazdan Testnet saati ve WebSocket bağlantısı kontrol ediliyor…");
     const session=await openDemo();

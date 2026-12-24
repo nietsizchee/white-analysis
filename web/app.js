@@ -37,7 +37,7 @@ try {
 let request = 0;
 let timer = null;
 let plotted = [];
-let performance = null;
+let labPerformance = null;
 let reportTrades = [];
 
 function plot(canvas, points, series) {
@@ -68,7 +68,7 @@ function plot(canvas, points, series) {
     const heightAtLevel = y(level);
     ctx.strokeStyle = "#e4edeb";
     ctx.beginPath(); ctx.moveTo(left, heightAtLevel); ctx.lineTo(right, heightAtLevel); ctx.stroke();
-    ctx.fillStyle = "#52686d";
+    ctx.fillStyle = "#93a4bb";
     ctx.fillText(decimal(level, max > 1000 ? 0 : marketPriceDigits(max)), right + 9, heightAtLevel);
   }
   for (const line of series) {
@@ -86,7 +86,7 @@ function plot(canvas, points, series) {
     if (points.length === 1) ctx.fill();
     else ctx.stroke();
   }
-  ctx.fillStyle = "#52686d";
+  ctx.fillStyle = "#93a4bb";
   const showBoth = points.length > 1 && right - left > 210;
   ctx.fillText(date.format(showBoth ? points[0].time : points.at(-1).time), left, height - 9);
   if (showBoth) {
@@ -96,10 +96,10 @@ function plot(canvas, points, series) {
 }
 
 function renderCharts() {
-  plot(byId("chart"), plotted, [{ field: "close", color: "#006554" }]);
-  plot(byId("performance-chart"), performance?.points ?? [], [
-    { field: "strategy", color: "#006554" },
-    { field: "benchmark", color: "#8a480e", dashed: true },
+  plot(byId("chart"), plotted, [{ field: "close", color: "#36d6af" }]);
+  plot(byId("performance-chart"), labPerformance?.points ?? [], [
+    { field: "strategy", color: "#36d6af" },
+    { field: "benchmark", color: "#eca858", dashed: true },
   ]);
 }
 
@@ -109,9 +109,9 @@ function percent(value) {
 }
 
 function renderPerformance(history) {
-  performance = WhiteAnalysis.performance(history);
-  if (!performance) return;
-  const { points, strategyReturn, benchmarkReturn, drawdown } = performance;
+  labPerformance = WhiteAnalysis.performance(history);
+  if (!labPerformance) return;
+  const { points, strategyReturn, benchmarkReturn, drawdown } = labPerformance;
   byId("performance-range").textContent = points.length > 1 ?
     fullDate.format(points[0].time) + " – " + fullDate.format(points.at(-1).time) + " · TSİ" :
     "İlk kayıt " + fullDate.format(points[0].time) + " · Getiri için ikinci kapanış bekleniyor";
@@ -185,7 +185,7 @@ function clearPanel() {
   byId("decision").textContent = "";
   byId("export").disabled = true;
   reportTrades = [];
-  performance = null;
+  labPerformance = null;
   byId("trades").replaceChildren();
   plotted = [];
   renderCharts();
@@ -195,6 +195,7 @@ function paperUpdate(candles, pair, rules) {
   const key = pair === "BTCUSDT" ? storageKey : "white-analysis.paper." + pair.toLowerCase() + ".1h.v1";
 
   const update = () => {
+    if(window.waBlocked)throw Error("Acil durdurma etkin.");
     const saved = localStorage.getItem(key);
     const result = WhiteAnalysis.simulate(candles, saved ? JSON.parse(saved) : undefined, false, rules);
     localStorage.setItem(key, JSON.stringify(result.state));
@@ -259,7 +260,7 @@ buttons.forEach(button => button.addEventListener("click", () => {
 }));
 byId("refresh").addEventListener("click", run);
 byId("watch").addEventListener("click", () => {
-  if (timer) return stopWatch();
+  if (timer || window.waBlocked) return stopWatch();
   timer = setInterval(run, 60_000);
   byId("watch").textContent = "İzlemeyi durdur";
   byId("watch").setAttribute("aria-pressed", "true");
