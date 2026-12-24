@@ -33,6 +33,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <a href="#portfolios"><i data-i="Wallet"></i>Sanal Portföyler</a>
 <a href="#strategy"><i data-i="SlidersHorizontal"></i>Strateji ve Risk</a>
 <a href="#backtest"><i data-i="FlaskConical"></i>Geçmiş Test</a>
+<a href="#journal">Strateji Analizi &amp; İşlem Günlüğü</a>
 <a href="#system"><i data-i="ShieldCheck"></i>API ve Sistem</a>
 </nav></div>
 </header>
@@ -308,7 +309,15 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     </details>
   </section>
 </div>
-<footer class="base"><span>White Analysis · v3.0</span><span>Binance Spot · TSİ (UTC+3) · Yalnız sanal işlemler</span></footer>
+<div data-view="journal" id="journal" hidden>
+<section class="panel"><div class="panelhead"><div><h2>Strateji Analizi &amp; İşlem Günlüğü</h2><p class="info" id="journal-range">Son 7 gün</p></div><div class="actions"><select id="journal-account" aria-label="Sanal portföy"><option value="paper">Çoklu Spot</option><option value="btc">BTC bulut</option></select><button class="secondary" id="journal-refresh">Yenile</button><button id="journal-copy" disabled>Optimizasyon Raporunu Kopyala</button></div></div>
+<p id="journal-status" role="status">Günlük bekleniyor</p><p id="journal-summary" class="info"></p><div class="lab-grid"><div class="card"><div class="label">Kazanma oranı</div><div class="value" id="journal-win">—</div></div><div class="card"><div class="label">Net gerçekleşen sonuç</div><div class="value" id="journal-pnl">—</div></div></div>
+<p class="info">Sadece tamamlanan pozisyonlar; kademeli satışlar birlikte değerlendirilir. Eski eksik teknik veriler uydurulmaz. Saatlik gözlenen MFE/MAE, gün içi kesin zirve ve dip değildir. Testnet ayrı tutulur.</p><textarea id="journal-export" hidden readonly rows="12" style="width:100%" aria-label="Optimizasyon raporu"></textarea></section>
+<section class="panel"><h2>Strateji karnesi</h2><div class="table-wrap"><table><thead><tr><th>Kurulum / faktör</th><th>İşlem</th><th>Başarı</th><th>Ortalama net getiri</th><th>Net USDT</th></tr></thead><tbody id="journal-scores"></tbody></table></div><p class="info">Aynı işlem birden fazla faktöre ait olabilir. Gözlemlenen ilişki nedensellik veya gelecekteki başarı olasılığı değildir.</p></section>
+<div class="bottomGrid"><section class="panel"><h2>En sık görülen 3 zarar teşhisi</h2><ul id="journal-errors"></ul></section><section class="panel"><h2>En yüksek net getirili 3 kurulum</h2><ul id="journal-setups"></ul></section></div>
+<section class="panel"><h2>İşlem röntgenleri</h2><p class="info" id="journal-unmatched"></p><div id="journal-trades"></div></section>
+</div>
+<footer class="base"><span>White Analysis · v3.1</span><span>Binance Spot · TSİ (UTC+3) · Yalnız sanal işlemler</span></footer>
 </main>
 <script src="vendor/lightweight-charts.js?v=300"></script>
 <script src="icons.js?v=300"></script>
@@ -324,6 +333,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="lab.js?v=300"></script>
 <script src="paper-auto.js?v=300"></script>
 <script src="market.js?v=300"></script>
-<script src="terminal.js?v=300"></script>
+<script src="terminal.js?v=301"></script>
+<script src="journal.js?v=301"></script>
 </body>
 </html>

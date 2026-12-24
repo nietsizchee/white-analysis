@@ -19,7 +19,7 @@ const files = {
   "/strategy-research.json": ["application/json; charset=utf-8", "strategy-research.json"],
   "/technical.js": ["text/javascript; charset=utf-8", "technical.js"],
 };
-for(const f of ["terminal.js","quant.js","filters.js","icons.js","vendor/lightweight-charts.js","terminal.css","spot-history.json","vendor/NOTICE.txt","vendor/LICENSE.txt"]){
+for(const f of ["journal.js","journal-core.js","terminal.js","quant.js","filters.js","icons.js","vendor/lightweight-charts.js","terminal.css","spot-history.json","vendor/NOTICE.txt","vendor/LICENSE.txt"]){
   files["/"+f]=[(f.endsWith(".js")?"text/javascript":f.endsWith(".json")?"application/json":f.endsWith(".css")?"text/css":"text/plain")+"; charset=utf-8",f];
 }
 const assets = {};
@@ -44,4 +44,4 @@ const device = await readFile("server/device-client.mjs","utf8");
 assets["/device.js"]=["text/javascript; charset=utf-8",device.replace("/* shared engine */",()=>core.join("\n"))];
 const paper = await readFile("server/paper-auto.mjs", "utf8");
 await writeFile("dist/server/index.js",
-  assets["/quant.js"][1]+"\n"+assets["/filters.js"][1]+"\n"+assets["/exchange.js"][1] + "\n" + assets["/engine.js"][1] + "\n" + assets["/technical.js"][1] + "\nconst webAssets = " + JSON.stringify(assets) + ";\n" + assets["/risk.js"][1] + "\n" + auto + "\n" + assets["/strategy-multi.js"][1] + "\n" + paper + "\n" + worker);
+  assets["/journal-core.js"][1]+"\n"+assets["/quant.js"][1]+"\n"+assets["/filters.js"][1]+"\n"+assets["/exchange.js"][1] + "\n" + assets["/engine.js"][1] + "\n" + assets["/technical.js"][1] + "\nconst webAssets = " + JSON.stringify(assets) + ";\n" + assets["/risk.js"][1] + "\n" + auto + "\n" + assets["/strategy-multi.js"][1] + "\n" + paper + "\n" + worker);

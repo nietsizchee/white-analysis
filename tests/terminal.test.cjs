@@ -141,6 +141,11 @@ test("real multi-symbol replay, exclusions, paper idempotency and Testnet isolat
   assert.ok(Math.abs(s.cash+s.positions.reduce((n,p)=>n+p.amount*p.basis,0)-s.realized-100)<1e-7);
   const again=await call("paper/auto/tick",{scan});
   assert.equal(again.revision,s.revision);assert.equal(again.orders.length,s.orders.length);
+  const journal=await call("journal");
+  assert.equal(journal.paper.open.length,s.positions.length);
+  assert.ok(journal.paper.open.every(p=>p.entry.score>=0&&p.entry.score<=100&&Number.isFinite(p.entry.rsi)&&p.samples===1));
+  assert.deepEqual(journal.paper.open, Object.values(s.journal.open));
+  assert.equal((await call("paper/auto")).revision,s.revision);
   assert.equal((await call("testnet/auto/feed")).activity.recordedOrders,0);assert.equal(offline.mock.callCount(),0);
 });
 test("stale quote and mismatched candles never change portfolio holdings",async t=>{

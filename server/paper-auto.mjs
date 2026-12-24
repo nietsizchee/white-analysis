@@ -96,24 +96,26 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
   if (stats.invalid || scan.complete!==true || scan.eligible<1 || Object.values(stats.excluded).reduce((n,v)=>n+v,scan.eligible)!==scan.universe ||
       scan.markets.length<scan.eligible || !evaluated.has(autoSymbol) || Object.keys(current.positions).some(k=>!evaluated.has(k))) throw new ApiError("Eksik veya geçersiz sanal piyasa verisi.",422);
   const s=structuredClone(current);
+  if(policy)s.journal??=TradeJournal.seed(current.orders);
   s.marks=Object.fromEntries([...evaluated].map(([k,v])=>[k,v.bid]));
   const checkDay=legacy||policy?PortfolioRisk.session:paperSession;
   const equity=()=>s.cash+Object.entries(s.positions).reduce((n,[k,p])=>n+s.marks[k]*p.amount*(legacy?1:paperNet),0);
   s.session=checkDay(s.session,now,equity());
   const sold=new Set();
-  const record=(symbol,side,price,amount,fee,reason,realized=null,partial=false)=>{
+  const record=(symbol,side,price,amount,fee,reason,realized=null,partial=false,snap=null)=>{
     const id="paper-"+latest+"-"+symbol+"-"+side;
     const order={id,symbol,side,price,amount,partial,filled:amount,remaining:0,status:"closed",type:"market",
       fee,cost:price*amount,cashAfter:s.cash,reason,realized,time:now,executedAt:now,
       quotedAt:scan.quotedAt??scan.capturedAt,candle:latest+autoHour};
     if(s.orders.some(o=>o.id===id)||![price,amount,fee,s.cash,order.cost].every(Number.isFinite)||
        price<=0||amount<=0||fee<0||s.cash<0)throw new ApiError("Sanal işlem kaydı tutarsız.",409);
+    if(policy){order.journalSnapshot=snap;TradeJournal.apply(s.journal,order,snap);}
     s.orders.unshift(order);
     s.fees+=fee;
   };
   for(const [symbol,p] of Object.entries(s.positions)) {
     const item=evaluated.get(symbol);
-    if(policy)p.protect??=Quant.plan(p.basis,p.atr,policy);
+    if(policy){p.protect??=Quant.plan(p.basis,p.atr,policy);TradeJournal.observe(s.journal,symbol,item.bid,now);}
     const action=policy?Quant.manage(p,item.bid,item.technical.exit||item.q?.exit):{reason:protectedExit(p,item,trail),fraction:1};
     if(!action?.reason) continue;
     const partial=action.fraction<1,amount=p.amount*action.fraction;
@@ -122,7 +124,7 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     s.cash+=gross-fee; s.realized+=realized; s.sells++;
     if(partial){p.amount-=amount;p.protect.partial=true;}else delete s.positions[symbol];
     sold.add(symbol);
-    record(symbol,"SELL",price,amount,fee,action.reason,realized,partial);
+    record(symbol,"SELL",price,amount,fee,action.reason,realized,partial,policy?TradeJournal.snapshot(item.q,p.strategies,action.reason,p.protect,now,{...item,breadth:scan.breadth}):null);
   }
   const rejects={score:0,signal:0,riskOff:0,quality:0,price:0,risk:0,cost:0,fastMissing:0};
   const counts={classic:0,momentum:0,breakout:0,pullback:0}, matches=[];
@@ -202,7 +204,8 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     const price=item.ask*(1+paperSlip), fee=budget*paperFee, amount=budget/price;
     s.cash-=budget+fee; s.positions[symbol]={peakBid:item.bid,amount,basis:(budget+fee)/amount,atr:t.atr,strategies:item.strategies??["classic"]}; s.buys++;
     if(policy)s.positions[symbol].protect=Quant.plan(s.positions[symbol].basis,t.atr,policy);
-    record(symbol,"BUY",price,amount,fee,t.reasons.join(" · "));
+    record(symbol,"BUY",price,amount,fee,t.reasons.join(" · "),null,false,policy?TradeJournal.snapshot(item.q,item.strategies??["classic"],t.reasons.join(" · "),s.positions[symbol].protect,now,{...item,breadth:scan.breadth}):null);
+    if(policy)TradeJournal.observe(s.journal,symbol,item.bid,now);
   }
   // Reconcile cash, cost basis and realized P/L against the prior ledger, including legacy positions.
   const bookValue=v=>v.cash+Object.values(v.positions).reduce((n,p)=>n+p.basis*p.amount,0)-v.realized;

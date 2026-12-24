@@ -45,7 +45,7 @@ async function terminalHealth(env){
   const paperStatus=status(paper.enabled,paper.lastSuccess,paper.failure,paper.checked);
   const cloudStatus=status(true,cloud.state.processedAt??(cloud.state.last==null?null:cloud.state.last+autoHour),cloud.state.failure,cloud.state.last);
   const testnet=status(demo.enabled,demo.lastSuccess,demo.failure,demo.checked);
-  return {version:"3.0",now,control,cloud:cloudStatus,paper:paperStatus,testnet,
+  return {version:"3.1",now,control,cloud:cloudStatus,paper:paperStatus,testnet,
     deviceSelected:!!demo.deviceId, pending:!!demo.pending,
     nextRun:control.halted?null:floor+420000+(now>=floor+420000?autoHour:0),
     degraded:[paperStatus,cloudStatus,testnet].some(s=>s.enabled&&(s.stale||s.failure))};
@@ -67,7 +67,7 @@ function cloudDecision(current,raw,now,settings,book){
   if(!Number.isSafeInteger(book?.at)||now-book.at>60000||book.at>now+5000||
      ![bid,ask].every(Number.isFinite)||bid<=0||ask<bid)throw new ApiError("BTC fiyatı güncel değil.",422);
   const state=structuredClone(current.state);
-  state.history??=[];state.trades??=[];
+  state.history??=[];state.trades??=[];state.journal??=TradeJournal.seed(state.trades);
   const equity=()=>state.cash+state.quantity*bid*Quant.net;
   const closes=history.map(r=>r[4]);
   const signal=WhiteAnalysis.nextSignal(closes,closes.length-1,state.quantity,config.strategy);
@@ -78,14 +78,20 @@ function cloudDecision(current,raw,now,settings,book){
   const dayCap=Math.min(config.dailyLoss||3,3)/100;
   const lock=()=>{state.dailyLocked=!!state.dailyLocked||equity()<=state.dayOpening*(1-dayCap);};
   lock();
+  let exitPlan=null;
   const record=(side,price,size,fee,reason,realized=null)=>{
     state.count++;
-    state.trades.unshift({id:"btc-"+last[0]+"-"+side,symbol:autoSymbol,side,status:"closed",price,size,filled:size,
-      time:now,executedAt:now,candle:end,fee,reason,realized,partial:side==="SELL"&&state.quantity>0,cashAfter:state.cash});
+    const order={id:"btc-"+last[0]+"-"+side,symbol:autoSymbol,side,status:"closed",price,size,filled:size,
+      time:now,executedAt:now,candle:end,fee,reason,realized,partial:side==="SELL"&&state.quantity>0,cashAfter:state.cash};
+    const snap=TradeJournal.snapshot(score,[config.strategy],reason,side==="SELL"?exitPlan:state.protect,now,{bid,ask});
+    order.journalSnapshot=snap;TradeJournal.apply(state.journal,order,snap);
+    if(side==="BUY")TradeJournal.observe(state.journal,autoSymbol,bid,now);
+    state.trades.unshift(order);
     state.trades.length=Math.min(200,state.trades.length);
   };
   let outcome="Bekle";
   if(state.quantity>0){
+    TradeJournal.observe(state.journal,autoSymbol,bid,now);
     const basis=state.entryCost/state.quantity;
     if(!Number.isFinite(basis)||basis<=0)throw new ApiError("BTC maliyeti doğrulanamadı.",409);
     state.atr??=score.atr;
@@ -93,7 +99,7 @@ function cloudDecision(current,raw,now,settings,book){
     const position={basis,atr:state.atr,protect:state.protect};
     const action=Quant.manage(position,bid,
       signal==="SELL"||score.exit||state.dailyLocked||state.pending==="SELL");
-    state.protect=position.protect;
+    state.protect=position.protect;exitPlan=position.protect;
     if(action){
       const size=state.quantity*action.fraction,price=bid*(1-paperSlip),fee=size*price*paperFee;
       const realized=size*(price-basis)-fee;

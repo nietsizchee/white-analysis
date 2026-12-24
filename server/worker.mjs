@@ -322,6 +322,10 @@ export default {
         const origin = request.headers.get("Origin");
         if (request.headers.get("X-WA-Action") !== "1" || (origin && origin !== url.origin)) throw new ApiError("İstek doğrulanamadı.", 403);
       }
+      if(request.method==="GET"&&path==="/api/journal"){
+        const db=database(env),[paper,cloud]=await Promise.all([multiPaperLoad(db),loadCloud(db)]),now=Date.now();
+        return json({version:"3.1",paper:TradeJournal.report(paper.journal??TradeJournal.seed(paper.orders),now),btc:TradeJournal.report(cloud.state.journal??TradeJournal.seed(cloud.state.trades),now)});
+      }
       if(request.method==="GET"&&path==="/api/health")return json(await terminalHealth(env));
       if(request.method==="GET"&&path==="/api/market/series")return json(await marketSeries(url));
       if(request.method==="POST"&&path==="/api/control")return json(await setControl(request,env));
