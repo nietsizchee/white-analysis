@@ -13,7 +13,7 @@
     status.className = "small lab-status" + (error ? " error" : "");
   }
 
-  function render(result, symbol = loaded?.symbol, persist = true) {
+  function render(result, symbol = loaded?.symbol, persist = true, scenarios = []) {
     const stats = [
       ["Net değer", number.format(result.equity) + " USDT"],
       ["Getiri", number.format(result.returnPct) + "%"],
@@ -48,6 +48,19 @@
       }
       return row;
     }));
+    byId("futures-scenarios").replaceChildren(...scenarios.map(scenario => {
+      const row = document.createElement("tr");
+      for (const value of [
+        scenario.leverage + "×", number.format(scenario.netReturnPct) + "%",
+        number.format(scenario.maxDrawdownPct) + "%", String(scenario.liquidations),
+        number.format(scenario.fees), number.format(scenario.liquidationFees), number.format(scenario.fundingCost),
+      ]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      return row;
+    }));
     const position = result.openPosition;
     byId("futures-position").textContent = position ?
       `${position.side > 0 ? "Long" : "Short"} · ${position.quantity.toFixed(6)} ${symbol.replace(/USDT$/, "")} · ` +
@@ -58,7 +71,7 @@
         localStorage.setItem(key, JSON.stringify({
           version: 1, savedAt: Date.now(), symbol, settings: result.settings,
           equity: result.equity, returnPct: result.returnPct, trades: result.state.trades,
-          openPosition: result.openPosition,
+          openPosition: result.openPosition, scenarios,
         }));
       } catch (error) {
         return error.message;
@@ -73,15 +86,21 @@
     try {
       const dataset = JSON.parse(await file.text());
       const archiveKeys = ["klines", "markPriceKlines", "funding"];
+      const frameEntries = Object.entries(dataset?.archives?.frames ?? {});
       const official = dataset?.source === "Binance Public Data" &&
         archiveKeys.every(name => typeof dataset.archives?.[name] === "string" &&
           dataset.archives[name].startsWith("https://data.binance.vision/data/futures/um/monthly/")) &&
-        archiveKeys.every(name => /^[a-f0-9]{64}$/.test(dataset.sha256?.[name] ?? ""));
+        archiveKeys.every(name => /^[a-f0-9]{64}$/.test(dataset.sha256?.[name] ?? "")) &&
+        frameEntries.length === 3 && frameEntries.every(([interval, url]) =>
+          ["5m", "15m", "4h"].includes(interval) && url.startsWith("https://data.binance.vision/data/futures/um/monthly/") &&
+          /^[a-f0-9]{64}$/.test(dataset.sha256?.["frame-" + interval] ?? ""));
       if (!official) throw new Error("JSON paketi Binance Public Data arşiv checksum metaverisini içermiyor.");
       FuturesPaper.validate(dataset);
       loaded = dataset;
       show(`${dataset.symbol} · Binance Public Data · ${dataset.klines.length} saatlik mum yüklendi. ` +
-        "Bu panel yalnız tarihsel sanal simülasyon yapar.");
+        (dataset.marketChecks?.length === dataset.klines.length ?
+          "Piyasa kalite paketi mevcut; tarihsel sanal simülasyon hazır." :
+          "Piyasa derinliği/mikro-yapı paketi yok; strateji güvenli biçimde yeni pozisyon açmayacak."));
     } catch (error) {
       loaded = null;
       show(error.message, true);
@@ -96,7 +115,10 @@
         leverage: Number(byId("futures-leverage").value),
         stopPct: Number(byId("futures-stop").value),
       });
-      const storageError = render(result);
+      const scenarios = FuturesPaper.compareScenarios(loaded, {
+        stopPct: Number(byId("futures-stop").value),
+      });
+      const storageError = render(result, loaded.symbol, true, scenarios);
       show(storageError ? "Simülasyon tamamlandı; ayrı Futures kaydı saklanamadı: " + storageError :
         `${loaded.symbol} · ${date.format(loaded.klines[30][0])} – ${date.format(loaded.klines.at(-1)[0])} · ` +
         `${result.settings.leverage}× izole marj · mark-price risk kontrolleri · yalnız sanal emir`, Boolean(storageError));
@@ -109,7 +131,7 @@
     const saved = JSON.parse(localStorage.getItem(key) || "null");
     if (saved?.version === 1) {
       render({ equity: saved.equity, returnPct: saved.returnPct, state: { trades: saved.trades },
-        openPosition: saved.openPosition }, saved.symbol, false);
+        openPosition: saved.openPosition }, saved.symbol, false, saved.scenarios ?? []);
       show(`Ayrı Futures kaydı · ${saved.symbol} · net değer ${number.format(saved.equity)} USDT · ` +
         `${date.format(saved.savedAt)}. Yeni test için tarihsel veri yükleyin.`);
     }

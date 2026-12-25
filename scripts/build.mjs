@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 const files = {
   "/exchange.js": ["text/javascript; charset=utf-8", "exchange.js"],
   "/futures-engine.js": ["text/javascript; charset=utf-8", "futures-engine.js"],
+  "/futures-strategy.js": ["text/javascript; charset=utf-8", "futures-strategy.js"],
   "/futures.js": ["text/javascript; charset=utf-8", "futures.js"],
   "/": ["text/html; charset=utf-8", "index.html"],
   "/app.js": ["text/javascript; charset=utf-8", "app.js"],

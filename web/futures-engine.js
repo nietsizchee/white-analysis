@@ -12,6 +12,20 @@ const FuturesPaper = (() => {
     slippage: 0.0005,
     maintenanceRate: 0.004,
     liquidationFeeRate: 0.005,
+    maxFundingRate: 0.001,
+    fundingReserveEvents: 3,
+    stopLiquidationBufferPct: 0.25,
+    minDepthUsdt: 100_000,
+    maxSpreadBps: 10,
+    maxAbsFundingRate: 0.001,
+    maxAbsBasisPct: 1,
+    maxMarkDeviationPct: 0.5,
+    maxMarketDataAgeMs: 60_000,
+    minRelativeVolume: 1.15,
+    minAtrPct: 0.1,
+    maxAtrPct: 6.5,
+    marginMode: "isolated",
+    autoAddMargin: false,
   };
 
   function settings(input = {}) {
@@ -19,16 +33,27 @@ const FuturesPaper = (() => {
     if (!Number.isInteger(config.leverage) || config.leverage < 1 || config.leverage > 20) {
       throw new Error("Sanal kaldıraç 1×–20× arasında tam sayı olmalı.");
     }
+    if (config.marginMode !== "isolated" || config.autoAddMargin !== false) {
+      throw new Error("Yalnız isolated margin kullanılabilir; Cross Margin ve Auto Add Margin kapalıdır.");
+    }
     for (const [key, min, max] of [
       ["stopPct", 0.1, 20], ["riskPct", 0.1, 1], ["maxMargin", 1, 20],
       ["dailyLossPct", 0.5, 10], ["feeRate", 0, 0.01], ["slippage", 0, 0.02],
       ["maintenanceRate", 0.0001, 0.05], ["liquidationFeeRate", 0, 0.02],
+      ["maxFundingRate", 0, 0.01], ["fundingReserveEvents", 1, 100],
+      ["stopLiquidationBufferPct", 0.05, 5], ["minDepthUsdt", 0, 1e12],
+      ["maxSpreadBps", 0.1, 100], ["maxAbsFundingRate", 0, 0.01],
+      ["maxAbsBasisPct", 0.01, 20], ["maxMarkDeviationPct", 0.01, 10],
+      ["maxMarketDataAgeMs", 1_000, 300_000], ["minRelativeVolume", 0.1, 100],
+      ["minAtrPct", 0.01, 20], ["maxAtrPct", 0.1, 50],
     ]) {
-      if (!Number.isFinite(config[key]) || config[key] < min || config[key] > max) {
+      if (!Number.isFinite(config[key]) || config[key] < min || config[key] > max ||
+          (key === "fundingReserveEvents" && !Number.isInteger(config[key]))) {
         throw new Error("Futures risk ayarı izin verilen sınırların dışında.");
       }
     }
-    return Object.fromEntries(Object.keys(defaults).map(key => [key, config[key]]));
+    if (config.minAtrPct >= config.maxAtrPct) throw new Error("ATR alt sınırı üst sınırdan küçük olmalı.");
+    return { ...config };
   }
 
   function validate(dataset) {
@@ -56,7 +81,11 @@ const FuturesPaper = (() => {
     const interval = dataset.fundingIntervalHours * HOUR;
     let fundingPrevious;
     for (const event of dataset.funding) {
-      if (!Array.isArray(event) || event.length !== 2 || !Number.isSafeInteger(event[0]) ||
+      const rawTimeMs = Array.isArray(event) && Number.isSafeInteger(event[2]) ?
+        (event[2] >= 100_000_000_000_000 ? Math.floor(event[2] / 1000) : event[2]) : NaN;
+      if (!Array.isArray(event) || event.length !== 3 || !Number.isSafeInteger(event[0]) ||
+          !Number.isSafeInteger(event[2]) ||
+          Math.abs(rawTimeMs - event[0]) > 60_000 ||
           event[0] % interval || !Number.isFinite(event[1]) || (fundingPrevious !== undefined && event[0] !== fundingPrevious + interval)) {
         throw new Error("Funding geçmişinde boşluk, tekrar veya geçersiz oran var.");
       }
@@ -68,6 +97,24 @@ const FuturesPaper = (() => {
     if (dataset.funding.length !== expectedCount ||
         (expectedCount && (dataset.funding[0][0] !== expectedFirst || dataset.funding.at(-1)[0] !== expectedLast))) {
       throw new Error("Funding geçmişi seçilen dönem için eksik.");
+    }
+    if (dataset.frames !== undefined) {
+      for (const [name, interval] of Object.entries(FuturesStrategy.intervals)) {
+        const frame = dataset.frames[name];
+        if (!Array.isArray(frame)) throw new Error(`Eksik ${name} Futures teyit serisi.`);
+        let last;
+        for (const row of frame) {
+          if (!Array.isArray(row) || row.length !== 7 || !Number.isSafeInteger(row[0]) ||
+              row[0] % interval || (last !== undefined && row[0] !== last + interval) ||
+              !row.slice(1).every(Number.isFinite) || row.slice(1, 5).some(value => value <= 0) ||
+              row[3] > Math.min(row[1], row[4]) || row[2] < Math.max(row[1], row[4]) ||
+              row[5] < 0 || row[6] < 0) throw new Error(`Eksik veya hatalı ${name} Futures mum verisi.`);
+          last = row[0];
+        }
+      }
+    }
+    if (dataset.marketChecks !== undefined && !Array.isArray(dataset.marketChecks)) {
+      throw new Error("Futures piyasa kalite verisi geçersiz.");
     }
     return true;
   }
@@ -95,8 +142,14 @@ const FuturesPaper = (() => {
       (position.margin + quantity * position.entryPrice + position.fundingNet) / (quantity * (1 + charge));
   }
 
+  function isolatedEquity(position, mark) {
+    return position.margin + position.side * position.quantity * (mark - position.entryPrice) + position.fundingNet;
+  }
+
   function equity(state, mark) {
-    return state.cash + (state.position ? markValue(state.position, mark) : 0);
+    const position = state.position;
+    return state.cash + (position ? position.margin + (position.costReserve ?? 0) +
+      position.side * position.quantity * (mark - position.entryPrice) + position.fundingNet : 0);
   }
 
   function createState(balance = 100) {
@@ -111,62 +164,97 @@ const FuturesPaper = (() => {
   function settle(state, position, rawPrice, time, reason, config, liquidated = false) {
     const direction = position.side;
     const price = rawPrice * (1 - direction * config.slippage);
-    const exitFee = position.quantity * price * config.feeRate;
+    const exitFeeDue = position.quantity * price * config.feeRate;
     const liquidationFee = liquidated ? position.quantity * rawPrice * config.liquidationFeeRate : 0;
     const pnl = direction * position.quantity * (price - position.entryPrice);
-    const net = pnl - position.entryFee - exitFee + position.fundingNet - liquidationFee;
-    const release = position.margin + pnl + position.fundingNet - exitFee - liquidationFee;
-    state.cash += liquidated ? Math.max(0, release) : release;
+    const exitFee = Math.min(position.costReserve, exitFeeDue);
+    position.costReserve -= exitFee;
+    const liquidationCost = Math.min(position.costReserve, liquidationFee);
+    position.costReserve -= liquidationCost;
+    const isolatedBeforeCosts = position.margin + pnl + position.fundingNet;
+    const spendable = Math.max(0, isolatedBeforeCosts) + position.costReserve;
+    const additionalCost = Math.max(0, exitFeeDue - exitFee) + Math.max(0, liquidationFee - liquidationCost);
+    const release = Math.max(0, spendable - additionalCost);
+    state.cash += release;
+    const net = release - position.margin - position.initialCostReserve - position.entryFee;
     state.realized += net;
     state.trades.push({
       time, side: sideText(direction), status: "closed", price, size: position.quantity,
-      entryFee: position.entryFee, exitFee, funding: position.fundingNet,
-      liquidationFee, realized: net, reason,
+      entryFee: position.entryFee, exitFee: exitFeeDue, funding: position.fundingNet,
+      liquidationFee, isolatedMargin: position.margin, expenseReserve: position.initialCostReserve,
+      liquidationPrice: liquidationPrice(position, config),
+      reserveReturned: Math.max(0, release - Math.max(0, isolatedBeforeCosts) + additionalCost),
+      realized: net, reason,
     });
     state.position = null;
   }
 
-  function open(state, side, row, time, config) {
+  function open(state, side, row, mark, time, config) {
     const mid = row[1];
     const price = mid * (1 + side * config.slippage);
-    const currentEquity = equity(state, row[1]);
+    const currentEquity = state.cash;
     const riskBudget = currentEquity * config.riskPct / 100;
     const stopAndCosts = config.stopPct / 100 + 2 * config.feeRate + 2 * config.slippage;
     const notional = Math.min(config.maxMargin * config.leverage, riskBudget / stopAndCosts);
     const margin = notional / config.leverage;
     const quantity = notional / price;
     const fee = quantity * price * config.feeRate;
-    if (!(margin > 0) || margin + fee > state.cash || state.locked) return;
-    state.cash -= margin + fee;
-    state.position = {
-      side, entryPrice: price, quantity, margin, entryFee: fee, fundingNet: 0,
-      stop: price * (1 - side * config.stopPct / 100),
+    const exitFeeReserve = quantity * price * (1 + config.stopPct / 100) * config.feeRate;
+    const liquidationReserve = notional * config.liquidationFeeRate;
+    const fundingReserve = notional * config.maxFundingRate * config.fundingReserveEvents;
+    const costReserve = exitFeeReserve + liquidationReserve + fundingReserve;
+    const position = {
+      side, entryPrice: price, quantity, margin, costReserve, initialCostReserve: costReserve,
+      entryFee: fee, fundingNet: 0, stop: price * (1 - side * config.stopPct / 100),
     };
-    state.trades.push({ time, side: sideText(side), status: "open", price, size: quantity, entryFee: fee, reason: "EMA/RSI/breakout signal" });
+    const liquidation = liquidationPrice(position, config);
+    const buffer = price * config.stopLiquidationBufferPct / 100;
+    const stopIsSafe = side > 0 ? position.stop > liquidation + buffer : position.stop < liquidation - buffer;
+    const openingLiquidation = isolatedEquity(position, mark[1]) <= liquidationRequirement(position, mark[1], config) ||
+      (side > 0 ? mark[1] <= liquidation : mark[1] >= liquidation);
+    if (!(margin > 0) || margin + costReserve + fee > state.cash || state.locked ||
+        !stopIsSafe || openingLiquidation) return null;
+    state.cash -= margin + costReserve + fee;
+    state.position = position;
+    state.trades.push({
+      time, side: sideText(side), status: "open", price, size: quantity, entryFee: fee,
+      isolatedMargin: margin, expenseReserve: costReserve, liquidationPrice: liquidation,
+      reason: "Futures teyitleri ve marj kontrolleri geçti",
+    });
+    return position;
   }
 
-  function trigger(state, mark, time, config) {
+  function trigger(state, mark, time, config, openingOnly = false) {
     const position = state.position;
     if (!position) return;
     const liq = liquidationPrice(position, config);
     const long = position.side > 0;
-    const liqHit = long ? mark[3] <= liq : mark[2] >= liq;
-    const stopHit = long ? mark[3] <= position.stop : mark[2] >= position.stop;
+    const liqHit = isolatedEquity(position, mark[1]) <= liquidationRequirement(position, mark[1], config) ||
+      (long ? mark[1] <= liq : mark[1] >= liq);
     if (liqHit) {
-      const raw = long ? Math.min(mark[1], liq) : Math.max(mark[1], liq);
-      settle(state, position, raw, time, "Mark-price liquidation", config, true);
-    } else if (stopHit) {
-      const raw = long ? (mark[1] <= position.stop ? mark[1] : position.stop) :
-        (mark[1] >= position.stop ? mark[1] : position.stop);
-      settle(state, position, raw, time, "Mark-price stop", config);
+      settle(state, position, mark[1], time, "Mark-price liquidation", config, true);
+      return "liquidated";
     }
+    if (openingOnly) return null;
+    const intrabarLiq = long ? mark[3] <= liq : mark[2] >= liq;
+    const intrabarStop = long ? mark[3] <= position.stop : mark[2] >= position.stop;
+    if (intrabarLiq) {
+      const gap = long ? mark[1] < liq : mark[1] > liq;
+      settle(state, position, gap ? mark[1] : liq, time, "Mark-price liquidation", config, true);
+      return "liquidated";
+    }
+    if (intrabarStop) {
+      const gap = long ? mark[1] < position.stop : mark[1] > position.stop;
+      settle(state, position, gap ? mark[1] : position.stop, time, "Mark-price stop", config);
+      return "stopped";
+    }
+    return null;
   }
 
   function simulate(dataset, input = {}) {
     validate(dataset);
     const config = settings(input);
     const state = createState(input.startingBalance ?? 100);
-    const closes = dataset.klines.map(row => row[4]);
     const funding = new Map(dataset.funding);
     const day = time => Math.floor((time + 10_800_000) / 86_400_000);
     let previousDay;
@@ -184,25 +272,28 @@ const FuturesPaper = (() => {
         const position = state.position;
         position.fundingNet -= position.side * position.quantity * mark[1] * rate;
       }
+      let closedAtOpen = false;
       if (state.position) {
-        const currentEquity = equity(state, mark[1]);
-        if (currentEquity <= liquidationRequirement(state.position, mark[1], config)) {
-          settle(state, state.position, mark[1], time, "Mark-price liquidation", config, true);
-        } else {
-          const signal = WhiteAnalysis.decision(closes, i - 1).score;
-          const target = signal >= 2 ? 1 : signal <= -2 ? -1 : state.position.side;
-          if (target !== state.position.side) {
-            settle(state, state.position, row[1], time, "Indicator reversal", config);
-            if (equity(state, row[1]) <= state.daily * (1 - config.dailyLossPct / 100)) state.locked = true;
-            if (!state.locked) open(state, target, row, time, config);
+        const openingEvent = trigger(state, mark, time, config, true);
+        if (openingEvent) closedAtOpen = true;
+        if (state.position) {
+          const intrabarEvent = trigger(state, mark, time, config);
+          if (intrabarEvent) closedAtOpen = true;
+        }
+      }
+      if (!closedAtOpen) {
+        const signal = FuturesStrategy.assess(dataset, i - 1, config, time);
+        if (signal.side && state.position && signal.side !== state.position.side) {
+          settle(state, state.position, row[1], time, "Futures strategy reversal", config);
+        }
+        if (signal.side && !state.position && !state.locked) {
+          open(state, signal.side, row, mark, time, config);
+          if (state.position) {
+            const openingEvent = trigger(state, mark, time, config, true);
+            if (!openingEvent) trigger(state, mark, time, config);
           }
         }
-      } else {
-        const signal = WhiteAnalysis.decision(closes, i - 1).score;
-        const target = signal >= 2 ? 1 : signal <= -2 ? -1 : 0;
-        if (target && !state.locked) open(state, target, row, time, config);
       }
-      trigger(state, mark, time, config);
       const current = equity(state, mark[4]);
       if (state.daily > 0 && current <= state.daily * (1 - config.dailyLossPct / 100)) state.locked = true;
       state.equity.push({ time: time + HOUR, equity: current, mark: mark[4] });
@@ -216,7 +307,31 @@ const FuturesPaper = (() => {
     };
   }
 
-  return { defaults, settings, validate, markValue, maintenance, liquidationRequirement, liquidationPrice, equity, createState, simulate };
+  function compareScenarios(dataset, input = {}) {
+    return [1, 2, 5, 10, 20].map(leverage => {
+      const result = simulate(dataset, { ...input, leverage });
+      let peak = input.startingBalance ?? 100, maxDrawdown = 0;
+      for (const point of result.state.equity) {
+        peak = Math.max(peak, point.equity);
+        maxDrawdown = Math.max(maxDrawdown, peak > 0 ? (peak - point.equity) / peak : 1);
+      }
+      const trades = result.state.trades;
+      const closed = trades.filter(trade => trade.status === "closed");
+      const fees = trades.reduce((sum, trade) => sum + (trade.status === "open" ?
+        (trade.entryFee ?? 0) : (trade.exitFee ?? 0)), 0);
+      const liquidationFees = trades.reduce((sum, trade) => sum + (trade.liquidationFee ?? 0), 0);
+      const funding = trades.reduce((sum, trade) => sum + (trade.funding ?? 0), 0) +
+        (result.openPosition?.fundingNet ?? 0);
+      return {
+        leverage, netReturnPct: result.returnPct, maxDrawdownPct: maxDrawdown * 100,
+        liquidations: closed.filter(trade => trade.reason === "Mark-price liquidation").length,
+        fees, liquidationFees, funding, fundingCost: Math.max(0, -funding), closedTrades: closed.length,
+      };
+    });
+  }
+
+  return { defaults, settings, validate, markValue, maintenance, liquidationRequirement, isolatedEquity,
+    liquidationPrice, equity, createState, simulate, compareScenarios };
 })();
 
 if (typeof module !== "undefined") module.exports = FuturesPaper;
