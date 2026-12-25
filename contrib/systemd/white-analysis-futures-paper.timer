@@ -1,0 +1,12 @@
+[Unit]
+Description=Run White Analysis Futures paper replay in the pre-hour collection window
+
+[Timer]
+OnCalendar=*-*-* *:59:10 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=white-analysis-futures-paper.service
+
+[Install]
+WantedBy=timers.target

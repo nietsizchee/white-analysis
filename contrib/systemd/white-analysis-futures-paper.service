@@ -1,0 +1,25 @@
+[Unit]
+Description=White Analysis public-data Futures paper replay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=white-futures
+Group=white-futures
+WorkingDirectory=/opt/white-analysis
+StateDirectory=white-analysis-futures
+StateDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/white-analysis/scripts/futures-paper-runner.py --symbol BTCUSDT --history /var/lib/white-analysis-futures/verified/BTCUSDT-2025-01.json --state-dir /var/lib/white-analysis-futures --leverage 1
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/white-analysis-futures
