@@ -119,13 +119,15 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
     if(policy){p.protect??=Quant.plan(p.basis,p.atr,policy);TradeJournal.observe(s.journal,symbol,item.bid,now);}
     const netProfit=p.amount*(item.bid*paperNet-p.basis);
     let action;
-    if(netProfit>=paperProfitTarget)action={reason:"Net kâr hedefi 1 USDT",fraction:1};
-    else if(policy){
+    if(policy){
       action=Quant.manage(p,item.bid,item.technical.exit||item.q?.exit);
-      if(action?.reason==="Son kâr hedefi")action=null;
+      if(netProfit>=paperProfitTarget&&(!action?.reason||action.fraction<1))
+        action={reason:"Net kâr hedefi 1 USDT",fraction:1};
     }else{
       const reason=protectedExit(p,item,trail);
-      if(reason&&reason!=="ATR kâr al")action={reason,fraction:1};
+      if(netProfit>=paperProfitTarget&&(!reason||reason==="ATR kâr al"))
+        action={reason:"Net kâr hedefi 1 USDT",fraction:1};
+      else if(reason)action={reason,fraction:1};
     }
     if(!action?.reason) continue;
     const partial=action.fraction<1,amount=p.amount*action.fraction;

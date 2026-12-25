@@ -2,9 +2,11 @@ const {test}=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs"),vm=require("node:vm");
 const risk=require("../web/risk.js");
+const Quant=require("../web/quant.js");
+const TradeJournal=require("../web/journal-core.js");
 const now=Date.UTC(2026,11,23,12,7), hour=3600000;
 class ApiError extends Error {constructor(msg,status){super(msg);this.status=status;}}
-const context={URL,AbortSignal,marketOrigin:"https://data-api.binance.vision",MultiStrategy:{evaluate:(h,rows)=>rows?{flags:{classic:false,momentum:true,breakout:false,pullback:false},chosen:["momentum"],feasible:true,price:100,score:8,reasons:["Momentum"]}:null},ApiError,PortfolioRisk:risk,Technical:{evaluate:r=>r.signal},structuredClone,Date,Math,Map,Set,Object,Number};
+const context={URL,AbortSignal,marketOrigin:"https://data-api.binance.vision",MultiStrategy:{evaluate:(h,rows)=>rows?{flags:{classic:false,momentum:true,breakout:false,pullback:false},chosen:["momentum"],feasible:true,price:100,score:8,reasons:["Momentum"]}:null},ApiError,PortfolioRisk:risk,Quant,TradeJournal,Technical:{evaluate:r=>r.signal},structuredClone,Date,Math,Map,Set,Object,Number};
 context.SpotExchange=require("../web/exchange.js").create({request:(...args)=>context.fetch(...args)});
 const f=vm.runInNewContext(fs.readFileSync("server/testnet-auto.mjs","utf8")+"\n"+fs.readFileSync("server/paper-auto.mjs","utf8")+"\n({multiPaperInitial,multiPaperStep,multiPaperStatus,livePaperStatus})",context);
 function item(symbol,i,entry=true,exit=false){const rows=Array.from({length:105},(_,j)=>[now,j,0,0,100+Math.sin(j*(i+1)/3)*2,1000]);rows.signal={entry,exit,upperTrend:true,score:10-i,price:100,atr:1,reasons:["fixture"]};return {symbol,rows,bid:100,ask:100.1,volume:2e6};}
@@ -28,18 +30,63 @@ test("exit records realized amount once and cannot repurchase same symbol",()=>{
  assert.equal(s.sells,1);assert.equal(s.buys,0);assert.equal(s.positions.BTCUSDT,undefined);assert.ok(s.realized<0);
 });
 
-test("remaining spot position closes at one USDT net profit after fees and slippage",()=>{
+test("legacy ATR profit-taking remains active below one USDT net profit",()=>{
  const initial=f.multiPaperInitial();
  initial.cash=80;initial.positions.BTCUSDT={amount:.2,basis:100,atr:1};
- const below=item("BTCUSDT",0,false);below.bid=below.ask=105.1;
+ const below=item("BTCUSDT",0,false);below.bid=below.ask=102.9;
  const waiting=f.multiPaperStep(initial,scan([below]),now);
  assert.equal(waiting.sells,0);assert.equal(waiting.positions.BTCUSDT.amount,.2);
 
- const target=item("BTCUSDT",0,false);target.bid=target.ask=105.2;
+ const target=item("BTCUSDT",0,false);target.bid=target.ask=103;
  const closed=f.multiPaperStep(initial,scan([target]),now);
+ assert.equal(closed.sells,1);assert.equal(closed.positions.BTCUSDT,undefined);
+ assert.ok(closed.orders[0].realized<1);
+ assert.equal(closed.orders[0].reason,"ATR kâr al");
+});
+
+test("3.1 policy partial and final targets remain while net target closes remaining size",()=>{
+ const policy={...Quant.defaults,reward:6};
+ const initial=f.multiPaperInitial();
+ initial.cash=90;initial.positions.BTCUSDT={
+   amount:.1,basis:100,atr:1,protect:{...Quant.plan(100,1,policy),partial:true}
+ };
+ const under=item("BTCUSDT",0,false);under.bid=under.ask=110.1;
+ const waiting=f.multiPaperStep(initial,scan([under]),now,{policy});
+ assert.equal(waiting.sells,0);assert.equal(waiting.positions.BTCUSDT.amount,.1);
+
+ const over=item("BTCUSDT",0,false);over.bid=over.ask=110.2;
+ const closed=f.multiPaperStep(initial,scan([over]),now,{policy});
  assert.equal(closed.sells,1);assert.equal(closed.positions.BTCUSDT,undefined);
  assert.ok(closed.orders[0].realized>=1);
  assert.equal(closed.orders[0].reason,"Net kâr hedefi 1 USDT");
+
+ const target=f.multiPaperInitial();
+ target.cash=80;target.positions.BTCUSDT={amount:.2,basis:100,atr:1,protect:Quant.plan(100,1,Quant.defaults)};
+ const finalBid=target.positions.BTCUSDT.protect.final;
+ const final=f.multiPaperStep(target,scan([Object.assign(item("BTCUSDT",0,false),{bid:finalBid,ask:finalBid})]),now,{policy:Quant.defaults});
+ assert.equal(final.sells,1);assert.equal(final.orders[0].reason,"Son kâr hedefi");
+});
+
+test("policy keeps below-target partial exits and stop-loss ahead of the net target",()=>{
+ const policy={...Quant.defaults};
+ const partial=f.multiPaperInitial();
+ partial.cash=80;partial.positions.BTCUSDT={amount:.2,basis:100,atr:1,protect:Quant.plan(100,1,policy)};
+ const firstTarget=item("BTCUSDT",0,false);firstTarget.bid=firstTarget.ask=104.5;
+ const reduced=f.multiPaperStep(partial,scan([firstTarget]),now,{policy});
+ assert.equal(reduced.sells,1);assert.equal(reduced.orders[0].partial,true);
+ assert.equal(reduced.orders[0].reason,"İlk kâr hedefi");assert.equal(reduced.positions.BTCUSDT.amount,.1);
+
+ const stop=f.multiPaperInitial();
+ stop.cash=80;stop.positions.BTCUSDT={amount:.2,basis:100,atr:1,protect:Quant.plan(100,1,policy)};
+ const belowStop=item("BTCUSDT",0,false);belowStop.bid=belowStop.ask=97;
+ const stopped=f.multiPaperStep(stop,scan([belowStop]),now,{policy});
+ assert.equal(stopped.sells,1);assert.equal(stopped.orders[0].reason,"ATR zarar durdur");
+
+ const trend=f.multiPaperInitial();
+ trend.cash=80;trend.positions.BTCUSDT={amount:.2,basis:100,atr:1,protect:Quant.plan(100,1,policy)};
+ const breakdown=item("BTCUSDT",0,false,true);breakdown.bid=breakdown.ask=100;
+ const exited=f.multiPaperStep(trend,scan([breakdown]),now,{policy});
+ assert.equal(exited.sells,1);assert.equal(exited.orders[0].reason,"Trend veya destek kırılımı");
 });
 
 test("multi strategy only trades with fresh verified short data and preserves per-hour idempotence",()=>{
