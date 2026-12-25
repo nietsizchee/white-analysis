@@ -33,6 +33,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <a href="#portfolios"><i data-i="Wallet"></i>Sanal Portföyler</a>
 <a href="#strategy"><i data-i="SlidersHorizontal"></i>Strateji ve Risk</a>
 <a href="#backtest"><i data-i="FlaskConical"></i>Geçmiş Test</a>
+<a href="#futures"><i data-i="TrendingUp"></i>USDT-M Futures</a>
 <a href="#journal">Strateji Analizi &amp; İşlem Günlüğü</a>
 <a href="#system"><i data-i="ShieldCheck"></i>API ve Sistem</a>
 </nav></div>
@@ -139,6 +140,29 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
     <p id="cloud-status" class="small lab-status" role="status"></p>
     <p id="cloud-details" class="cloud-details"></p>
     <div class="table-wrap" tabindex="0" aria-label="Bulut portföyü son işlemleri"><table><thead><tr><th scope="col">Tarih · TSİ</th><th scope="col">İşlem</th><th scope="col">Fiyat · USDT</th><th scope="col">Gerekçe</th></tr></thead><tbody id="cloud-rows"></tbody></table></div>
+  </section>
+</div>
+<div data-view="futures" id="futures" hidden>
+  <div class="viewTitle"><h1>USDT-M perpetual · sanal portföy</h1><p>Spot’tan ve Spot işlem günlüğünden ayrı · yalnız tarihsel veri ve sanal emir</p></div>
+  <section class="panel lab-section">
+    <div class="panelhead"><div><h2>Binance UM geçmiş testi</h2><p class="lab-help">Önce `python3 scripts/binance-futures-history.py --symbol BTCUSDT --month 2025-01 --output /tmp/btcusdt-um-2025-01.json` komutuyla resmi Binance Public Data arşivlerini indirip doğrulayın. JSON paketi seçtiğinizde sözleşme, mark-price ve funding verilerinde boşluk denetlenir.</p></div></div>
+    <label class="lab-controls">Checksum doğrulanmış Binance Futures geçmiş JSON’u<input id="futures-file" type="file" accept="application/json,.json"></label>
+    <form id="futures-form" class="lab-controls">
+      <label>Sanal kaldıraç<select id="futures-leverage">
+        <option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option>
+        <option value="5">5×</option><option value="6">6×</option><option value="7">7×</option><option value="8">8×</option>
+        <option value="9">9×</option><option value="10">10×</option><option value="11">11×</option><option value="12">12×</option>
+        <option value="13">13×</option><option value="14">14×</option><option value="15">15×</option><option value="16">16×</option>
+        <option value="17">17×</option><option value="18">18×</option><option value="19">19×</option><option value="20">20×</option>
+      </select></label>
+      <label>Mark-price stop (%)<input id="futures-stop" type="number" min="0.1" max="20" step="0.1" value="2" required></label>
+      <button type="submit">Geçmiş sanal testi çalıştır</button>
+    </form>
+    <p id="futures-status" class="small lab-status" role="status">Gerçek Futures arşivi yüklenmedi. Bu panel gerçek emir, API anahtarı, Testnet veya canlı veri kullanmaz.</p>
+    <div id="futures-metrics" class="lab-grid"></div>
+    <p id="futures-position" class="lab-help">Açık pozisyon yok.</p>
+    <p class="lab-help">Varsayılan model: 100 USDT başlangıç, tek izole pozisyon, işlem başı azami 20 USDT marj, özsermayenin %0,5 risk bütçesi, %3 günlük kayıp kilidi; işlem ve mark-price ayrımı; iki yönde 5 bp komisyon ve 5 bp kayma; 0,4% bakım marjı ve 0,5% likidasyon ücreti varsayımı. Sanal kaldıraç 1×–20× tam sayı seçilir; yüksek kaldıraç izole marjı azaltıp likidasyon eşiğini giriş fiyatına yaklaştırır. Likidasyon kontrolü, aynı mumda stop ile çakışırsa ihtiyatlı biçimde önceliklidir. Bakım marjı sabit ilk-kademe varsayımıdır; borsa tier geçmişi değildir.</p>
+    <div class="table-wrap" tabindex="0" aria-label="USDT-M Futures sanal işlem günlüğü"><table><thead><tr><th>Tarih · TSİ</th><th>Yön</th><th>Olay</th><th>Fiyat · USDT</th><th>Komisyon / likidasyon · USDT</th><th>Funding · USDT</th><th>Gerekçe</th><th>Net K/Z · USDT</th></tr></thead><tbody id="futures-orders"></tbody></table></div>
   </section>
 </div>
 <div data-view="strategy" id="strategy-panel" hidden>
@@ -325,6 +349,7 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="filters.js?v=300"></script>
 <script src="exchange.js?v=300"></script>
 <script src="engine.js?v=300"></script>
+<script src="futures-engine.js?v=301"></script>
 <script src="app.js?v=300"></script>
 <script src="technical.js?v=300"></script>
 <script src="risk.js?v=300"></script>
@@ -335,5 +360,6 @@ main{padding-top:37px;padding-bottom:48px}.heading{display:flex;align-items:end;
 <script src="market.js?v=300"></script>
 <script src="terminal.js?v=301"></script>
 <script src="journal.js?v=301"></script>
+<script src="futures.js?v=301"></script>
 </body>
 </html>
