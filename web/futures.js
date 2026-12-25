@@ -19,6 +19,9 @@
       ["Getiri", number.format(result.returnPct) + "%"],
       ["Kapanan işlemler", String(result.state.trades.filter(x => x.status === "closed").length)],
       ["Likidasyon", String(result.state.trades.filter(x => x.reason === "Mark-price liquidation").length)],
+      ["Veri yeterliliği", result.dataQuality ?
+        `${result.dataQuality.status === "complete" ? "Tam" : "Yetersiz"} · ${result.dataQuality.readyBars}/${result.dataQuality.checkedBars}` :
+        "Kayıtlı sonuç"],
     ];
     byId("futures-metrics").replaceChildren(...stats.map(([label, value]) => {
       const card = document.createElement("div");
@@ -53,6 +56,7 @@
       for (const value of [
         scenario.leverage + "×", number.format(scenario.netReturnPct) + "%",
         number.format(scenario.maxDrawdownPct) + "%", String(scenario.liquidations),
+        scenario.dataStatus === "complete" ? "Tam" : `Yetersiz ${scenario.dataInsufficientBars}/${scenario.dataReadyBars + scenario.dataInsufficientBars}`,
         number.format(scenario.fees), number.format(scenario.liquidationFees), number.format(scenario.fundingCost),
       ]) {
         const cell = document.createElement("td");
@@ -69,7 +73,7 @@
     if (persist) {
       try {
         localStorage.setItem(key, JSON.stringify({
-          version: 1, savedAt: Date.now(), symbol, settings: result.settings,
+          version: 1, savedAt: Date.now(), symbol, settings: result.settings, dataQuality: result.dataQuality,
           equity: result.equity, returnPct: result.returnPct, trades: result.state.trades,
           openPosition: result.openPosition, scenarios,
         }));
@@ -97,10 +101,12 @@
       if (!official) throw new Error("JSON paketi Binance Public Data arşiv checksum metaverisini içermiyor.");
       FuturesPaper.validate(dataset);
       loaded = dataset;
+      const completeMarketChecks = dataset.marketChecks?.filter(row => Number.isSafeInteger(row?.time)).length ===
+        dataset.klines.length;
       show(`${dataset.symbol} · Binance Public Data · ${dataset.klines.length} saatlik mum yüklendi. ` +
-        (dataset.marketChecks?.length === dataset.klines.length ?
+        (completeMarketChecks ?
           "Piyasa kalite paketi mevcut; tarihsel sanal simülasyon hazır." :
-          "Piyasa derinliği/mikro-yapı paketi yok; strateji güvenli biçimde yeni pozisyon açmayacak."));
+          "Tarihsel emir defteri/OI/basis paketi eksik; sonuç veri yetersiz sayılacak, yeni pozisyon açılmayacak."));
     } catch (error) {
       loaded = null;
       show(error.message, true);
@@ -119,9 +125,14 @@
         stopPct: Number(byId("futures-stop").value),
       });
       const storageError = render(result, loaded.symbol, true, scenarios);
+      const readiness = result.dataQuality.status === "complete" ?
+        "Piyasa/teyit verisi tam." :
+        `VERİ YETERSİZ: ${result.dataQuality.readyBars}/${result.dataQuality.checkedBars} karar saati uygun; ` +
+        result.dataQuality.reasons.map(item => `${item.reason} (${item.count})`).join("; ");
       show(storageError ? "Simülasyon tamamlandı; ayrı Futures kaydı saklanamadı: " + storageError :
         `${loaded.symbol} · ${date.format(loaded.klines[30][0])} – ${date.format(loaded.klines.at(-1)[0])} · ` +
-        `${result.settings.leverage}× izole marj · mark-price risk kontrolleri · yalnız sanal emir`, Boolean(storageError));
+        `${result.settings.leverage}× izole marj · yalnız sanal emir · ${readiness}`,
+      Boolean(storageError || result.dataQuality.status !== "complete"));
     } catch (error) {
       show(error.message, true);
     }
@@ -131,7 +142,7 @@
     const saved = JSON.parse(localStorage.getItem(key) || "null");
     if (saved?.version === 1) {
       render({ equity: saved.equity, returnPct: saved.returnPct, state: { trades: saved.trades },
-        openPosition: saved.openPosition }, saved.symbol, false, saved.scenarios ?? []);
+        openPosition: saved.openPosition, dataQuality: saved.dataQuality }, saved.symbol, false, saved.scenarios ?? []);
       show(`Ayrı Futures kaydı · ${saved.symbol} · net değer ${number.format(saved.equity)} USDT · ` +
         `${date.format(saved.savedAt)}. Yeni test için tarihsel veri yükleyin.`);
     }

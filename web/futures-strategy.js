@@ -31,11 +31,15 @@ const FuturesStrategy = (() => {
   }
 
   function closedFrame(rows, interval, at) {
-    if (!Array.isArray(rows)) return [];
-    return rows.filter(row => Array.isArray(row) && row.length >= 5 &&
+    if (!Array.isArray(rows)) return null;
+    const closed = rows.filter(row => Array.isArray(row) && row.length >= 5 &&
       Number.isSafeInteger(row[0]) && row[0] + interval <= at &&
       row.slice(1, 5).every(Number.isFinite) && row[2] >= Math.max(row[1], row[4]) &&
       row[3] <= Math.min(row[1], row[4]) && (row.length < 6 || (Number.isFinite(row[5]) && row[5] >= 0)));
+    const expectedLast = Math.floor((at - interval) / interval) * interval;
+    if (!closed.length || closed.at(-1)[0] !== expectedLast ||
+        closed.some((row, i) => i > 0 && row[0] !== closed[i - 1][0] + interval)) return null;
+    return closed;
   }
 
   function trend(rows, fastPeriod, slowPeriod) {
@@ -73,9 +77,12 @@ const FuturesStrategy = (() => {
         ![check.bid, check.ask, check.depthUsdt, check.fundingRate, check.openInterest,
           check.basisPct, check.markPrice].every(Number.isFinite) ||
         !Number.isSafeInteger(check.openInterestObservedAt) ||
+        !Number.isSafeInteger(check.basisObservedAt) ||
         !Number.isSafeInteger(check.markPriceObservedAt) ||
         check.openInterestObservedAt > at || check.markPriceObservedAt > at ||
+        check.basisObservedAt > at ||
         at - check.openInterestObservedAt > config.maxMarketDataAgeMs ||
+        at - check.basisObservedAt > config.maxMarketDataAgeMs ||
         at - check.markPriceObservedAt > config.maxMarketDataAgeMs) return false;
     const mid = (check.bid + check.ask) / 2;
     const spreadBps = 10_000 * (check.ask - check.bid) / mid;
@@ -88,22 +95,29 @@ const FuturesStrategy = (() => {
 
   function assess(dataset, index, config, executionAt) {
     const time = dataset.klines[index]?.[0];
-    const neutral = { side: 0, reason: "Eksik teyit veya piyasa kalitesi verisi", atrPct: null };
+    const neutral = (reason, dataReady = false) => ({ side: 0, reason, atrPct: null, dataReady });
     if (!Number.isSafeInteger(time) || !Number.isSafeInteger(executionAt)) return neutral;
     const frames = dataset.frames ?? {};
     const h1 = closedFrame(dataset.klines.slice(0, index + 1), intervals["1h"], time + HOUR);
     const h4 = closedFrame(frames["4h"], intervals["4h"], time + HOUR);
     const m15 = closedFrame(frames["15m"], intervals["15m"], time + HOUR);
     const m5 = closedFrame(frames["5m"], intervals["5m"], time + HOUR);
-    if (h1.at(-1)?.[0] !== time || !h4.length || !m15.length || !m5.length) return neutral;
+    if (!h1 || h1.at(-1)[0] !== time || !h4 || !m15 || !m5) {
+      return neutral("Eksik veya eski teyit mumları (5m/15m/4h).");
+    }
     const check = dataset.marketChecks?.find(row => row?.time === executionAt);
-    if (!marketGate(check, executionAt, config)) return neutral;
+    if (!check) return neutral("Tarihsel emir defteri/OI/basis gözlemi yok.");
+    if (!marketGate(check, executionAt, config)) return neutral("Tarihsel emir defteri/OI/basis gözlemi eksik, eski veya geçersiz.");
     const volatility = atrPercent(h1);
-    if (!(volatility >= config.minAtrPct && volatility <= config.maxAtrPct)) return neutral;
+    if (!(volatility >= config.minAtrPct && volatility <= config.maxAtrPct)) {
+      return neutral("ATR teyidi aralık dışında.", true);
+    }
     const volumeRows = m5.slice(-20);
     const volume = volumeRows.map(row => Number(row[6] ?? row[5]));
     if (volume.length < 20 || mean(volume.slice(0, -1)) <= 0 ||
-        volume.at(-1) < mean(volume.slice(0, -1)) * config.minRelativeVolume) return neutral;
+        volume.at(-1) < mean(volume.slice(0, -1)) * config.minRelativeVolume) {
+      return neutral("5m hacim teyidi yetersiz.", true);
+    }
     const confirmations = [];
     for (const side of [1, -1]) {
       const momentum = rsi(m15.map(row => row[4]));
@@ -114,11 +128,11 @@ const FuturesStrategy = (() => {
         pattern(m15, side);
       if (valid) confirmations.push(side);
     }
-    if (confirmations.length !== 1) return neutral;
+    if (confirmations.length !== 1) return neutral("Trend, momentum veya formasyon teyidi yok.", true);
     const side = confirmations[0];
     const mid = (check.bid + check.ask) / 2;
     const markDistancePct = Math.abs(check.markPrice - mid) / mid * 100;
-    return { side, time, atrPct: volatility, markDistancePct, reason: side > 0 ?
+    return { side, time, atrPct: volatility, markDistancePct, dataReady: true, reason: side > 0 ?
       "1h/4h trend · 15m/5m momentum · formasyon · Futures veri filtresi" :
       "1h/4h düşüş trendi · 15m/5m momentum · formasyon · Futures veri filtresi" };
   }

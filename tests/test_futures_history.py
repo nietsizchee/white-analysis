@@ -49,6 +49,24 @@ class FuturesHistoryTest(unittest.TestCase):
             "https://data.binance.vision/data/futures/um/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2025-01.zip",
         )
 
+    def test_market_checks_must_be_public_observations_before_the_decision_time(self):
+        decision = 1_735_689_600_000
+        row = {
+            "time": decision, "observedAt": decision - 10_000, "bid": 99.9, "ask": 100.1,
+            "depthUsdt": 500_000, "fundingRate": 0.0001, "openInterest": 1000,
+            "openInterestObservedAt": decision - 20_000, "basisPct": 0.1,
+            "basisObservedAt": decision - 30_000, "markPrice": 100,
+            "markPriceObservedAt": decision - 10_000,
+        }
+        self.assertIsNone(history.validate_market_checks([row], [[decision]]))
+        self.assertIsNone(history.validate_market_checks([None], [[decision]]))
+        future = dict(row, basisObservedAt=decision + 1)
+        with self.assertRaisesRegex(ValueError, "observation times"):
+            history.validate_market_checks([future], [[decision]])
+        stale = dict(row, observedAt=decision - 60_001)
+        with self.assertRaisesRegex(ValueError, "observation times"):
+            history.validate_market_checks([stale], [[decision]])
+
     def test_cloud_futures_schema_isolated_and_ledger_append_only(self):
         database = sqlite3.connect(":memory:")
         database.executescript(Path("drizzle/0002_futures_paper.sql").read_text())

@@ -58,7 +58,7 @@ function signalSample(side = 1, count = 180) {
     return {
       time: row[0], observedAt: row[0], bid: midpoint * 0.9999, ask: midpoint * 1.0001,
       depthUsdt: 1_000_000, fundingRate: 0.0001, openInterest: 10_000,
-      openInterestObservedAt: row[0], basisPct: 0.02, markPrice: midpoint,
+      openInterestObservedAt: row[0], basisPct: 0.02, basisObservedAt: row[0], markPrice: midpoint,
       markPriceObservedAt: row[0],
     };
   });
@@ -123,6 +123,8 @@ test("historical replay emits virtual fills and leaves an isolated account recor
   assert.equal(result.state.equity.length, dataset.klines.length - 30);
   assert(result.state.equity.every(point => Number.isFinite(point.equity)));
   assert(result.state.trades.some(trade => trade.side === "long" && trade.status === "open"));
+  assert.equal(result.dataQuality.status, "complete");
+  assert.equal(result.dataQuality.readyBars, result.dataQuality.checkedBars);
   assert.equal(result.source, "fixture");
 });
 
@@ -205,11 +207,90 @@ test("Futures signal requires 1h/4h trend, 15m/5m confirmation, quality and fres
   const future = signalSample();
   future.marketChecks[101].openInterestObservedAt += 1;
   assert.equal(Strategies.assess(future, 100, config, at).side, 0);
+  const missingBasis = signalSample();
+  delete missingBasis.marketChecks[101].basisObservedAt;
+  assert.equal(Strategies.assess(missingBasis, 100, config, at).side, 0);
   const missing = signalSample();
   missing.frames["5m"] = [];
   assert.equal(Strategies.assess(missing, 100, config, at).side, 0);
   const short = signalSample(-1);
   assert.equal(Strategies.assess(short, 100, config, at).side, -1);
+});
+
+test("5m, 15m and 4h confirmations must include the latest closed candle", () => {
+  const Strategies = global.FuturesStrategy;
+  const config = Futures.settings();
+  const executionAt = start + 101 * HOUR;
+  for (const [frameName, interval] of [["5m", 300_000], ["15m", 900_000], ["4h", 4 * HOUR]]) {
+    const dataset = signalSample();
+    const latestClosed = Math.floor((executionAt - interval) / interval) * interval;
+    dataset.frames[frameName] = dataset.frames[frameName].filter(row => row[0] !== latestClosed);
+    const signal = Strategies.assess(dataset, 100, config, executionAt);
+    assert.equal(signal.side, 0, `${frameName} missing latest closed candle`);
+    assert.equal(signal.dataReady, false);
+  }
+  const noMarketHistory = signalSample();
+  delete noMarketHistory.marketChecks;
+  const result = Futures.simulate(noMarketHistory);
+  assert.equal(result.dataQuality.status, "insufficient");
+  assert.equal(result.dataQuality.readyBars, 0);
+  assert(result.dataQuality.reasons.some(item => item.reason.includes("emir defteri/OI/basis")));
+  assert.equal(result.state.trades.length, 0);
+});
+
+test("opening decisions run before intrabar highs and lows", () => {
+  const strategies = global.FuturesStrategy;
+  const originalAssess = strategies.assess;
+  const data = signalSample();
+  const firstDecision = start + 30 * HOUR;
+  const reversalDecision = start + 31 * HOUR;
+  const row = data.markPriceKlines[31];
+  row[2] = row[1] * 1.005;
+  row[3] = row[1] * 0.97;
+  strategies.assess = (_dataset, _index, _config, executionAt) => ({
+    side: executionAt === firstDecision ? 1 : executionAt === reversalDecision ? -1 : 0,
+    dataReady: true,
+    reason: "controlled regression signal",
+  });
+  try {
+    const result = Futures.simulate(data, { leverage: 2 });
+    assert(result.state.trades.some(trade =>
+      trade.time === reversalDecision && trade.side === "long" && trade.reason === "Futures strategy reversal"));
+    assert(result.state.trades.some(trade =>
+      trade.time === reversalDecision && trade.side === "short" && trade.status === "open"));
+    assert(!result.state.trades.some(trade =>
+      trade.time === reversalDecision && trade.side === "short" && trade.status === "closed"));
+  } finally {
+    strategies.assess = originalAssess;
+  }
+});
+
+test("opening stop gap is settled at the opening mark before a reversal signal", () => {
+  const strategies = global.FuturesStrategy;
+  const originalAssess = strategies.assess;
+  const data = signalSample();
+  const firstDecision = start + 30 * HOUR;
+  const gapTime = start + 31 * HOUR;
+  const positionEntry = data.klines[30][1] * 1.0005;
+  const openingMark = positionEntry * 0.975;
+  data.markPriceKlines[31] = [gapTime, openingMark, openingMark + 0.1, openingMark - 0.1, openingMark];
+  strategies.assess = (_dataset, _index, _config, executionAt) => ({
+    side: executionAt === firstDecision ? 1 : executionAt === gapTime ? -1 : 0,
+    dataReady: true,
+    reason: "controlled regression signal",
+  });
+  try {
+    const result = Futures.simulate(data, { leverage: 2 });
+    const exit = result.state.trades.find(trade =>
+      trade.time === gapTime && trade.reason === "Mark-price stop");
+    assert(exit);
+    assert(Math.abs(exit.price - openingMark * (1 - Futures.defaults.slippage)) < 1e-10);
+    assert(!result.state.trades.some(trade => trade.time === gapTime && trade.status === "open"));
+    assert(Math.abs(result.state.cash - (100 + result.state.realized)) < 1e-10);
+    assert(result.state.cash >= 0);
+  } finally {
+    strategies.assess = originalAssess;
+  }
 });
 
 test("entry-level mark price is checked before reversals and never transfers free cash", () => {

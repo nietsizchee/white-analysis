@@ -98,19 +98,18 @@ const FuturesPaper = (() => {
         (expectedCount && (dataset.funding[0][0] !== expectedFirst || dataset.funding.at(-1)[0] !== expectedLast))) {
       throw new Error("Funding geçmişi seçilen dönem için eksik.");
     }
-    if (dataset.frames !== undefined) {
-      for (const [name, interval] of Object.entries(FuturesStrategy.intervals)) {
-        const frame = dataset.frames[name];
-        if (!Array.isArray(frame)) throw new Error(`Eksik ${name} Futures teyit serisi.`);
-        let last;
-        for (const row of frame) {
-          if (!Array.isArray(row) || row.length !== 7 || !Number.isSafeInteger(row[0]) ||
-              row[0] % interval || (last !== undefined && row[0] !== last + interval) ||
-              !row.slice(1).every(Number.isFinite) || row.slice(1, 5).some(value => value <= 0) ||
-              row[3] > Math.min(row[1], row[4]) || row[2] < Math.max(row[1], row[4]) ||
-              row[5] < 0 || row[6] < 0) throw new Error(`Eksik veya hatalı ${name} Futures mum verisi.`);
-          last = row[0];
-        }
+    for (const name of ["5m", "15m", "1h", "4h"]) {
+      const interval = FuturesStrategy.intervals[name];
+      const frame = name === "1h" ? rows.map(row => [...row, 0, 0]) : dataset.frames?.[name];
+      if (!Array.isArray(frame)) continue;
+      let last;
+      for (const row of frame) {
+        if (!Array.isArray(row) || row.length !== 7 || !Number.isSafeInteger(row[0]) ||
+            row[0] % interval || (last !== undefined && row[0] !== last + interval) ||
+            !row.slice(1).every(Number.isFinite) || row.slice(1, 5).some(value => value <= 0) ||
+            row[3] > Math.min(row[1], row[4]) || row[2] < Math.max(row[1], row[4]) ||
+            row[5] < 0 || row[6] < 0) throw new Error(`Eksik veya hatalı ${name} Futures mum verisi.`);
+        last = row[0];
       }
     }
     if (dataset.marketChecks !== undefined && !Array.isArray(dataset.marketChecks)) {
@@ -235,6 +234,11 @@ const FuturesPaper = (() => {
       settle(state, position, mark[1], time, "Mark-price liquidation", config, true);
       return "liquidated";
     }
+    const openingStop = long ? mark[1] <= position.stop : mark[1] >= position.stop;
+    if (openingStop) {
+      settle(state, position, mark[1], time, "Mark-price stop", config);
+      return "stopped";
+    }
     if (openingOnly) return null;
     const intrabarLiq = long ? mark[3] <= liq : mark[2] >= liq;
     const intrabarStop = long ? mark[3] <= position.stop : mark[2] >= position.stop;
@@ -256,6 +260,15 @@ const FuturesPaper = (() => {
     const config = settings(input);
     const state = createState(input.startingBalance ?? 100);
     const funding = new Map(dataset.funding);
+    const signals = [];
+    const dataReasons = new Map();
+    let dataReadyBars = 0;
+    for (let i = 30; i < dataset.klines.length; i++) {
+      const assessment = FuturesStrategy.assess(dataset, i - 1, config, dataset.klines[i][0]);
+      signals[i] = assessment;
+      if (assessment.dataReady) dataReadyBars++;
+      else dataReasons.set(assessment.reason, (dataReasons.get(assessment.reason) ?? 0) + 1);
+    }
     const day = time => Math.floor((time + 10_800_000) / 86_400_000);
     let previousDay;
     for (let i = 30; i < dataset.klines.length; i++) {
@@ -276,13 +289,9 @@ const FuturesPaper = (() => {
       if (state.position) {
         const openingEvent = trigger(state, mark, time, config, true);
         if (openingEvent) closedAtOpen = true;
-        if (state.position) {
-          const intrabarEvent = trigger(state, mark, time, config);
-          if (intrabarEvent) closedAtOpen = true;
-        }
       }
       if (!closedAtOpen) {
-        const signal = FuturesStrategy.assess(dataset, i - 1, config, time);
+        const signal = signals[i];
         if (signal.side && state.position && signal.side !== state.position.side) {
           settle(state, state.position, row[1], time, "Futures strategy reversal", config);
         }
@@ -290,10 +299,11 @@ const FuturesPaper = (() => {
           open(state, signal.side, row, mark, time, config);
           if (state.position) {
             const openingEvent = trigger(state, mark, time, config, true);
-            if (!openingEvent) trigger(state, mark, time, config);
+            if (openingEvent) closedAtOpen = true;
           }
         }
       }
+      if (state.position) trigger(state, mark, time, config);
       const current = equity(state, mark[4]);
       if (state.daily > 0 && current <= state.daily * (1 - config.dailyLossPct / 100)) state.locked = true;
       state.equity.push({ time: time + HOUR, equity: current, mark: mark[4] });
@@ -303,6 +313,12 @@ const FuturesPaper = (() => {
       state, equity: equity(state, lastMark), returnPct: (equity(state, lastMark) / (input.startingBalance ?? 100) - 1) * 100,
       openPosition: state.position ? { ...state.position, unrealized: markValue(state.position, lastMark) - state.position.margin,
         liquidationPrice: liquidationPrice(state.position, config) } : null,
+      dataQuality: {
+        status: dataReadyBars === dataset.klines.length - 30 ? "complete" : "insufficient",
+        checkedBars: dataset.klines.length - 30, readyBars: dataReadyBars,
+        insufficientBars: dataset.klines.length - 30 - dataReadyBars,
+        reasons: [...dataReasons].map(([reason, count]) => ({ reason, count })),
+      },
       settings: config, source: dataset.source,
     };
   }
@@ -324,6 +340,8 @@ const FuturesPaper = (() => {
         (result.openPosition?.fundingNet ?? 0);
       return {
         leverage, netReturnPct: result.returnPct, maxDrawdownPct: maxDrawdown * 100,
+        dataStatus: result.dataQuality.status, dataReadyBars: result.dataQuality.readyBars,
+        dataInsufficientBars: result.dataQuality.insufficientBars,
         liquidations: closed.filter(trade => trade.reason === "Mark-price liquidation").length,
         fees, liquidationFees, funding, fundingCost: Math.max(0, -funding), closedTrades: closed.length,
       };

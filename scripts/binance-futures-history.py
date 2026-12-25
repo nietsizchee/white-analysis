@@ -166,6 +166,25 @@ def archive_url(kind, symbol, interval, month):
     raise ValueError("Unsupported archive type.")
 
 
+def validate_market_checks(market_checks, candles):
+    if not isinstance(market_checks, list) or len(market_checks) != len(candles):
+        raise ValueError("Market-check bundle must have one row per hourly candle.")
+    required = {"time", "observedAt", "bid", "ask", "depthUsdt", "fundingRate",
+                "openInterest", "openInterestObservedAt", "basisPct", "basisObservedAt",
+                "markPrice", "markPriceObservedAt"}
+    timestamps = ("observedAt", "openInterestObservedAt", "basisObservedAt", "markPriceObservedAt")
+    numeric = required - {"time", *timestamps}
+    for index, row in enumerate(market_checks):
+        if row is None:
+            continue
+        if not isinstance(row, dict) or not required.issubset(row) or row["time"] != candles[index][0]:
+            raise ValueError("Market-check rows are incomplete or not aligned to the UTC candle.")
+        if not all(isinstance(row[key], (int, float)) and math.isfinite(row[key]) for key in numeric) or \
+           not all(isinstance(row[key], int) and row["time"] - 60_000 <= row[key] <= row["time"]
+                   for key in timestamps):
+            raise ValueError("Market-check numeric values or observation times are invalid.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", default="BTCUSDT", help="USDT-M perpetual symbol (default BTCUSDT)")
@@ -207,18 +226,7 @@ def main():
         if args.market_checks:
             with open(args.market_checks, encoding="utf-8") as source:
                 market_checks = json.load(source)
-            if not isinstance(market_checks, list) or len(market_checks) != len(candles):
-                raise ValueError("Market-check bundle must have one row per hourly candle.")
-            required = {"time", "observedAt", "bid", "ask", "depthUsdt", "fundingRate",
-                        "openInterest", "openInterestObservedAt", "basisPct", "markPrice", "markPriceObservedAt"}
-            for index, row in enumerate(market_checks):
-                if not isinstance(row, dict) or not required.issubset(row) or row["time"] != candles[index][0]:
-                    raise ValueError("Market-check rows are incomplete or not aligned to the UTC candle.")
-                numbers = [row[key] for key in required if key not in {"time", "observedAt", "openInterestObservedAt", "markPriceObservedAt"}]
-                times = [row[key] for key in ("observedAt", "openInterestObservedAt", "markPriceObservedAt")]
-                if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in numbers) or \
-                   not all(isinstance(value, int) and row["time"] <= value <= row["time"] + HOUR for value in times):
-                    raise ValueError("Market-check numeric values or observation times are invalid.")
+            validate_market_checks(market_checks, candles)
         else:
             market_checks = []
     except (OSError, UnicodeError, ValueError, zipfile.BadZipFile) as error:
