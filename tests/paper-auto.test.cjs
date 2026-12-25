@@ -28,6 +28,20 @@ test("exit records realized amount once and cannot repurchase same symbol",()=>{
  assert.equal(s.sells,1);assert.equal(s.buys,0);assert.equal(s.positions.BTCUSDT,undefined);assert.ok(s.realized<0);
 });
 
+test("remaining spot position closes at one USDT net profit after fees and slippage",()=>{
+ const initial=f.multiPaperInitial();
+ initial.cash=80;initial.positions.BTCUSDT={amount:.2,basis:100,atr:1};
+ const below=item("BTCUSDT",0,false);below.bid=below.ask=105.1;
+ const waiting=f.multiPaperStep(initial,scan([below]),now);
+ assert.equal(waiting.sells,0);assert.equal(waiting.positions.BTCUSDT.amount,.2);
+
+ const target=item("BTCUSDT",0,false);target.bid=target.ask=105.2;
+ const closed=f.multiPaperStep(initial,scan([target]),now);
+ assert.equal(closed.sells,1);assert.equal(closed.positions.BTCUSDT,undefined);
+ assert.ok(closed.orders[0].realized>=1);
+ assert.equal(closed.orders[0].reason,"Net kâr hedefi 1 USDT");
+});
+
 test("multi strategy only trades with fresh verified short data and preserves per-hour idempotence",()=>{
  const p=f.multiPaperInitial(), m=item("BTCUSDT",0,false);
  const input={...scan([m]),multiFrame:true,quotedAt:now};

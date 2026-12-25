@@ -2,6 +2,7 @@
 const multiPaperId = "multi-spot-paper";
 const paperFee = .001, paperSlip = .0005;
 const paperNet = (1-paperFee)*(1-paperSlip);
+const paperProfitTarget = 1;
 const limits = {trade:.4,book:1.5,day:1.5};
 function protection(p,trail=false){
   if(p.protect){
@@ -116,7 +117,16 @@ function multiPaperStep(current,scan,now,{trail=false,smoothing="simple",legacy=
   for(const [symbol,p] of Object.entries(s.positions)) {
     const item=evaluated.get(symbol);
     if(policy){p.protect??=Quant.plan(p.basis,p.atr,policy);TradeJournal.observe(s.journal,symbol,item.bid,now);}
-    const action=policy?Quant.manage(p,item.bid,item.technical.exit||item.q?.exit):{reason:protectedExit(p,item,trail),fraction:1};
+    const netProfit=p.amount*(item.bid*paperNet-p.basis);
+    let action;
+    if(netProfit>=paperProfitTarget)action={reason:"Net kâr hedefi 1 USDT",fraction:1};
+    else if(policy){
+      action=Quant.manage(p,item.bid,item.technical.exit||item.q?.exit);
+      if(action?.reason==="Son kâr hedefi")action=null;
+    }else{
+      const reason=protectedExit(p,item,trail);
+      if(reason&&reason!=="ATR kâr al")action={reason,fraction:1};
+    }
     if(!action?.reason) continue;
     const partial=action.fraction<1,amount=p.amount*action.fraction;
     const price=item.bid*(1-paperSlip), gross=price*amount, fee=gross*paperFee;
