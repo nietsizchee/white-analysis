@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS analysis_candidates (
   vwap_reference_json TEXT,
   market_breadth REAL,
   data_time INTEGER,
+  decision_time INTEGER,
   missing_data_json TEXT NOT NULL,
   journal_snapshot_json TEXT,
   UNIQUE (experiment_id, scan_time, symbol, strategy)
@@ -47,13 +48,18 @@ CREATE TABLE IF NOT EXISTS analysis_followups (
   candidate_id TEXT NOT NULL,
   experiment_id TEXT NOT NULL,
   scan_time INTEGER NOT NULL,
+  decision_time INTEGER,
   symbol TEXT NOT NULL,
   strategy TEXT NOT NULL,
   horizon_hours INTEGER NOT NULL CHECK (horizon_hours IN (1, 4, 24)),
   target_time INTEGER NOT NULL,
+  target_candle_open_time INTEGER,
+  target_candle_close_time INTEGER,
   entry_price REAL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'recorded', 'missing')),
   close_price REAL,
+  candle_open_time INTEGER,
+  candle_close_time INTEGER,
   observed_at INTEGER,
   return_pct REAL,
   missing_reason TEXT,
@@ -63,3 +69,6 @@ CREATE TABLE IF NOT EXISTS analysis_followups (
 
 CREATE INDEX IF NOT EXISTS idx_analysis_followups_due
   ON analysis_followups (status, target_time ASC);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_followups_candle_due
+  ON analysis_followups (status, target_candle_close_time ASC);
