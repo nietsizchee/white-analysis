@@ -13,6 +13,30 @@ import { DatabaseSync } from "node:sqlite";
 export const SIMULATION_DISCLAIMER =
   "Sanal gölge simülasyonu — gerçek borsa gerçekleşmesi değildir.";
 
+const VERIFIED_POSITION_IDENTITY_SOURCES = new Set([
+  "journal.open",
+  "orders.buy",
+  "orders.buy.verified",
+]);
+
+function finiteExitSum(items, field) {
+  if (!items.length) return null;
+  let total = 0;
+  for (const item of items) {
+    const value = item[field];
+    if (!Number.isFinite(value)) return null;
+    total += value;
+    if (!Number.isFinite(total)) return null;
+  }
+  return total;
+}
+
+function exitQuantitiesMatch(left, right) {
+  if (!Number.isFinite(left) || !Number.isFinite(right) || left <= 0 || right <= 0) return false;
+  const scale = Math.max(1, Math.abs(left), Math.abs(right));
+  return Math.abs(left - right) <= 1e-9 * scale;
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS shadow_leases (
   lock_key TEXT PRIMARY KEY NOT NULL,
@@ -429,12 +453,54 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
     samples = [],
     gaps = [],
     hourlyExits = [],
+    leaseKey: explicitLeaseKey = null,
+    leaseOwnerRunId: explicitLeaseOwner = null,
+    leaseAt: explicitLeaseAt = null,
   }) {
+    if (
+      !run ||
+      typeof run !== "object" ||
+      typeof run.runId !== "string" ||
+      !run.runId.trim() ||
+      typeof run.accountId !== "string" ||
+      !run.accountId.trim() ||
+      typeof run.experimentId !== "string" ||
+      !run.experimentId.trim()
+    ) {
+      throw new Error("commitRunBatch için runId, accountId ve experimentId gerekli.");
+    }
+    const leaseKey = explicitLeaseKey ?? `${run.accountId}:${run.experimentId}`;
+    const leaseOwnerRunId = explicitLeaseOwner ?? run.runId;
+    const leaseAt = explicitLeaseAt ?? run.finishedAt ?? run.startedAt;
+    if (typeof leaseKey !== "string" || !leaseKey.trim() || typeof leaseOwnerRunId !== "string" || !leaseOwnerRunId.trim()) {
+      throw new Error("commitRunBatch için geçerli lease anahtarı ve sahibi gerekli.");
+    }
+    if (!Number.isSafeInteger(leaseAt)) {
+      throw new Error("commitRunBatch için güvenli tam sayı lease zamanı gerekli.");
+    }
+
     const insertedEvents = [];
     const duplicateEvents = [];
     const insertedHourlyExits = [];
+    let leaseLostReason = null;
 
     withTransaction(() => {
+      // Ownership is checked in the same IMMEDIATE transaction as every write.
+      // An expired owner, or an old owner racing with a new owner, writes nothing.
+      const leaseRow = db
+        .prepare("SELECT owner_run_id, expires_at FROM shadow_leases WHERE lock_key = ?")
+        .get(leaseKey);
+      if (!leaseRow) {
+        leaseLostReason = "lease_missing";
+        return;
+      }
+      if (leaseRow.owner_run_id !== leaseOwnerRunId) {
+        leaseLostReason = leaseRow.expires_at <= leaseAt
+          ? "lease_expired_reclaimed"
+          : "lease_owner_mismatch";
+        return;
+      }
+
       db.prepare(
         `INSERT INTO shadow_runs (
           run_id, account_id, experiment_id, started_at, finished_at, status,
@@ -681,6 +747,21 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
       }
     });
 
+    if (leaseLostReason !== null) {
+      return {
+        committed: false,
+        leaseLost: true,
+        leaseLostReason,
+        leaseKey,
+        leaseOwnerRunId,
+        insertedEvents: [],
+        duplicateEvents: [],
+        insertedHourlyExits: [],
+        samplesRecorded: 0,
+        gapsRecorded: 0,
+      };
+    }
+
     if (resolvedJsonl) {
       for (const ev of insertedEvents) {
         appendJsonl({ kind: "shadow_event", simulated: true, realExecution: false, ...ev });
@@ -694,6 +775,9 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
     }
 
     return {
+      committed: true,
+      leaseLost: false,
+      leaseLostReason: null,
       insertedEvents,
       duplicateEvents,
       insertedHourlyExits,
@@ -731,13 +815,39 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
 
     const shadowExits = db
       .prepare(
-        `SELECT payload_json FROM shadow_events
+        `SELECT event_id, position_key, account_id, experiment_id, symbol,
+                event_type, partial, triggered_at, estimated_fill_price,
+                estimated_fill_verified, fill_verification_reason, fee,
+                amount, estimated_net_profit, payload_json
+         FROM shadow_events
          WHERE account_id = ? AND experiment_id = ?
            AND event_type IN ('shadow_exit_partial', 'shadow_exit_full')
          ORDER BY triggered_at ASC, created_at ASC`
       )
       .all(accountId, experimentId)
-      .map(row => JSON.parse(row.payload_json));
+      .map(row => {
+        const payload = JSON.parse(row.payload_json);
+        return {
+          ...payload,
+          id: row.event_id,
+          positionKey: row.position_key,
+          accountId: row.account_id,
+          experimentId: row.experiment_id,
+          symbol: row.symbol,
+          eventType: row.event_type,
+          partial: Boolean(row.partial),
+          triggeredAt: row.triggered_at,
+          estimatedFillPrice: row.estimated_fill_price,
+          estimatedFillVerified:
+            row.estimated_fill_verified === null ? null : Boolean(row.estimated_fill_verified),
+          fillVerificationReason: row.fill_verification_reason,
+          fee: row.fee,
+          amount: row.amount,
+          estimatedNetProfit: row.estimated_net_profit,
+          identitySource: payload.identitySource ?? null,
+          buyOrderId: payload.buyOrderId ?? null,
+        };
+      });
 
     const priceSampleCount = db
       .prepare(
@@ -840,35 +950,112 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
     ]);
 
     const comparison = [...allKeys].map(positionKey => {
-      const shFull = shadowExits.find(e => e.positionKey === positionKey && !e.partial) ?? null;
-      const shPartials = shadowExits.filter(e => e.positionKey === positionKey && e.partial);
-      const hrFull = hourlyActualExits.find(h => h.positionKey === positionKey && !h.partial) ?? null;
-      const hrPartials = hourlyActualExits.filter(h => h.positionKey === positionKey && h.partial);
+      const shForPosition = shadowExits.filter(e => e.positionKey === positionKey);
+      const hrForPosition = hourlyActualExits.filter(h => h.positionKey === positionKey);
+      const shFulls = shForPosition.filter(e => !e.partial);
+      const shPartials = shForPosition.filter(e => e.partial);
+      const shFull = shFulls[0] ?? null;
+      const hrFulls = hrForPosition.filter(h => !h.partial);
+      const hrPartials = hrForPosition.filter(h => h.partial);
+      const hrFull = hrFulls[0] ?? null;
       const pos = positions.find(p => p.positionKey === positionKey) ?? null;
 
-      const shadowTotalNet =
-        shFull || shPartials.length
-          ? [...shPartials, ...(shFull ? [shFull] : [])].reduce(
-              (sum, e) => sum + (Number.isFinite(e.estimatedNetProfit) ? e.estimatedNetProfit : 0),
-              0
-            )
-          : null;
-      const hourlyTotalRealized =
-        hrFull || hrPartials.length
-          ? [...hrPartials, ...(hrFull ? [hrFull] : [])].reduce(
-              (sum, h) => sum + (Number.isFinite(h.realized) ? h.realized : 0),
-              0
-            )
-          : null;
+      const shAll = [...shPartials, ...(shFull ? [shFull] : [])];
+      const hrAll = [...hrPartials, ...(hrFull ? [hrFull] : [])];
+      const shadowTotalNet = finiteExitSum(shAll, "estimatedNetProfit");
+      const hourlyTotalRealized = finiteExitSum(hrAll, "realized");
+      const shadowTotalAmount = finiteExitSum(shAll, "amount");
+      const hourlyTotalAmount = finiteExitSum(hrAll, "amount");
 
       const leadTimeMs =
         shFull && hrFull && Number.isFinite(shFull.triggeredAt) && Number.isFinite(hrFull.executedAt)
           ? hrFull.executedAt - shFull.triggeredAt
           : null;
-      const netProfitDiff =
-        shadowTotalNet !== null && hourlyTotalRealized !== null
-          ? shadowTotalNet - hourlyTotalRealized
-          : null;
+
+      let netProfitDiff = null;
+      let netProfitDiffReason = null;
+      if (!shFull && !hrFull) {
+        netProfitDiffReason = "both_methods_not_fully_closed";
+      } else if (!shFull) {
+        netProfitDiffReason = shForPosition.length ? "shadow_partial_only" : "shadow_exit_missing";
+      } else if (!hrFull) {
+        netProfitDiffReason = hrForPosition.length ? "hourly_partial_only" : "hourly_exit_missing";
+      } else if (shFulls.length > 1) {
+        netProfitDiffReason = "duplicate_shadow_full_exit";
+      } else if (hrFulls.length > 1) {
+        netProfitDiffReason = "duplicate_hourly_full_exit";
+      } else if (!pos) {
+        netProfitDiffReason = "verified_position_missing";
+      } else if (pos.status !== "closed" || !pos.fullClosedEventId || pos.fullClosedEventId !== shFull.id) {
+        netProfitDiffReason = "position_not_fully_closed";
+      } else if (
+        !VERIFIED_POSITION_IDENTITY_SOURCES.has(pos.identitySource) ||
+        typeof pos.buyOrderId !== "string" ||
+        !pos.buyOrderId.trim() ||
+        typeof pos.symbol !== "string" ||
+        !pos.symbol.trim() ||
+        positionKey !== `${accountId}:${experimentId}:${pos.symbol}:${pos.buyOrderId}`
+      ) {
+        netProfitDiffReason = "position_identity_not_verified";
+      } else if (
+        hrForPosition.some(h =>
+          h.identityStatus !== "verified" ||
+          h.side !== "SELL" ||
+          h.positionKey !== positionKey ||
+          h.symbol !== pos.symbol
+        )
+      ) {
+        netProfitDiffReason = "hourly_identity_not_verified";
+      } else if (
+        shForPosition.some(e =>
+          !VERIFIED_POSITION_IDENTITY_SOURCES.has(e.identitySource) ||
+          e.buyOrderId !== pos.buyOrderId ||
+          e.symbol !== pos.symbol
+        )
+      ) {
+        netProfitDiffReason = "shadow_identity_not_verified";
+      } else if (shForPosition.some(e => e.estimatedFillVerified !== true)) {
+        netProfitDiffReason = "shadow_fill_not_verified";
+      } else if (
+        shadowTotalAmount === null ||
+        hourlyTotalAmount === null ||
+        shadowTotalAmount <= 0 ||
+        hourlyTotalAmount <= 0
+      ) {
+        netProfitDiffReason = "invalid_exit_quantity";
+      } else if (!exitQuantitiesMatch(shadowTotalAmount, hourlyTotalAmount)) {
+        netProfitDiffReason = "exit_quantity_mismatch";
+      } else if (
+        shForPosition.some(e =>
+          !Number.isFinite(e.estimatedNetProfit) ||
+          !Number.isFinite(e.estimatedFillPrice) ||
+          e.estimatedFillPrice <= 0 ||
+          !Number.isFinite(e.fee) ||
+          e.fee < 0
+        )
+      ) {
+        netProfitDiffReason = "non_finite_shadow_profit_data";
+      } else if (
+        hrForPosition.some(h =>
+          !Number.isFinite(h.realized) ||
+          !Number.isFinite(h.price) ||
+          h.price <= 0 ||
+          !Number.isFinite(h.fee) ||
+          h.fee < 0
+        )
+      ) {
+        netProfitDiffReason = "non_finite_hourly_profit_data";
+      } else if (shadowTotalNet === null || hourlyTotalRealized === null) {
+        netProfitDiffReason = "non_finite_profit_total";
+      } else {
+        const candidateDiff = shadowTotalNet - hourlyTotalRealized;
+        if (!Number.isFinite(candidateDiff)) {
+          netProfitDiffReason = "non_finite_net_profit_diff";
+        } else {
+          netProfitDiff = candidateDiff;
+          netProfitDiffReason = "verified_both_closed_quantities_match";
+        }
+      }
 
       const status =
         shFull && hrFull
@@ -887,26 +1074,37 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
           ? {
               triggeredAt: shFull.triggeredAt,
               rule: shFull.rule,
+              amount: shFull.amount,
               estimatedNetProfit: shFull.estimatedNetProfit,
+              estimatedFillPrice: shFull.estimatedFillPrice,
               estimatedFillVerified: shFull.estimatedFillVerified,
               fillVerificationReason: shFull.fillVerificationReason,
               bidQty: shFull.bidQty,
             }
           : null,
         shadowPartialCount: shPartials.length,
+        shadowTotalAmount,
         shadowTotalEstimatedNetProfit: shadowTotalNet,
         hourlyExit: hrFull
           ? {
               executedAt: hrFull.executedAt,
               rule: hrFull.reason,
+              amount: hrFull.amount,
               realized: hrFull.realized,
+              price: hrFull.price,
+              fee: hrFull.fee,
               orderId: hrFull.orderId,
             }
           : null,
         hourlyPartialCount: hrPartials.length,
+        hourlyTotalAmount,
         hourlyTotalRealized,
         leadTimeMs,
         netProfitDiff,
+        netProfitDiffReason,
+        netProfitDiffAvailable: netProfitDiff !== null,
+        reason: netProfitDiff === null ? netProfitDiffReason : null,
+        realExchangeExecutionGuaranteed: false,
         isSimulated: true,
         isRealExecution: false,
       };

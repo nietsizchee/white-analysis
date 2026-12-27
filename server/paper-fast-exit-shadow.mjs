@@ -1468,7 +1468,32 @@ export async function runPersistentFastPaperExitShadow(portfolio, store, options
       samples: evalResult.samples,
       gaps: evalResult.gaps,
       hourlyExits,
+      leaseKey: lockKey,
+      leaseOwnerRunId: runId,
+      leaseAt: finishedAt,
     });
+
+    if (commitResult?.committed === false) {
+      return {
+        status: "lease_lost",
+        quoteStatus: "lease_lost",
+        reason: commitResult.leaseLostReason ?? "lease_lost",
+        runId,
+        accountId,
+        experimentId,
+        triggered: [],
+        skipped: evalResult.skipped ?? [],
+        samples: [],
+        gaps: evalResult.gaps ?? [],
+        auditEvents: evalResult.auditEvents ?? [],
+        positionUpdates: [],
+        persisted: commitResult,
+        disclaimer: SIMULATION_DISCLAIMER,
+        simulation: true,
+        realExecution: false,
+        serverTimestampAvailable: false,
+      };
+    }
 
     const refreshedState = store.loadScopeState(accountId, experimentId, {
       maxRecords: options.maxRecords ?? DEFAULT_MAX_RECORDS,

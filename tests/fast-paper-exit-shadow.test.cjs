@@ -147,6 +147,157 @@ function makeExchange(handler, clock = () => now) {
   });
 }
 
+function makeCommitBatchFixture({
+  accountId,
+  experimentId,
+  symbol = "BTCUSDT",
+  buyOrderId = "buy-race-1",
+  runId,
+  eventId,
+  startedAt,
+  finishedAt,
+}) {
+  const positionKey = `${accountId}:${experimentId}:${symbol}:${buyOrderId}`;
+  return {
+    run: {
+      runId,
+      accountId,
+      experimentId,
+      startedAt,
+      finishedAt,
+      status: "ok",
+      quoteStatus: "live",
+      openPositions: 0,
+      evaluated: 1,
+      triggered: 1,
+      skipped: 0,
+      gaps: 1,
+      errorReason: null,
+    },
+    positions: [{
+      positionKey,
+      accountId,
+      experimentId,
+      symbol,
+      buyOrderId,
+      identitySource: "journal.open",
+      peakBid: 106,
+      protect: null,
+      partialClosedEventId: null,
+      fullClosedEventId: eventId,
+      lastQuoteAt: finishedAt,
+      lastBid: 97,
+      lastAsk: 97.1,
+      lastBidQty: 10,
+      firstSeenAt: startedAt,
+      updatedAt: finishedAt,
+    }],
+    events: [{
+      id: eventId,
+      runId,
+      positionKey,
+      accountId,
+      experimentId,
+      symbol,
+      eventType: "shadow_exit_full",
+      rule: "ATR zarar durdur",
+      triggeredAt: finishedAt,
+      requestedAt: finishedAt - 100,
+      receivedAt: finishedAt - 50,
+      quoteAgeMs: 50,
+      roundtripMs: 50,
+      bid: 97,
+      ask: 97.1,
+      bidQty: 10,
+      estimatedFillPrice: 97 * paperNet,
+      estimatedFillVerified: true,
+      fillVerificationReason: null,
+      fee: 0.2 * 97 * paperNet * 0.001,
+      amount: 0.2,
+      basis: 100,
+      estimatedNetProfit: 0.2 * (97 * paperNet - 100),
+      partial: false,
+      createdAt: finishedAt,
+    }],
+    samples: [{
+      sampleId: `sample-${runId}-${eventId}`,
+      runId,
+      positionKey,
+      accountId,
+      experimentId,
+      symbol,
+      requestedAt: finishedAt - 100,
+      receivedAt: finishedAt - 50,
+      quoteAgeMs: 50,
+      roundtripMs: 50,
+      bid: 97,
+      ask: 97.1,
+      bidQty: 10,
+      peakBid: 106,
+      activeStop: 98,
+      trailing: false,
+      netProfitEstimate: 0.2 * (97 * paperNet - 100),
+      executionVerified: true,
+      fillVerificationReason: null,
+      status: "trigger_full",
+      createdAt: finishedAt,
+    }],
+    gaps: [{
+      gapId: `gap-${runId}-${eventId}`,
+      runId,
+      accountId,
+      experimentId,
+      symbol,
+      positionKey,
+      startedAt: finishedAt,
+      reason: "test_gap",
+      createdAt: finishedAt,
+    }],
+    hourlyExits: [{
+      exitId: `hourly-${runId}-${eventId}`,
+      positionKey,
+      accountId,
+      experimentId,
+      symbol,
+      orderId: `sell-${runId}-${eventId}`,
+      identityStatus: "verified",
+      side: "SELL",
+      partial: false,
+      price: 96.5 * paperNet,
+      amount: 0.2,
+      fee: 0.2 * 96.5 * paperNet * 0.001,
+      realized: 0.2 * (96.5 * paperNet - 100),
+      reason: "ATR zarar durdur",
+      executedAt: finishedAt,
+      candle: finishedAt,
+      recordedAt: finishedAt,
+    }],
+  };
+}
+
+function shadowTableCounts(db) {
+  const tables = [
+    "shadow_runs",
+    "shadow_positions",
+    "shadow_events",
+    "shadow_price_samples",
+    "shadow_data_gaps",
+    "shadow_hourly_exits",
+  ];
+  return Object.fromEntries(
+    tables.map(table => [table, db.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c])
+  );
+}
+
+const ZERO_SHADOW_COUNTS = Object.freeze({
+  shadow_runs: 0,
+  shadow_positions: 0,
+  shadow_events: 0,
+  shadow_price_samples: 0,
+  shadow_data_gaps: 0,
+  shadow_hourly_exits: 0,
+});
+
 test("policy mode triggers 1 USDT net profit target only after fee and slippage without mutating portfolio", async () => {
   const { shadow } = await loadModules();
   const policy = { ...Quant.defaults, reward: 6 };
@@ -690,6 +841,7 @@ test("SQLite + JSONL persistence survives restart, lost response, record truncat
 
   // Atomic rollback check: duplicate constraint / bad insert inside transaction leaves no partial run.
   const beforeCount = db.db.prepare("SELECT COUNT(*) AS c FROM shadow_runs").get().c;
+  assert.equal(db.acquireLease("a:e", "bad-run", now, 30_000).acquired, true);
   assert.throws(() => {
     db.commitRunBatch({
       run: { runId: "bad-run", accountId: "a", experimentId: "e", startedAt: now, status: "ok" },
@@ -1066,5 +1218,488 @@ test("halted control, invalid positions, and empty portfolios avoid unsafe actio
   assert.equal(partialRes.triggered.length, 1);
   assert.equal(partialRes.triggered[0].symbol, "ETHUSDT");
   assert.equal(partialRes.skipped.find(s => s.symbol === "BTCUSDT").reason, "missing_atr");
+});
+
+test("commitRunBatch checks lease ownership atomically and expired owners cannot write after reclaim", async () => {
+  const { store: storeMod } = await loadModules();
+  const db = storeMod.openShadowStore(":memory:");
+  try {
+    const accountId = "race-account";
+    const experimentId = "race-experiment";
+    const lockKey = `${accountId}:${experimentId}`;
+    const oldRunId = "old-runner-run";
+    const newRunId = "new-runner-run";
+    const leaseMs = 1000;
+
+    assert.equal(db.acquireLease(lockKey, oldRunId, now, leaseMs).acquired, true);
+    const newAt = now + leaseMs + 1000;
+    const reclaimed = db.acquireLease(lockKey, newRunId, newAt, 30_000);
+    assert.equal(reclaimed.acquired, true);
+    assert.equal(reclaimed.ownerRunId, newRunId);
+
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+    const oldBatch = makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId: oldRunId,
+      eventId: "shadow-full-stale-old",
+      startedAt: now,
+      finishedAt: newAt + 100,
+    });
+    const rejectedOld = db.commitRunBatch(oldBatch);
+    assert.equal(rejectedOld.committed, false);
+    assert.equal(rejectedOld.leaseLost, true);
+    assert.equal(rejectedOld.leaseLostReason, "lease_owner_mismatch");
+    assert.deepEqual(rejectedOld.insertedEvents, []);
+    assert.deepEqual(rejectedOld.insertedHourlyExits, []);
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+    assert.equal(db.releaseLease(lockKey, oldRunId), false);
+    assert.equal(
+      db.db.prepare("SELECT owner_run_id FROM shadow_leases WHERE lock_key = ?").get(lockKey).owner_run_id,
+      newRunId
+    );
+
+    const newBatch = makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId: newRunId,
+      eventId: "shadow-full-new-owner",
+      startedAt: newAt,
+      finishedAt: newAt + 200,
+    });
+    const acceptedNew = db.commitRunBatch(newBatch);
+    assert.equal(acceptedNew.committed, true);
+    assert.equal(acceptedNew.leaseLost, false);
+    assert.equal(acceptedNew.insertedEvents.length, 1);
+    assert.equal(acceptedNew.insertedHourlyExits.length, 1);
+    assert.equal(acceptedNew.samplesRecorded, 1);
+    assert.equal(acceptedNew.gapsRecorded, 1);
+    assert.deepEqual(shadowTableCounts(db), {
+      shadow_runs: 1,
+      shadow_positions: 1,
+      shadow_events: 1,
+      shadow_price_samples: 1,
+      shadow_data_gaps: 1,
+      shadow_hourly_exits: 1,
+    });
+
+    // Even after the new owner committed, a late old owner cannot append a new
+    // state/event or overwrite the recorded close.
+    const oldRetry = db.commitRunBatch(makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId: oldRunId,
+      eventId: "shadow-full-stale-retry",
+      startedAt: now,
+      finishedAt: newAt + 300,
+    }));
+    assert.equal(oldRetry.committed, false);
+    assert.equal(oldRetry.leaseLost, true);
+    assert.deepEqual(shadowTableCounts(db), {
+      shadow_runs: 1,
+      shadow_positions: 1,
+      shadow_events: 1,
+      shadow_price_samples: 1,
+      shadow_data_gaps: 1,
+      shadow_hourly_exits: 1,
+    });
+    assert.equal(
+      db.db.prepare("SELECT COUNT(*) AS c FROM shadow_events WHERE event_id = ?").get("shadow-full-stale-retry").c,
+      0
+    );
+    assert.equal(
+      db.db.prepare("SELECT full_closed_event_id FROM shadow_positions WHERE position_key = ?")
+        .get(`${accountId}:${experimentId}:BTCUSDT:buy-race-1`).full_closed_event_id,
+      "shadow-full-new-owner"
+    );
+    assert.equal(
+      db.db.prepare("SELECT owner_run_id FROM shadow_leases WHERE lock_key = ?").get(lockKey).owner_run_id,
+      newRunId
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("runPersistentFastPaperExitShadow cannot commit after its lease is reclaimed mid-run, then new owner closes exactly once", async () => {
+  const { shadow, store: storeMod } = await loadModules();
+  const db = storeMod.openShadowStore(":memory:");
+  try {
+    const accountId = "multi-spot-paper";
+    const experimentId = "fast-exit-shadow-v1";
+    const lockKey = `${accountId}:${experimentId}`;
+    const portfolio = deepFreeze(withJournal({
+      cash: 80,
+      positions: { BTCUSDT: { amount: 0.2, basis: 100, atr: 1 } },
+    }, { BTCUSDT: "buy-race-runner" }));
+
+    let current = now;
+    let reclaimed = false;
+    const staleExchange = makeExchange(async () => {
+      if (!reclaimed) {
+        reclaimed = true;
+        current = now + 2000;
+        const lease = db.acquireLease(lockKey, "reclaimer-run", current, 30_000);
+        assert.equal(lease.acquired, true);
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => [{ symbol: "BTCUSDT", bidPrice: "97", askPrice: "97.1", bidQty: "10" }],
+      };
+    }, () => current);
+
+    const stale = await shadow.runPersistentFastPaperExitShadow(portfolio, db, {
+      now: () => current,
+      leaseMs: 1000,
+      runId: "stale-runner-run",
+      exchange: staleExchange,
+    });
+    assert.equal(stale.status, "lease_lost");
+    assert.equal(stale.quoteStatus, "lease_lost");
+    assert.equal(stale.reason, "lease_owner_mismatch");
+    assert.equal(stale.persisted.committed, false);
+    assert.equal(stale.persisted.leaseLost, true);
+    assert.equal(stale.triggered.length, 0);
+    assert.equal(stale.positionUpdates.length, 0);
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+    assert.equal(
+      db.db.prepare("SELECT owner_run_id FROM shadow_leases WHERE lock_key = ?").get(lockKey).owner_run_id,
+      "reclaimer-run"
+    );
+
+    current = now + 3000;
+    const fresh = await shadow.runPersistentFastPaperExitShadow(portfolio, db, {
+      now: () => current,
+      leaseMs: 1000,
+      runId: "reclaimer-run",
+      exchange: makeExchange(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => [{ symbol: "BTCUSDT", bidPrice: "97", askPrice: "97.1", bidQty: "10" }],
+      }), () => current),
+    });
+    assert.equal(fresh.status, "ok");
+    assert.equal(fresh.triggered.length, 1);
+    assert.equal(fresh.persisted.committed, true);
+    assert.equal(shadowTableCounts(db).shadow_events, 1);
+    assert.equal(shadowTableCounts(db).shadow_runs, 1);
+    assert.equal(
+      db.db.prepare("SELECT status FROM shadow_positions WHERE position_key = ?")
+        .get(`${accountId}:${experimentId}:BTCUSDT:buy-race-runner`).status,
+      "closed"
+    );
+    assert.equal(
+      db.db.prepare("SELECT COUNT(*) AS c FROM shadow_leases WHERE lock_key = ?").get(lockKey).c,
+      0
+    );
+
+    // Retrying the same portfolio from persisted state must not double-close.
+    current = now + 4000;
+    let refetchCalls = 0;
+    const duplicate = await shadow.runPersistentFastPaperExitShadow(portfolio, db, {
+      now: () => current,
+      leaseMs: 1000,
+      runId: "reclaimer-rerun",
+      exchange: makeExchange(async () => {
+        refetchCalls++;
+        throw new Error("already closed position must not be fetched or closed again");
+      }, () => current),
+    });
+    assert.equal(refetchCalls, 0);
+    assert.equal(duplicate.triggered.length, 0);
+    assert.equal(duplicate.skipped.find(item => item.symbol === "BTCUSDT").reason, "already_closed");
+    assert.equal(shadowTableCounts(db).shadow_events, 1);
+    assert.equal(db.buildComparisonReport(accountId, experimentId).shadowExits.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("lease-owned commit rollback restores every table, preserves lease, and retries safely without duplicate close", async () => {
+  const { store: storeMod } = await loadModules();
+  const db = storeMod.openShadowStore(":memory:");
+  try {
+    const accountId = "rollback-account";
+    const experimentId = "rollback-experiment";
+    const lockKey = `${accountId}:${experimentId}`;
+    const runId = "rollback-run";
+    assert.equal(db.acquireLease(lockKey, runId, now, 30_000).acquired, true);
+    const leaseBefore = db.db
+      .prepare("SELECT owner_run_id, acquired_at, expires_at FROM shadow_leases WHERE lock_key = ?")
+      .get(lockKey);
+
+    db.db.exec(`
+      CREATE TRIGGER fail_shadow_hourly_insert
+      BEFORE INSERT ON shadow_hourly_exits
+      BEGIN
+        SELECT RAISE(ABORT, 'forced shadow hourly failure');
+      END;
+    `);
+    const batch = makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId,
+      eventId: "shadow-full-rollback-1",
+      startedAt: now,
+      finishedAt: now + 100,
+    });
+    assert.throws(() => db.commitRunBatch(batch), /forced shadow hourly failure/);
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+    assert.deepEqual(
+      db.db.prepare("SELECT owner_run_id, acquired_at, expires_at FROM shadow_leases WHERE lock_key = ?").get(lockKey),
+      leaseBefore
+    );
+
+    db.db.exec("DROP TRIGGER fail_shadow_hourly_insert;");
+    const retried = db.commitRunBatch(batch);
+    assert.equal(retried.committed, true);
+    assert.equal(retried.insertedEvents.length, 1);
+    assert.equal(retried.insertedHourlyExits.length, 1);
+    assert.deepEqual(shadowTableCounts(db), {
+      shadow_runs: 1,
+      shadow_positions: 1,
+      shadow_events: 1,
+      shadow_price_samples: 1,
+      shadow_data_gaps: 1,
+      shadow_hourly_exits: 1,
+    });
+
+    // A duplicate close under the same event id is ignored rather than counted twice.
+    const replayed = db.commitRunBatch(makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId,
+      eventId: "shadow-full-rollback-1",
+      startedAt: now,
+      finishedAt: now + 200,
+    }));
+    assert.equal(replayed.committed, true);
+    assert.equal(replayed.insertedEvents.length, 0);
+    assert.deepEqual(replayed.duplicateEvents, ["shadow-full-rollback-1"]);
+    assert.equal(replayed.insertedHourlyExits.length, 0);
+    assert.equal(shadowTableCounts(db).shadow_events, 1);
+
+    assert.equal(db.releaseLease(lockKey, runId), true);
+    const unowned = db.commitRunBatch(makeCommitBatchFixture({
+      accountId,
+      experimentId,
+      runId,
+      eventId: "shadow-full-without-lease",
+      startedAt: now,
+      finishedAt: now + 300,
+    }));
+    assert.equal(unowned.committed, false);
+    assert.equal(unowned.leaseLost, true);
+    assert.equal(unowned.leaseLostReason, "lease_missing");
+    assert.equal(shadowTableCounts(db).shadow_events, 1);
+    assert.equal(
+      db.db.prepare("SELECT COUNT(*) AS c FROM shadow_events WHERE event_id = ?").get("shadow-full-without-lease").c,
+      0
+    );
+  } finally {
+    db.close();
+  }
+});
+
+async function setupClosedComparison({
+  bidQty = "10",
+  hourlyAmount = 0.2,
+  hourlyRealized = 0.2 * (96.5 * paperNet - 100),
+} = {}) {
+  const { shadow, store: storeMod } = await loadModules();
+  const db = storeMod.openShadowStore(":memory:");
+  const accountId = "comparison-account";
+  const experimentId = "comparison-experiment";
+  const policy = { ...Quant.defaults };
+  const basePortfolio = deepFreeze(withJournal({
+    cash: 80,
+    positions: {
+      BTCUSDT: { amount: 0.2, basis: 100, atr: 1, protect: Quant.plan(100, 1, policy) },
+    },
+  }, { BTCUSDT: "buy-comparison-1" }));
+
+  await shadow.runPersistentFastPaperExitShadow(basePortfolio, db, {
+    now: () => now,
+    policy,
+    accountId,
+    experimentId,
+    exchange: makeExchange(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => [{ symbol: "BTCUSDT", bidPrice: "97", askPrice: "97.1", bidQty }],
+    }), () => now),
+  });
+
+  const hourlyPortfolio = {
+    ...basePortfolio,
+    positions: {},
+    orders: [
+      {
+        id: "sell-comparison-1",
+        symbol: "BTCUSDT",
+        side: "SELL",
+        status: "closed",
+        partial: false,
+        amount: hourlyAmount,
+        price: 96.5 * paperNet,
+        fee: 0.2 * 96.5 * paperNet * 0.001,
+        realized: hourlyRealized,
+        reason: "ATR zarar durdur",
+        executedAt: now + hour,
+        candle: now + hour,
+      },
+      ...basePortfolio.orders,
+    ],
+    journal: {
+      version: 1,
+      open: {},
+      closed: [{ id: "buy-comparison-1", symbol: "BTCUSDT", exits: [{ id: "sell-comparison-1" }] }],
+      unmatched: [],
+    },
+  };
+  await shadow.runPersistentFastPaperExitShadow(hourlyPortfolio, db, {
+    now: () => now + hour + 5000,
+    policy,
+    accountId,
+    experimentId,
+  });
+
+  function report() {
+    const full = db.buildComparisonReport(accountId, experimentId);
+    return {
+      full,
+      cmp: full.comparison.find(item => item.positionKey ===
+        `${accountId}:${experimentId}:BTCUSDT:buy-comparison-1`),
+      positionKey: `${accountId}:${experimentId}:BTCUSDT:buy-comparison-1`,
+    };
+  }
+
+  return { db, report };
+}
+
+test("buildComparisonReport computes netProfitDiff only for verified, fully closed, quantity-matched finite data", async () => {
+  const { db, report } = await setupClosedComparison();
+  try {
+    const { full, cmp } = report();
+    assert.equal(cmp.status, "both");
+    assert.ok(Number.isFinite(cmp.netProfitDiff));
+    assert.ok(cmp.netProfitDiff > 0);
+    assert.equal(cmp.netProfitDiffAvailable, true);
+    assert.equal(cmp.netProfitDiffReason, "verified_both_closed_quantities_match");
+    assert.equal(cmp.reason, null);
+    assert.equal(cmp.realExchangeExecutionGuaranteed, false);
+    assert.equal(cmp.isSimulated, true);
+    assert.equal(cmp.isRealExecution, false);
+    assert.equal(full.simulation, true);
+    assert.equal(full.realExecution, false);
+    assert.match(full.disclaimer, /gerçek borsa gerçekleşmesi değildir/i);
+    // BidQty sufficiency verifies only simulated depth, never a real exchange fill.
+    assert.equal(cmp.shadowExit.estimatedFillVerified, true);
+  } finally {
+    db.close();
+  }
+});
+
+test("buildComparisonReport returns null netProfitDiff with explicit reasons for partial, missing, mismatched, unverified and non-finite results", async () => {
+  const cases = [
+    {
+      name: "shadow fill unverified due to insufficient BidQty",
+      setup: () => setupClosedComparison({ bidQty: "0.01" }),
+      expectedReason: "shadow_fill_not_verified",
+      expectedSimulatedVerified: false,
+    },
+    {
+      name: "hourly full exit missing",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("DELETE FROM shadow_hourly_exits"),
+      expectedReason: "hourly_exit_missing",
+      expectStatus: "shadow_only",
+    },
+    {
+      name: "shadow only partial sale",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec(
+        "UPDATE shadow_events SET event_type = 'shadow_exit_partial', partial = 1 WHERE position_key LIKE '%buy-comparison-1'"
+      ),
+      expectedReason: "shadow_partial_only",
+    },
+    {
+      name: "hourly only partial sale",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_hourly_exits SET partial = 1"),
+      expectedReason: "hourly_partial_only",
+    },
+    {
+      name: "sale quantities differ",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_hourly_exits SET amount = 0.19"),
+      expectedReason: "exit_quantity_mismatch",
+    },
+    {
+      name: "shadow net profit missing",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_events SET estimated_net_profit = NULL"),
+      expectedReason: "non_finite_shadow_profit_data",
+      expectedTotals: { shadowTotalEstimatedNetProfit: null },
+    },
+    {
+      name: "hourly realized profit missing",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_hourly_exits SET realized = NULL"),
+      expectedReason: "non_finite_hourly_profit_data",
+      expectedTotals: { hourlyTotalRealized: null },
+    },
+    {
+      name: "hourly identity not verified",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_hourly_exits SET identity_status = 'unlinked'"),
+      expectedReason: "hourly_identity_not_verified",
+    },
+    {
+      name: "position fully closed state missing",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_positions SET status = 'open', full_closed_event_id = NULL"),
+      expectedReason: "position_not_fully_closed",
+    },
+    {
+      name: "shadow identity unverified",
+      setup: () => setupClosedComparison(),
+      mutate: db => db.db.exec("UPDATE shadow_positions SET identity_source = 'basis_match'"),
+      expectedReason: "position_identity_not_verified",
+    },
+  ];
+
+  for (const caseSpec of cases) {
+    const { db, report } = await caseSpec.setup();
+    try {
+      if (caseSpec.mutate) caseSpec.mutate(db);
+      const { cmp } = report();
+      if (!cmp) throw new Error(`missing comparison row for case: ${caseSpec.name}`);
+      assert.equal(cmp.netProfitDiff, null, caseSpec.name);
+      assert.equal(cmp.netProfitDiffAvailable, false, caseSpec.name);
+      assert.equal(cmp.netProfitDiffReason, caseSpec.expectedReason, caseSpec.name);
+      assert.equal(cmp.reason, caseSpec.expectedReason, caseSpec.name);
+      assert.equal(cmp.realExchangeExecutionGuaranteed, false, caseSpec.name);
+      assert.equal(cmp.isSimulated, true, caseSpec.name);
+      assert.equal(cmp.isRealExecution, false, caseSpec.name);
+      if (caseSpec.expectStatus) {
+        assert.equal(cmp.status, caseSpec.expectStatus, caseSpec.name);
+      }
+      if (caseSpec.expectedTotals) {
+        for (const [field, value] of Object.entries(caseSpec.expectedTotals)) {
+          assert.equal(cmp[field], value, `${caseSpec.name}: ${field}`);
+        }
+      }
+      if (Object.hasOwn(caseSpec, "expectedSimulatedVerified")) {
+        assert.equal(cmp.shadowExit.estimatedFillVerified, caseSpec.expectedSimulatedVerified, caseSpec.name);
+      }
+    } finally {
+      db.close();
+    }
+  }
 });
 
