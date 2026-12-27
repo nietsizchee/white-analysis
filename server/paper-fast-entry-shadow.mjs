@@ -27,12 +27,19 @@ export const PAPER_FEE = 0.001;
 export const PAPER_SLIP = 0.0005;
 export const PAPER_NET = (1 - PAPER_FEE) * (1 - PAPER_SLIP);
 export const PAPER_PROFIT_TARGET = 1;
-export const PAPER_LIMITS = Object.freeze({ trade: 0.4, book: 1.5, day: 1.5 });
-export const PAPER_INITIAL_CASH = 100;
-export const MAX_POSITIONS = 5;
+export const ACTIVE_INITIAL_CASH = 1_000;
+export const ACTIVE_MAX_TRADE_USDT = 50;
+export const ACTIVE_MAX_POSITIONS = 20;
+export const ACTIVE_BOOK_RISK_FRACTION = 0.03;
+export const ACTIVE_DAILY_LOSS_FRACTION = 0.03;
+export const MIN_TRADE_USDT = 5;
 export const MAX_ENTRY_DEVIATION = 0.006;
 export const MIN_VOLUME_USDT = 1e6;
 export const MAX_SPREAD_RATIO = 1.004;
+
+const LEGACY_INITIAL_CASH = 100;
+const LEGACY_MAX_POSITIONS = 5;
+const LEGACY_LIMITS = Object.freeze({ trade: 0.4, book: 1.5, day: 1.5 });
 
 export const DEFAULT_ACCOUNT_ID = "multi-spot-paper";
 export const DEFAULT_EXPERIMENT_ID = "fast-entry-shadow-v1";
@@ -108,14 +115,19 @@ function emptyStats() {
 export function createEntryShadowState({
   accountId = DEFAULT_ACCOUNT_ID,
   experimentId = DEFAULT_EXPERIMENT_ID,
+  cash = null,
+  profile = null,
 } = {}) {
+  const validCash = Number.isFinite(cash) && cash >= 0 ? cash : null;
   return {
-    version: "entry-shadow-v1",
+    version: "entry-shadow-v2",
     mode: "shadow",
     accountId,
     experimentId,
     mutatesPortfolio: false,
-    cash: PAPER_INITIAL_CASH,
+    initialized: validCash !== null,
+    cash: validCash,
+    profile: profile ? structuredClone(profile) : null,
     realized: 0,
     fees: 0,
     positions: {},
@@ -134,13 +146,16 @@ export function createEntryShadowState({
 
 function cloneEntryShadowState(input, accountId, experimentId) {
   const base = input && typeof input === "object" ? input : createEntryShadowState({ accountId, experimentId });
+  const cash = Number.isFinite(base.cash) && base.cash >= 0 ? base.cash : null;
   const cloned = {
-    version: "entry-shadow-v1",
+    version: "entry-shadow-v2",
     mode: "shadow",
     accountId: base.accountId ?? accountId,
     experimentId: base.experimentId ?? experimentId,
     mutatesPortfolio: false,
-    cash: Number.isFinite(base.cash) ? base.cash : PAPER_INITIAL_CASH,
+    initialized: cash !== null,
+    cash,
+    profile: base.profile && typeof base.profile === "object" ? structuredClone(base.profile) : null,
     realized: Number.isFinite(base.realized) ? base.realized : 0,
     fees: Number.isFinite(base.fees) ? base.fees : 0,
     positions: Object.fromEntries(
@@ -215,19 +230,462 @@ function protectedExit(position, bid, trail, policy = null, exitSignal = false) 
   return null;
 }
 
-function paperSession(previous, now, equity) {
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function jsonEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((value, index) => jsonEqual(value, b[index]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every(key => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+function isLegacyLimitsObject(value) {
+  if (!isPlainObject(value)) return false;
+  return (
+    Number.isFinite(value.trade) &&
+    Number.isFinite(value.book) &&
+    Number.isFinite(value.day) &&
+    Math.abs(value.trade - LEGACY_LIMITS.trade) < 1e-9 &&
+    Math.abs(value.book - LEGACY_LIMITS.book) < 1e-9 &&
+    Math.abs(value.day - LEGACY_LIMITS.day) < 1e-9
+  );
+}
+
+function pickDefined(...values) {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+function validateControlHealthFrame(frame) {
+  if (!isPlainObject(frame) || !isPlainObject(frame.control)) {
+    return { ok: false, status: "unverified_profile", reason: "health_missing" };
+  }
+  const control = frame.control;
+  if (control.halted === true) {
+    return { ok: false, status: "halted", reason: "control_halted" };
+  }
+  if (control.halted !== false) {
+    return { ok: false, status: "health_invalid", reason: "control_halted_invalid" };
+  }
+  if (!Number.isSafeInteger(control.revision) || control.revision < 0) {
+    return { ok: false, status: "health_invalid", reason: "control_revision_invalid" };
+  }
+  if (!Number.isSafeInteger(control.epoch) || control.epoch < 0) {
+    return { ok: false, status: "health_invalid", reason: "control_epoch_invalid" };
+  }
+  if (!isPlainObject(control.settings)) {
+    return { ok: false, status: "health_invalid", reason: "control_settings_invalid" };
+  }
+  let policy;
+  try {
+    policy = Quant.policy(control.settings);
+  } catch {
+    return { ok: false, status: "health_invalid", reason: "control_settings_invalid" };
+  }
+  return {
+    ok: true,
+    control: {
+      halted: false,
+      revision: control.revision,
+      epoch: control.epoch,
+      settings: structuredClone(control.settings),
+      policy,
+    },
+  };
+}
+
+export function resolveVerifiedEntryProfile(portfolio, options = {}) {
+  const unverified = (reason, status = "unverified_profile", extra = {}) => ({
+    verified: false,
+    status,
+    reason,
+    initialCash: null,
+    maxTradeUsdt: null,
+    maxPositions: null,
+    bookRiskFraction: null,
+    dailyLossFraction: null,
+    policy: null,
+    activeLimits: null,
+    portfolioRevision: Number.isSafeInteger(portfolio?.revision) ? portfolio.revision : null,
+    controlRevision: null,
+    controlEpoch: null,
+    ...extra,
+  });
+
+  if (!isPlainObject(portfolio)) {
+    return unverified("invalid_portfolio", "invalid_input");
+  }
+
+  const hasBefore = Object.hasOwn(options, "healthBefore");
+  const hasAfter = Object.hasOwn(options, "healthAfter");
+  let healthBefore;
+  let healthAfter;
+  if (hasBefore || hasAfter) {
+    healthBefore = options.healthBefore ?? null;
+    healthAfter = options.healthAfter ?? null;
+  } else if (Object.hasOwn(options, "health") && options.health !== undefined) {
+    healthBefore = options.health ?? null;
+    healthAfter = options.health ?? null;
+  } else {
+    healthBefore = null;
+    healthAfter = null;
+  }
+
+  const beforeCheck = validateControlHealthFrame(healthBefore);
+  if (!beforeCheck.ok) return unverified(beforeCheck.reason, beforeCheck.status);
+  const afterCheck = validateControlHealthFrame(healthAfter);
+  if (!afterCheck.ok) {
+    return unverified(afterCheck.reason, afterCheck.status, {
+      controlRevision: beforeCheck.control.revision,
+      controlEpoch: beforeCheck.control.epoch,
+    });
+  }
+  const before = beforeCheck.control;
+  const after = afterCheck.control;
+  if (before.epoch !== after.epoch) {
+    return unverified("health_epoch_changed", "health_invalid", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (before.revision !== after.revision) {
+    return unverified("health_control_revision_changed", "health_invalid", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (!jsonEqual(before.settings, after.settings)) {
+    return unverified("health_settings_changed", "health_invalid", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  if (!Number.isSafeInteger(portfolio.revision) || portfolio.revision < 0) {
+    return unverified("portfolio_revision_invalid", "health_invalid", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (
+    Number.isSafeInteger(options.previousPortfolioRevision) &&
+    portfolio.revision < options.previousPortfolioRevision
+  ) {
+    return unverified("portfolio_revision_regressed", "revision_regressed", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (portfolio.enabled === false) {
+    return unverified("snapshot_disabled", "disabled", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (portfolio.enabled !== true) {
+    return unverified("snapshot_enabled_ambiguous", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (!isPlainObject(portfolio.policy) || !jsonEqual(portfolio.policy, after.settings)) {
+    return unverified("policy_mismatch", "health_invalid", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (options.policy !== undefined && options.policy !== null) {
+    let requestedPolicy;
+    try {
+      requestedPolicy = Quant.policy(options.policy);
+    } catch {
+      return unverified("invalid_policy", "invalid_input", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+    if (!jsonEqual(requestedPolicy, after.policy)) {
+      return unverified("policy_mismatch", "health_invalid", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+  }
+
+  const profileSource = isPlainObject(portfolio.profile)
+    ? portfolio.profile
+    : isPlainObject(portfolio.limitsConfig)
+      ? portfolio.limitsConfig
+      : isPlainObject(portfolio.config)
+        ? portfolio.config
+        : {};
+
+  if (isLegacyLimitsObject(portfolio.activeLimits) || (!portfolio.activeLimits && isLegacyLimitsObject(portfolio.limits))) {
+    return unverified("legacy_profile_rejected", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  const rawInitialCash = pickDefined(
+    portfolio.initialCash,
+    portfolio.initialCapital,
+    portfolio.capital,
+    profileSource.initialCash,
+    profileSource.initialCapital,
+    profileSource.capital
+  );
+  if (rawInitialCash === undefined) {
+    return unverified("ambiguous_initial_capital", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const initialCash = finitePositive(rawInitialCash);
+  if (initialCash === null) {
+    return unverified("invalid_initial_capital", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (initialCash === LEGACY_INITIAL_CASH) {
+    return unverified("legacy_profile_rejected", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  const rawMaxTrade = pickDefined(
+    portfolio.maxTradeUsdt,
+    portfolio.maxOrderUsdt,
+    portfolio.tradeCap,
+    profileSource.maxTradeUsdt,
+    profileSource.maxOrderUsdt,
+    profileSource.tradeCap
+  );
+  if (rawMaxTrade === undefined) {
+    return unverified("ambiguous_max_trade_usdt", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const maxTradeUsdt = finitePositive(rawMaxTrade);
+  if (maxTradeUsdt === null || maxTradeUsdt < MIN_TRADE_USDT || maxTradeUsdt > ACTIVE_MAX_TRADE_USDT) {
+    return unverified("invalid_max_trade_usdt", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  const rawMaxPositions = pickDefined(
+    portfolio.maxPositions,
+    profileSource.maxPositions
+  );
+  if (rawMaxPositions === undefined) {
+    return unverified("ambiguous_max_positions", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (!Number.isSafeInteger(rawMaxPositions) || rawMaxPositions < 1 || rawMaxPositions > ACTIVE_MAX_POSITIONS) {
+    return unverified("invalid_max_positions", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  if (rawMaxPositions === LEGACY_MAX_POSITIONS) {
+    return unverified("legacy_profile_rejected", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  const rawBookFrac = pickDefined(
+    portfolio.bookRiskFraction,
+    profileSource.bookRiskFraction,
+    ACTIVE_BOOK_RISK_FRACTION
+  );
+  const rawDayFrac = pickDefined(
+    portfolio.dailyLossFraction,
+    profileSource.dailyLossFraction,
+    ACTIVE_DAILY_LOSS_FRACTION
+  );
+  const bookRiskFraction = finitePositive(rawBookFrac);
+  const dailyLossFraction = finitePositive(rawDayFrac);
+  if (
+    bookRiskFraction === null || bookRiskFraction > ACTIVE_BOOK_RISK_FRACTION ||
+    dailyLossFraction === null || dailyLossFraction > ACTIVE_DAILY_LOSS_FRACTION
+  ) {
+    return unverified("invalid_risk_fraction", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  if (portfolio.cash !== undefined && portfolio.cash !== null) {
+    if (finiteNonNegative(portfolio.cash) === null) {
+      return unverified("invalid_portfolio_cash", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+  }
+  const snapshotEquity = portfolio.equity !== undefined && portfolio.equity !== null
+    ? finiteNonNegative(portfolio.equity)
+    : null;
+  if (portfolio.equity !== undefined && portfolio.equity !== null && snapshotEquity === null) {
+    return unverified("invalid_portfolio_equity", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+
+  let activeLimits = null;
+  if (portfolio.activeLimits !== undefined && portfolio.activeLimits !== null) {
+    if (!isPlainObject(portfolio.activeLimits)) {
+      return unverified("invalid_active_limits", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+    const trade = finitePositive(portfolio.activeLimits.trade);
+    const book = finitePositive(portfolio.activeLimits.book);
+    const day = finitePositive(portfolio.activeLimits.day);
+    if (trade === null || book === null || day === null || trade > book + 1e-9) {
+      return unverified("invalid_active_limits", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+    const refEquity = snapshotEquity && snapshotEquity > 0 ? snapshotEquity : initialCash;
+    const refOpening = finitePositive(portfolio.session?.opening) ?? refEquity;
+    const expectedTrade = refEquity * after.policy.risk / 100;
+    const expectedBook = refEquity * bookRiskFraction;
+    const expectedDay = refOpening * dailyLossFraction;
+    if (
+      trade < expectedTrade * 0.5 || trade > expectedTrade * 1.5 ||
+      book < expectedBook * 0.5 || book > expectedBook * 1.5 ||
+      day < expectedDay * 0.5 || day > expectedDay * 1.5
+    ) {
+      return unverified("invalid_active_limits", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+    activeLimits = { trade, book, day };
+  }
+
+  if (options.previousProfile && isPlainObject(options.previousProfile)) {
+    const prev = options.previousProfile;
+    if (
+      (prev.initialCash !== undefined && prev.initialCash !== initialCash) ||
+      (prev.maxTradeUsdt !== undefined && prev.maxTradeUsdt !== maxTradeUsdt) ||
+      (prev.maxPositions !== undefined && prev.maxPositions !== rawMaxPositions) ||
+      (prev.bookRiskFraction !== undefined && prev.bookRiskFraction !== bookRiskFraction) ||
+      (prev.dailyLossFraction !== undefined && prev.dailyLossFraction !== dailyLossFraction)
+    ) {
+      return unverified("profile_changed", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+  }
+
+  return {
+    verified: true,
+    status: "ok",
+    reason: null,
+    initialCash,
+    maxTradeUsdt,
+    maxPositions: rawMaxPositions,
+    bookRiskFraction,
+    dailyLossFraction,
+    policy: after.policy,
+    activeLimits,
+    portfolioRevision: portfolio.revision,
+    controlRevision: after.revision,
+    controlEpoch: after.epoch,
+  };
+}
+
+function profileSummaryForState(profile) {
+  if (!profile?.verified) return null;
+  return {
+    initialCash: profile.initialCash,
+    maxTradeUsdt: profile.maxTradeUsdt,
+    maxPositions: profile.maxPositions,
+    bookRiskFraction: profile.bookRiskFraction,
+    dailyLossFraction: profile.dailyLossFraction,
+    policy: structuredClone(profile.policy),
+    portfolioRevision: profile.portfolioRevision,
+    controlRevision: profile.controlRevision,
+    controlEpoch: profile.controlEpoch,
+  };
+}
+
+function dynamicPaperSession(previous, now, equity, riskProfile) {
   const day = PortfolioRisk.session(previous, now, equity);
-  if (equity <= day.opening - PAPER_LIMITS.day) day.locked = true;
+  const dailyLossFraction = riskProfile?.dailyLossFraction ?? ACTIVE_DAILY_LOSS_FRACTION;
+  if (equity <= day.opening * (1 - dailyLossFraction)) day.locked = true;
   return day;
 }
 
-function paperBudget(signal, cash, holdings, changes, ask, trail = false) {
-  const existing = PortfolioRisk.budget(signal, cash, holdings, changes);
-  const left = PAPER_LIMITS.book - holdings.reduce((sum, position) => sum + protection(position, trail).loss, 0);
+export function computeDynamicLimits(equity, opening, policy, riskProfile) {
+  if (!riskProfile?.verified || !Number.isFinite(equity) || equity <= 0 || !Number.isFinite(opening) || opening <= 0) {
+    return null;
+  }
+  const cfg = Quant.policy(policy ?? riskProfile.policy);
+  return {
+    trade: equity * cfg.risk / 100,
+    book: equity * riskProfile.bookRiskFraction,
+    day: opening * riskProfile.dailyLossFraction,
+    maxTradeUsdt: riskProfile.maxTradeUsdt,
+    maxPositions: riskProfile.maxPositions,
+  };
+}
+
+export function dynamicEntryBudget(equity, cash, ask, atr, policy, openRisk, riskProfile) {
+  if (!riskProfile?.verified) return 0;
+  if (
+    ![equity, cash, ask, atr, openRisk].every(Number.isFinite) ||
+    Math.min(equity, cash, ask, atr) <= 0 ||
+    openRisk < 0
+  ) {
+    return 0;
+  }
+  const cfg = Quant.policy(policy);
   const fill = ask * (1 + PAPER_SLIP);
-  const perUnit = protection({ amount: 1, basis: fill * (1 + PAPER_FEE), atr: signal.atr }).loss;
-  if (!(left > 0 && perUnit > 0)) return 0;
-  return Math.min(existing, Math.floor(100 * Math.min(PAPER_LIMITS.trade, left) * fill / perUnit) / 100);
+  const basis = fill * (1 + PAPER_FEE);
+  if (basis <= cfg.atr * atr) return 0;
+  let unitLoss;
+  try {
+    unitLoss = Quant.plan(basis, atr, cfg).unit;
+  } catch {
+    return 0;
+  }
+  if (!(unitLoss > 0 && Number.isFinite(unitLoss))) return 0;
+  const tradeRiskLimit = equity * cfg.risk / 100;
+  const bookRiskLeft = equity * riskProfile.bookRiskFraction - openRisk;
+  const allowedRisk = Math.min(tradeRiskLimit, bookRiskLeft);
+  if (!(allowedRisk > 0)) return 0;
+  const budget = Math.min(
+    riskProfile.maxTradeUsdt,
+    cash / (1 + PAPER_FEE),
+    (allowedRisk / unitLoss) * fill
+  );
+  return budget >= MIN_TRADE_USDT ? Math.floor(budget * 100) / 100 : 0;
 }
 
 function validateScope(accountId, experimentId) {
@@ -253,6 +711,11 @@ export function validateLiveQuote(quote, symbol, now, {
     bidQty = finiteNonNegative(quote.bidQty);
     if (bidQty === null) return { ok: false, reason: "invalid_bid_qty" };
   }
+  let askQty = null;
+  if (quote.askQty !== undefined && quote.askQty !== null && quote.askQty !== "") {
+    askQty = finiteNonNegative(quote.askQty);
+    if (askQty === null) return { ok: false, reason: "invalid_ask_qty" };
+  }
   const receivedAt = Number.isSafeInteger(quote.receivedAt) ? quote.receivedAt : quote.quotedAt;
   if (!isSafeTime(receivedAt)) return { ok: false, reason: "missing_quote_timestamp" };
   const requestedAt = quote.requestedAt === undefined || quote.requestedAt === null
@@ -269,6 +732,7 @@ export function validateLiveQuote(quote, symbol, now, {
     bid,
     ask,
     bidQty,
+    askQty,
     requestedAt,
     receivedAt,
     quotedAt: receivedAt,
@@ -290,7 +754,12 @@ function futurePriceQuoteShape(row) {
     bidQty = finiteNonNegative(row.bidQty);
     if (bidQty === null) return null;
   }
-  return { bid, ask, bidQty };
+  let askQty = null;
+  if (row.askQty !== undefined && row.askQty !== null && row.askQty !== "") {
+    askQty = finiteNonNegative(row.askQty);
+    if (askQty === null) return null;
+  }
+  return { bid, ask, bidQty, askQty };
 }
 
 function mapErrorReason(error) {
@@ -356,6 +825,7 @@ export function createPublicQuoteClient({
       unique.push(symbol);
     }
     if (!unique.length) {
+      const skipped = [...skippedMap.values()];
       const emptyMeta = {
         startedAt,
         receivedAt: startedAt,
@@ -373,8 +843,8 @@ export function createPublicQuoteClient({
       return {
         mode: "empty",
         quotes,
-        skipped: [...skippedMap.values()],
-        meta: { ...emptyMeta, skipped: [...skippedMap.values()] },
+        skipped,
+        meta: emptyMeta,
       };
     }
 
@@ -529,6 +999,7 @@ export function createPublicQuoteClient({
             bid: parsed.bid,
             ask: parsed.ask,
             bidQty: parsed.bidQty,
+            askQty: parsed.askQty,
             requestedAt,
             receivedAt,
             quotedAt: receivedAt,
@@ -594,9 +1065,6 @@ export function createPublicQuoteClient({
           if (inFlight.get(symbol) === chunk.promise) inFlight.delete(symbol);
         }
       }
-    }
-    for (const symbol of unique) {
-      if (quotes[symbol]?.cacheHit === true) continue;
     }
     const skipped = [...skippedMap.values()];
     const cacheHits = Object.values(quotes).filter(q => q.cacheHit === true).length;
@@ -1052,6 +1520,7 @@ function signalRecordBase(candidate, runId, now) {
     liveBid: null,
     liveAsk: null,
     liveBidQty: null,
+    liveAskQty: null,
     quoteRequestedAt: null,
     quoteReceivedAt: null,
     quoteAgeMs: null,
@@ -1083,6 +1552,7 @@ function attachQuoteToRecord(record, quote) {
   record.liveBid = quote.bid;
   record.liveAsk = quote.ask;
   record.liveBidQty = quote.bidQty ?? null;
+  record.liveAskQty = quote.askQty ?? null;
   record.quoteRequestedAt = quote.requestedAt ?? null;
   record.quoteReceivedAt = quote.receivedAt;
   record.quoteAgeMs = quote.quoteAgeMs;
@@ -1178,6 +1648,22 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
     }
   }
   const state = cloneEntryShadowState(previousState, accountId, experimentId);
+  const riskProfile = resolveVerifiedEntryProfile(portfolio, {
+    healthBefore: options.healthBefore,
+    healthAfter: options.healthAfter,
+    ...(Object.hasOwn(options, "health") ? { health: options.health } : {}),
+    policy: options.policy ?? null,
+    previousPortfolioRevision: options.previousPortfolioRevision,
+    previousProfile: state.profile,
+  });
+  if (riskProfile.verified) {
+    policy = riskProfile.policy;
+    if (!state.initialized || state.cash === null) {
+      state.cash = riskProfile.initialCash;
+      state.initialized = true;
+    }
+    state.profile = profileSummaryForState(riskProfile);
+  }
   const scanResult = evaluateScanMarkets(scan, now, { runId, smoothing: options.smoothing });
   const gaps = [...scanResult.gaps];
   const stats = scanResult.stats;
@@ -1207,6 +1693,8 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
   const hourlyBuys = mergeHourlyBuys(state.hourlyBuys, extractedHourly);
   const portfolioOpenSymbols = collectPortfolioOpenSymbols(portfolio);
   const existingSignalIds = new Set(state.signals.map(signal => signal.id));
+  const hasPersistedSignal = typeof options.hasSignalId === "function" ? options.hasSignalId : null;
+  const hasPersistedPosition = typeof options.hasPositionKey === "function" ? options.hasPositionKey : null;
   const skipped = [];
   const candidates = [];
   const needQuote = new Set();
@@ -1232,7 +1720,9 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
       continue;
     }
     const id = `${accountId}:${experimentId}:entry-signal:${item.symbol}:${candleClosedAt}`;
-    if (existingSignalIds.has(id)) {
+    const positionKey = `${accountId}:${experimentId}:shadow-buy:${item.symbol}:${candleClosedAt}`;
+    if (existingSignalIds.has(id) || (hasPersistedSignal && hasPersistedSignal(id)) ||
+        (hasPersistedPosition && hasPersistedPosition(positionKey))) {
       stats.skippedDuplicate += 1;
       skipped.push({
         symbol: item.symbol,
@@ -1272,7 +1762,10 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
       preRejectDetail: null,
       needsQuote: false,
     };
-    if (!signal.feasible) {
+    if (!riskProfile.verified) {
+      candidate.preRejectReason = riskProfile.reason ?? "unverified_profile";
+      candidate.preRejectDetail = riskProfile.status ?? "unverified_profile";
+    } else if (!signal.feasible) {
       candidate.preRejectReason = "infeasible";
       candidate.preRejectDetail = "strategy_not_feasible";
     } else if (item.volume < MIN_VOLUME_USDT) {
@@ -1337,6 +1830,7 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
     portfolioOpenSymbols,
     riskOff,
     policy,
+    riskProfile,
     quoteSymbols: [...quoteSymbols].sort(),
     needsQuoteSymbols: [...needQuote].sort(),
     maxEntryDeviation,
@@ -1540,19 +2034,23 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
     Number.isFinite(state.marks[position.symbol]) && state.marks[position.symbol] > 0
   );
   const allFresh = openPositions.every(position => validQuotes.has(position.symbol));
+  const riskProfile = prep.riskProfile ?? { verified: false, reason: "unverified_profile", status: "unverified_profile" };
   let equity = null;
-  if (allMarked) {
+  if (Number.isFinite(state.cash) && allMarked) {
     equity = state.cash + openPositions.reduce(
       (sum, position) => sum + state.marks[position.symbol] * position.amount * PAPER_NET,
       0
     );
   }
-  const sessionReady = Number.isFinite(equity) && (openPositions.length === 0 || allFresh);
+  const sessionReady = riskProfile.verified && Number.isFinite(equity) && equity > 0 && (openPositions.length === 0 || allFresh);
   if (sessionReady) {
-    state.session = paperSession(state.session, now, equity);
+    state.session = dynamicPaperSession(state.session, now, equity, riskProfile);
   } else {
     state.session = state.session ? { ...state.session } : null;
   }
+  const dynamicLimits = sessionReady
+    ? computeDynamicLimits(equity, state.session.opening, prep.policy, riskProfile)
+    : null;
 
   // Persist 1h/4h/24h observations for previous shadow signals and hourly buys.
   const outcomeUpdates = applyOutcomeUpdates(
@@ -1580,8 +2078,16 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
 
   for (const candidate of prep.candidates) {
     const knownQuote = validQuotes.get(candidate.symbol) ?? null;
+    if (!riskProfile.verified) {
+      reject(candidate, riskProfile.reason ?? "unverified_profile", riskProfile.status ?? "unverified_profile", knownQuote);
+      continue;
+    }
     if (candidate.preRejectReason) {
       reject(candidate, candidate.preRejectReason, candidate.preRejectDetail, knownQuote);
+      continue;
+    }
+    if (state.positions[candidate.symbol]) {
+      reject(candidate, "alreadyHeld", "same_symbol_open_in_shadow", knownQuote);
       continue;
     }
     if (!knownQuote) {
@@ -1635,29 +2141,47 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
     }
     const holdings = Object.values(state.positions);
     const changes = candidate.changes;
-    const signalShape = { price: candidate.referencePrice, atr: candidate.technical.atr };
-    let budget;
-    if (prep.policy) {
-      const openRisk = holdings.reduce((sum, position) => sum + protection(position, options.trail === true).loss, 0);
-      const blocked = holdings.length >= MAX_POSITIONS ||
-        holdings.some(position => PortfolioRisk.correlated(position.changes, changes));
-      const currentEquity = allMarked && allFresh
-        ? state.cash + Object.values(state.positions).reduce(
-            (sum, position) => sum + (state.marks[position.symbol] ?? 0) * position.amount * PAPER_NET,
-            0
-          )
-        : NaN;
-      budget = blocked ? 0 : Quant.size(currentEquity, state.cash, quote.ask, candidate.technical.atr, prep.policy, openRisk);
-    } else {
-      budget = paperBudget(signalShape, state.cash, holdings, changes, quote.ask, options.trail === true);
-    }
-    if (budget < 5 || budget * (1 + PAPER_FEE) > state.cash) {
+    const maxPositions = riskProfile.maxPositions;
+    const openRisk = holdings.reduce((sum, position) => sum + protection(position, options.trail === true).loss, 0);
+    const correlatedBlocked = holdings.some(position => PortfolioRisk.correlated(position.changes, changes));
+    const currentEquity = allMarked && allFresh && Number.isFinite(state.cash)
+      ? state.cash + holdings.reduce(
+          (sum, position) => sum + (state.marks[position.symbol] ?? 0) * position.amount * PAPER_NET,
+          0
+        )
+      : NaN;
+    const budget = (holdings.length >= maxPositions || correlatedBlocked)
+      ? 0
+      : dynamicEntryBudget(currentEquity, state.cash, quote.ask, candidate.technical.atr, prep.policy, openRisk, riskProfile);
+    if (budget < MIN_TRADE_USDT || budget * (1 + PAPER_FEE) > state.cash) {
       let reason = "riskBudget";
-      if (holdings.length >= MAX_POSITIONS) reason = "positionLimit";
-      else if (state.cash < 5.01) reason = "cashLimit";
-      else if (holdings.some(position => PortfolioRisk.correlated(position.changes, changes))) reason = "correlation";
+      if (holdings.length >= maxPositions) reason = "positionLimit";
+      else if (state.cash < MIN_TRADE_USDT * (1 + PAPER_FEE)) reason = "cashLimit";
+      else if (correlatedBlocked) reason = "correlation";
       const record = reject(candidate, reason, "budget_below_minimum_or_risk_limit", quote);
       record.budget = Number.isFinite(budget) ? budget : null;
+      continue;
+    }
+    const fillPrice = quote.ask * (1 + PAPER_SLIP);
+    const fee = budget * PAPER_FEE;
+    const amount = budget / fillPrice;
+    const basis = (budget + fee) / amount;
+    if (quote.askQty === null || quote.askQty === undefined) {
+      const record = reject(candidate, "liquidity", "missing_ask_qty", quote);
+      record.budget = budget;
+      record.amount = amount;
+      continue;
+    }
+    if (!Number.isFinite(quote.askQty) || quote.askQty <= 0) {
+      const record = reject(candidate, "liquidity", "empty_ask_qty", quote);
+      record.budget = budget;
+      record.amount = amount;
+      continue;
+    }
+    if (quote.askQty < amount) {
+      const record = reject(candidate, "liquidity", "insufficient_ask_qty", quote);
+      record.budget = budget;
+      record.amount = amount;
       continue;
     }
     const record = signalRecordBase(candidate, prep.runId, now);
@@ -1665,10 +2189,6 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
     record.status = "shadow_buy";
     record.priceVerified = true;
     record.budget = budget;
-    const fillPrice = quote.ask * (1 + PAPER_SLIP);
-    const fee = budget * PAPER_FEE;
-    const amount = budget / fillPrice;
-    const basis = (budget + fee) / amount;
     const positionKey = `${prep.accountId}:${prep.experimentId}:shadow-buy:${candidate.symbol}:${candidate.candleClosedAt}`;
     record.simulatedFillPrice = fillPrice;
     record.amount = amount;
@@ -1719,7 +2239,15 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
   const openMissingQuote = Object.values(state.positions).some(position => !validQuotes.has(position.symbol));
   const degraded = quoteFailed || Boolean(httpBlockedSkip) || openMissingQuote;
   let quoteError = null;
-  if (degraded) {
+  if (!riskProfile.verified) {
+    quoteError = {
+      code: riskProfile.reason ?? "unverified_profile",
+      reason: `Doğrulanmış portföy/health profili eksik veya belirsiz (${riskProfile.reason ?? "unverified_profile"}).`,
+      httpStatus: null,
+      retryAt: null,
+    };
+    state.lastFailure = { time: now, reason: quoteError.reason, httpStatus: null, retryAt: null };
+  } else if (degraded) {
     const reason = httpBlockedSkip?.reason === "rate_limited"
       ? "Kamuya açık Spot fiyatı istek sınırına takıldı."
       : httpBlockedSkip?.reason === "restricted_location"
@@ -1750,13 +2278,17 @@ export function finalizeFastEntryEvaluation(prep, quoteResult = {}, options = {}
     gaps,
     quoteMeta: quoteResult?.meta ?? null,
     comparisonWindowMs: options.comparisonWindowMs ?? DEFAULT_COMPARISON_WINDOW_MS,
+    riskProfile,
+    dynamicLimits,
   });
   return {
-    status: degraded ? "degraded" : "ok",
+    status: !riskProfile.verified ? riskProfile.status : degraded ? "degraded" : "ok",
     quoteStatus: quoteFailed ? "unavailable" : quoteMode,
     runId: prep.runId,
     accountId: prep.accountId,
     experimentId: prep.experimentId,
+    riskProfile,
+    dynamicLimits,
     state,
     signals: newSignals,
     buys,
@@ -1832,6 +2364,12 @@ function normalizeSignalForReport(signal) {
   };
 }
 
+function meanOrNull(values) {
+  const finite = values.filter(Number.isFinite);
+  if (!finite.length) return null;
+  return finite.reduce((sum, value) => sum + value, 0) / finite.length;
+}
+
 export function buildEntryComparisonReport({
   accountId = DEFAULT_ACCOUNT_ID,
   experimentId = DEFAULT_EXPERIMENT_ID,
@@ -1842,6 +2380,8 @@ export function buildEntryComparisonReport({
   gaps = [],
   quoteMeta = null,
   comparisonWindowMs = DEFAULT_COMPARISON_WINDOW_MS,
+  riskProfile = null,
+  dynamicLimits = null,
 } = {}) {
   const shadowSignals = signals.map(normalizeSignalForReport)
     .sort((a, b) => (a.signalAt ?? 0) - (b.signalAt ?? 0) || a.symbol.localeCompare(b.symbol));
@@ -1873,9 +2413,22 @@ export function buildEntryComparisonReport({
     }
     if (best) matchedHourlyIds.add(best.buyId ?? best.id);
     const timeDiffMs = best ? (signal.signalAt ?? 0) - best.executedAt : null;
-    const priceDiff = best && Number.isFinite(signal.liveBid ?? signal.referencePrice) && Number.isFinite(best.price)
-      ? (signal.liveBid ?? signal.referencePrice) - best.price
+    const verifiedAsk = signal.priceVerified === true && Number.isFinite(signal.liveAsk) ? signal.liveAsk : null;
+    const priceDiff = best && verifiedAsk !== null && Number.isFinite(best.price)
+      ? verifiedAsk - best.price
       : null;
+    const fillPriceDiff = best && Number.isFinite(signal.simulatedFillPrice) && Number.isFinite(best.price)
+      ? signal.simulatedFillPrice - best.price
+      : null;
+    const basisDiff = best && Number.isFinite(signal.basis) && Number.isFinite(best.basis)
+      ? signal.basis - best.basis
+      : null;
+    const outcomeDiffs = {};
+    for (const horizon of ENTRY_OUTCOME_HORIZONS) {
+      const sOut = signal.outcomes?.[horizon.key]?.netReturnPct;
+      const hOut = best?.outcomes?.[horizon.key]?.netReturnPct;
+      outcomeDiffs[horizon.key] = (Number.isFinite(sOut) && Number.isFinite(hOut)) ? sOut - hOut : null;
+    }
     comparisons.push({
       symbol: signal.symbol,
       shadowSignalId: signal.id,
@@ -1888,6 +2441,7 @@ export function buildEntryComparisonReport({
       shadowReferencePrice: signal.referencePrice ?? null,
       shadowLiveBid: signal.liveBid ?? null,
       shadowLiveAsk: signal.liveAsk ?? null,
+      shadowLiveAskQty: signal.liveAskQty ?? null,
       shadowSimulatedFillPrice: signal.simulatedFillPrice ?? null,
       shadowBasis: signal.basis ?? null,
       priceVerified: signal.priceVerified === true,
@@ -1903,6 +2457,11 @@ export function buildEntryComparisonReport({
       timeDiffMs,
       priceDiff,
       priceDiffPct: priceDiff !== null && best.price > 0 ? (priceDiff / best.price) * 100 : null,
+      fillPriceDiff,
+      fillPriceDiffPct: fillPriceDiff !== null && best.price > 0 ? (fillPriceDiff / best.price) * 100 : null,
+      basisDiff,
+      basisDiffPct: basisDiff !== null && best.basis > 0 ? (basisDiff / best.basis) * 100 : null,
+      outcomeDiffs,
       relation: best
         ? (timeDiffMs >= 0 ? "shadow_at_or_after_hourly_add" : "shadow_before_hourly_add")
         : "no_matching_hourly_buy",
@@ -1913,6 +2472,23 @@ export function buildEntryComparisonReport({
   const unmatchedHourlyBuys = buys.filter(buy => !matchedHourlyIds.has(buy.buyId ?? buy.id));
   const shadowBought = shadowSignals.filter(signal => signal.status === "shadow_buy");
   const shadowRejected = shadowSignals.filter(signal => signal.status !== "shadow_buy");
+  const shadowBoughtMatches = comparisons.filter(row => row.matched && row.shadowBought);
+  const shadowRejectedMatches = comparisons.filter(row => row.matched && !row.shadowBought);
+  const unmatchedShadowBought = comparisons.filter(row => !row.matched && row.shadowBought);
+  const unmatchedShadowRejected = comparisons.filter(row => !row.matched && !row.shadowBought);
+  const boughtOutcomeSummary = outcomeSummary(shadowBought);
+  const rejectedOutcomeSummary = outcomeSummary(shadowRejected);
+  const hourlyOutcomeSummary = outcomeSummary(buys);
+  const aggregateOutcomeDiffs = Object.fromEntries(
+    ENTRY_OUTCOME_HORIZONS.map(horizon => {
+      const sMean = boughtOutcomeSummary[horizon.key]?.meanNetReturnPct;
+      const hMean = hourlyOutcomeSummary[horizon.key]?.meanNetReturnPct;
+      return [
+        horizon.key,
+        Number.isFinite(sMean) && Number.isFinite(hMean) ? sMean - hMean : null,
+      ];
+    })
+  );
   const rejectionReasons = {};
   for (const signal of shadowRejected) {
     const reason = signal.rejectReason ?? "unknown";
@@ -1926,20 +2502,52 @@ export function buildEntryComparisonReport({
     serverTimestampAvailable: false,
     accountId,
     experimentId,
+    riskProfile: riskProfile ? {
+      verified: Boolean(riskProfile.verified),
+      reason: riskProfile.reason ?? null,
+      initialCash: riskProfile.initialCash ?? null,
+      maxTradeUsdt: riskProfile.maxTradeUsdt ?? null,
+      maxPositions: riskProfile.maxPositions ?? null,
+      bookRiskFraction: riskProfile.bookRiskFraction ?? null,
+      dailyLossFraction: riskProfile.dailyLossFraction ?? null,
+      portfolioRevision: riskProfile.portfolioRevision ?? null,
+      controlRevision: riskProfile.controlRevision ?? null,
+      controlEpoch: riskProfile.controlEpoch ?? null,
+      activeLimits: riskProfile.activeLimits ?? null,
+    } : null,
+    dynamicLimits: dynamicLimits ?? null,
     comparisonWindowMs: windowMs,
     shadowSignalCount: shadowSignals.length,
     shadowBuyCount: shadowBought.length,
     shadowRejectedCount: shadowRejected.length,
     rejectionReasons,
     hourlyBuyCount: buys.length,
+    hourlyDataAvailable: buys.length > 0,
     matchedCount: comparisons.filter(row => row.matched).length,
-    shadowBuyMatchedHourlyCount: comparisons.filter(row => row.matched && row.shadowBought).length,
+    shadowBuyMatchedHourlyCount: shadowBoughtMatches.length,
     unmatchedShadowSignalCount: comparisons.filter(row => !row.matched).length,
     unmatchedHourlyBuyCount: unmatchedHourlyBuys.length,
     outcomeSummary: {
-      shadowBought: outcomeSummary(shadowBought),
-      shadowRejected: outcomeSummary(shadowRejected),
-      hourlyBuys: outcomeSummary(buys),
+      shadowBought: boughtOutcomeSummary,
+      shadowRejected: rejectedOutcomeSummary,
+      hourlyBuys: hourlyOutcomeSummary,
+    },
+    shadowVsHourly: {
+      hourlyDataAvailable: buys.length > 0,
+      shadowBoughtMatches,
+      shadowRejectedMatches,
+      unmatchedShadowBought,
+      unmatchedShadowRejected,
+      unmatchedHourlyBuys,
+      summary: {
+        matchedShadowBuyCount: shadowBoughtMatches.length,
+        matchedShadowRejectedCount: shadowRejectedMatches.length,
+        meanTimeDiffMs: buys.length > 0 ? meanOrNull(shadowBoughtMatches.map(r => r.timeDiffMs)) : null,
+        meanPriceDiffPct: buys.length > 0 ? meanOrNull(shadowBoughtMatches.map(r => r.priceDiffPct)) : null,
+        meanFillPriceDiffPct: buys.length > 0 ? meanOrNull(shadowBoughtMatches.map(r => r.fillPriceDiffPct)) : null,
+        meanBasisDiffPct: buys.length > 0 ? meanOrNull(shadowBoughtMatches.map(r => r.basisDiffPct)) : null,
+        outcomeDiffs: aggregateOutcomeDiffs,
+      },
     },
     shadowSignals,
     hourlyBuys: buys,
@@ -2300,9 +2908,14 @@ export async function runPersistentFastPaperEntryShadow(scan, portfolio, store, 
       experimentId,
       runId,
       now: clock,
+      hasSignalId: typeof store.hasSignalId === "function" ? (id => store.hasSignalId(id)) : options.hasSignalId,
+      hasPositionKey: typeof store.hasPositionKey === "function" ? (key => store.hasPositionKey(key)) : options.hasPositionKey,
     });
     const finishedAt = clock();
-    const runStatus = result.status === "ok" ? "ok" : result.status === "degraded" ? "degraded" : "failed";
+    const runStatus = ["ok", "degraded", "halted", "unverified_profile", "health_invalid", "revision_regressed", "disabled"]
+      .includes(result.status)
+      ? result.status
+      : "failed";
     const commit = store.commitRunBatch({
       run: {
         runId,
