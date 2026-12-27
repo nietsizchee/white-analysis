@@ -1,0 +1,117 @@
+{
+  "experiment": {
+    "id": "v32-shadow-fixture"
+  },
+  "revision": 7,
+  "enabled": true,
+  "checked": 1798365000000,
+  "lastSuccess": 1798364999000,
+  "policy": {
+    "threshold": 70,
+    "risk": 0.5,
+    "atr": 2,
+    "reward": 2,
+    "trail": 1.5
+  },
+  "journal": {
+    "open": {
+      "BTCUSDT": "buy-v32-btc-1",
+      "ETHUSDT": "buy-v32-eth-1"
+    },
+    "closed": [
+      {
+        "id": "buy-v32-old-1",
+        "symbol": "SOLUSDT",
+        "exits": [
+          {
+            "id": "sell-v32-old-1"
+          }
+        ]
+      }
+    ]
+  },
+  "orders": [
+    {
+      "id": "sell-v32-old-1",
+      "symbol": "SOLUSDT",
+      "side": "SELL",
+      "status": "closed",
+      "partial": false,
+      "amount": 1,
+      "price": 20,
+      "fee": 0.02,
+      "realized": 1,
+      "reason": "hourly",
+      "executedAt": 1798331400000,
+      "candle": 1798331400000
+    },
+    {
+      "id": "buy-v32-btc-1",
+      "symbol": "BTCUSDT",
+      "side": "BUY",
+      "status": "closed",
+      "amount": 0.2,
+      "filled": 0.2,
+      "price": 100,
+      "fee": 0,
+      "executedAt": 1798361400000,
+      "time": 1798361400000
+    },
+    {
+      "id": "buy-v32-eth-1",
+      "symbol": "ETHUSDT",
+      "side": "BUY",
+      "status": "closed",
+      "amount": 0.2,
+      "filled": 0.2,
+      "price": 100,
+      "fee": 0,
+      "executedAt": 1798361400000,
+      "time": 1798361400000
+    }
+  ],
+  "positions": [
+    {
+      "symbol": "BTCUSDT",
+      "amount": 0.2,
+      "basis": 100,
+      "atr": 1,
+      "peakBid": 101,
+      "protect": {
+        "initialStop": 98,
+        "stop": 98,
+        "unit": 2.003003003003003,
+        "breakEven": 100.15022533799516,
+        "target": 105.00949631723802,
+        "final": 107.01399931823953,
+        "trail": 2,
+        "partial": false,
+        "peak": 101,
+        "trailing": false
+      },
+      "strategies": [
+        "classic"
+      ],
+      "price": 123.45,
+      "bid": 122.5,
+      "ask": 122.6
+    },
+    {
+      "symbol": "ETHUSDT",
+      "amount": 0.2,
+      "basis": 100,
+      "atr": 1,
+      "peakBid": 100,
+      "protect": null,
+      "strategies": [
+        "classic",
+        "momentum"
+      ],
+      "price": 77.77,
+      "bid": 77.7,
+      "ask": 77.8
+    }
+  ],
+  "failure": null,
+  "scan": null
+}
