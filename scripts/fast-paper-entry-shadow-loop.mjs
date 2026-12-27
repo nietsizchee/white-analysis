@@ -54,7 +54,8 @@ export const DEFAULT_ENTRY_SHADOW_LOOP_CONFIG = Object.freeze({
   reportPath: null,
   scanPath: null,
   portfolioSnapshotPath: null,
-  healthPath: null,
+  healthBeforePath: null,
+  healthAfterPath: null,
   sampleIntervalMs: DEFAULT_ENTRY_LOOP_SAMPLE_INTERVAL_MS,
   maxDurationMs: DEFAULT_ENTRY_LOOP_MAX_DURATION_MS,
   maxSamples: DEFAULT_ENTRY_LOOP_MAX_SAMPLES,
@@ -167,7 +168,8 @@ export function resolveEntryLoopConfig(input = {}) {
   for (const [field, label] of [
     ["scanPath", "scanPath"],
     ["portfolioSnapshotPath", "portfolioSnapshotPath"],
-    ["healthPath", "healthPath"],
+    ["healthBeforePath", "healthBeforePath"],
+    ["healthAfterPath", "healthAfterPath"],
     ["storePath", "storePath"],
   ]) {
     if (cfg[field] !== null && cfg[field] !== undefined) {
@@ -190,7 +192,7 @@ function readLocalJson(filePath, label) {
   return JSON.parse(fs.readFileSync(path.resolve(filePath), "utf8"));
 }
 
-export function createLocalEntryInputProvider({ scanPath, portfolioSnapshotPath, healthPath = null } = {}) {
+export function createLocalEntryInputProvider({ scanPath, portfolioSnapshotPath, healthBeforePath = null, healthAfterPath = null } = {}) {
   for (const [value, label] of [
     [scanPath, "scanPath"],
     [portfolioSnapshotPath, "portfolioSnapshotPath"],
@@ -198,12 +200,13 @@ export function createLocalEntryInputProvider({ scanPath, portfolioSnapshotPath,
     if (!value) throw new Error(`${label} gerekli.`);
     assertLocalPath(value, label);
   }
-  if (healthPath !== null && healthPath !== undefined) assertLocalPath(healthPath, "healthPath");
+  if (healthBeforePath !== null && healthBeforePath !== undefined) assertLocalPath(healthBeforePath, "healthBeforePath");
+  if (healthAfterPath !== null && healthAfterPath !== undefined) assertLocalPath(healthAfterPath, "healthAfterPath");
   return async function readLocalEntryInput() {
-    const healthBefore = healthPath ? readLocalJson(healthPath, "healthPath") : null;
+    const healthBefore = healthBeforePath ? readLocalJson(healthBeforePath, "healthBeforePath") : null;
     const scan = readLocalJson(scanPath, "scanPath");
     const portfolio = readLocalJson(portfolioSnapshotPath, "portfolioSnapshotPath");
-    const healthAfter = healthPath ? readLocalJson(healthPath, "healthPath") : null;
+    const healthAfter = healthAfterPath ? readLocalJson(healthAfterPath, "healthAfterPath") : null;
     return { scan, portfolio, healthBefore, healthAfter };
   };
 }
@@ -315,7 +318,8 @@ export async function runFastPaperEntryShadowLoop(rawConfig = {}, deps = {}) {
     provider = createLocalEntryInputProvider({
       scanPath: config.scanPath,
       portfolioSnapshotPath: config.portfolioSnapshotPath,
-      healthPath: config.healthPath,
+      healthBeforePath: config.healthBeforePath,
+      healthAfterPath: config.healthAfterPath,
     });
   }
 

@@ -268,6 +268,16 @@ function pickDefined(...values) {
   return undefined;
 }
 
+function pickUnique(...values) {
+  const defined = values.filter(v => v !== undefined && v !== null);
+  if (defined.length === 0) return { value: undefined, conflict: false };
+  const first = defined[0];
+  for (let i = 1; i < defined.length; i++) {
+    if (!jsonEqual(defined[i], first)) return { value: null, conflict: true };
+  }
+  return { value: first, conflict: false };
+}
+
 function validateControlHealthFrame(frame) {
   if (!isPlainObject(frame) || !isPlainObject(frame.control)) {
     return { ok: false, status: "unverified_profile", reason: "health_missing" };
@@ -330,18 +340,11 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
 
   const hasBefore = Object.hasOwn(options, "healthBefore");
   const hasAfter = Object.hasOwn(options, "healthAfter");
-  let healthBefore;
-  let healthAfter;
-  if (hasBefore || hasAfter) {
-    healthBefore = options.healthBefore ?? null;
-    healthAfter = options.healthAfter ?? null;
-  } else if (Object.hasOwn(options, "health") && options.health !== undefined) {
-    healthBefore = options.health ?? null;
-    healthAfter = options.health ?? null;
-  } else {
-    healthBefore = null;
-    healthAfter = null;
+  if (!hasBefore || !hasAfter) {
+    return unverified("health_missing", "unverified_profile");
   }
+  const healthBefore = options.healthBefore ?? null;
+  const healthAfter = options.healthAfter ?? null;
 
   const beforeCheck = validateControlHealthFrame(healthBefore);
   if (!beforeCheck.ok) return unverified(beforeCheck.reason, beforeCheck.status);
@@ -424,13 +427,25 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     }
   }
 
+  const nestedExperiment = isPlainObject(portfolio.experiment) ? portfolio.experiment : null;
+  if (nestedExperiment && typeof options.experimentId === "string" && options.experimentId.length > 0) {
+    if (typeof nestedExperiment.id === "string" && nestedExperiment.id !== options.experimentId) {
+      return unverified("experiment_id_mismatch", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+  }
+
   const profileSource = isPlainObject(portfolio.profile)
     ? portfolio.profile
     : isPlainObject(portfolio.limitsConfig)
       ? portfolio.limitsConfig
       : isPlainObject(portfolio.config)
         ? portfolio.config
-        : {};
+        : isPlainObject(portfolio.experiment)
+          ? portfolio.experiment
+          : {};
 
   if (isLegacyLimitsObject(portfolio.activeLimits) || (!portfolio.activeLimits && isLegacyLimitsObject(portfolio.limits))) {
     return unverified("legacy_profile_rejected", "unverified_profile", {
@@ -439,7 +454,7 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     });
   }
 
-  const rawInitialCash = pickDefined(
+  const initialCashPick = pickUnique(
     portfolio.initialCash,
     portfolio.initialCapital,
     portfolio.capital,
@@ -449,6 +464,13 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     profileSource.capital,
     profileSource.startingCapital
   );
+  if (initialCashPick.conflict) {
+    return unverified("conflicting_initial_capital", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const rawInitialCash = initialCashPick.value;
   if (rawInitialCash === undefined) {
     return unverified("ambiguous_initial_capital", "unverified_profile", {
       controlRevision: after.revision,
@@ -469,7 +491,7 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     });
   }
 
-  const rawMaxTrade = pickDefined(
+  const maxTradePick = pickUnique(
     portfolio.maxTradeUsdt,
     portfolio.maxOrderUsdt,
     portfolio.tradeCap,
@@ -479,6 +501,13 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     profileSource.tradeCap,
     profileSource.maxOrder
   );
+  if (maxTradePick.conflict) {
+    return unverified("conflicting_max_trade_usdt", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const rawMaxTrade = maxTradePick.value;
   if (rawMaxTrade === undefined) {
     return unverified("ambiguous_max_trade_usdt", "unverified_profile", {
       controlRevision: after.revision,
@@ -493,10 +522,17 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     });
   }
 
-  const rawMaxPositions = pickDefined(
+  const maxPositionsPick = pickUnique(
     portfolio.maxPositions,
     profileSource.maxPositions
   );
+  if (maxPositionsPick.conflict) {
+    return unverified("conflicting_max_positions", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const rawMaxPositions = maxPositionsPick.value;
   if (rawMaxPositions === undefined) {
     return unverified("ambiguous_max_positions", "unverified_profile", {
       controlRevision: after.revision,
@@ -1655,7 +1691,7 @@ export function prepareFastEntryEvaluation(scan, portfolio, previousState = null
   const riskProfile = resolveVerifiedEntryProfile(portfolio, {
     healthBefore: options.healthBefore,
     healthAfter: options.healthAfter,
-    ...(Object.hasOwn(options, "health") ? { health: options.health } : {}),
+    experimentId,
     policy: options.policy ?? null,
     previousPortfolioRevision: options.previousPortfolioRevision,
     previousProfile: state.profile,

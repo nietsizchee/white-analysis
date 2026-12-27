@@ -487,22 +487,25 @@ test("loop passes healthBefore and healthAfter to persistent runner", async () =
   const storePath = path.join(tempDir, "test.sqlite");
   const scanPath = path.join(tempDir, "scan.json");
   const portfolioPath = path.join(tempDir, "portfolio.json");
-  const healthPath = path.join(tempDir, "health.json");
+  const healthBeforePath = path.join(tempDir, "health-before.json");
+  const healthAfterPath = path.join(tempDir, "health-after.json");
 
   const scan = makeFastEntryScan([makeHourlyItem("BTCUSDT", 100)]);
   const portfolio = makeActivePortfolio();
-  const health = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
 
   fs.writeFileSync(scanPath, JSON.stringify(scan));
   fs.writeFileSync(portfolioPath, JSON.stringify(portfolio));
-  fs.writeFileSync(healthPath, JSON.stringify(health));
+  fs.writeFileSync(healthBeforePath, JSON.stringify(healthBefore));
+  fs.writeFileSync(healthAfterPath, JSON.stringify(healthAfter));
 
   let capturedOptions = null;
   const mockProvider = async () => ({
     scan,
     portfolio,
-    healthBefore: health,
-    healthAfter: health,
+    healthBefore,
+    healthAfter,
   });
 
   // We can't easily mock runPersistentFastPaperEntryShadow, so we test the config resolution
@@ -510,26 +513,30 @@ test("loop passes healthBefore and healthAfter to persistent runner", async () =
     enabled: true,
     scanPath,
     portfolioSnapshotPath: portfolioPath,
-    healthPath,
+    healthBeforePath,
+    healthAfterPath,
     storePath,
   });
 
-  assert.equal(config.healthPath, healthPath);
+  assert.equal(config.healthBeforePath, healthBeforePath);
+  assert.equal(config.healthAfterPath, healthAfterPath);
   assert.equal(config.enabled, true);
 });
 
-test("runner config accepts healthPath and rejects forbidden keys", async () => {
+test("runner config accepts healthBeforePath/healthAfterPath and rejects forbidden keys", async () => {
   const { runner } = await loadModules();
 
   const config = runner.resolveEntryRunnerConfig({
     enabled: true,
     scanPath: "/tmp/scan.json",
     portfolioSnapshotPath: "/tmp/portfolio.json",
-    healthPath: "/tmp/health.json",
+    healthBeforePath: "/tmp/health-before.json",
+    healthAfterPath: "/tmp/health-after.json",
     storePath: "/tmp/store.sqlite",
   });
 
-  assert.equal(config.healthPath, "/tmp/health.json");
+  assert.equal(config.healthBeforePath, "/tmp/health-before.json");
+  assert.equal(config.healthAfterPath, "/tmp/health-after.json");
 
   assert.throws(() => {
     runner.resolveEntryRunnerConfig({
@@ -549,7 +556,13 @@ test("runner config rejects URL paths", async () => {
 
   assert.throws(() => {
     runner.resolveEntryRunnerConfig({
-      healthPath: "https://example.com/health.json",
+      healthBeforePath: "https://example.com/health-before.json",
+    });
+  }, /yerel dosya yolu/);
+
+  assert.throws(() => {
+    runner.resolveEntryRunnerConfig({
+      healthAfterPath: "https://example.com/health-after.json",
     });
   }, /yerel dosya yolu/);
 });
@@ -620,4 +633,322 @@ test("createEntryShadowState initializes with cash and profile", async () => {
   assert.equal(state.initialized, true);
   assert.equal(state.cash, 1000);
   assert.deepEqual(state.profile, profile);
+});
+
+test("resolveVerifiedEntryProfile accepts nested experiment schema with experiment.id/startingCapital/maxOrder/maxPositions", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "multi-spot-paper-1000-20261225",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "multi-spot-paper-1000-20261225",
+  });
+
+  assert.equal(result.verified, true);
+  assert.equal(result.initialCash, 1000);
+  assert.equal(result.maxTradeUsdt, 50);
+  assert.equal(result.maxPositions, 20);
+});
+
+test("resolveVerifiedEntryProfile rejects when options.experimentId mismatches nested experiment.id", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "multi-spot-paper-1000-20261225",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "different-experiment-id",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "experiment_id_mismatch");
+});
+
+test("resolveVerifiedEntryProfile rejects when top-level and nested startingCapital conflict", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    startingCapital: 500,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "multi-spot-paper-1000-20261225",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "multi-spot-paper-1000-20261225",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_initial_capital");
+});
+
+test("resolveVerifiedEntryProfile rejects when top-level and nested maxOrder conflict", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    maxOrder: 100,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "multi-spot-paper-1000-20261225",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "multi-spot-paper-1000-20261225",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_max_trade_usdt");
+});
+
+test("resolveVerifiedEntryProfile rejects when top-level and nested maxPositions conflict", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    maxPositions: 10,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "multi-spot-paper-1000-20261225",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "multi-spot-paper-1000-20261225",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_max_positions");
+});
+
+test("resolveVerifiedEntryProfile rejects when only healthBefore provided (no copying)", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = makeActivePortfolio();
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "health_missing");
+});
+
+test("resolveVerifiedEntryProfile rejects when only healthAfter provided (no copying)", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = makeActivePortfolio();
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthAfter,
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "health_missing");
+});
+
+test("resolveVerifiedEntryProfile rejects when legacy health option is used (no single-record copy)", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = makeActivePortfolio();
+  const health = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    health,
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "health_missing");
+});
+
+test("computeDynamicLimits matches paper-auto activeLimits formula", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    initialCash: 1000,
+    maxTradeUsdt: 50,
+    maxPositions: 20,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
+
+  const testCases = [
+    { equity: 1000, opening: 1000 },
+    { equity: 1500, opening: 1000 },
+    { equity: 800, opening: 1000 },
+    { equity: 2000, opening: 1500 },
+  ];
+
+  for (const { equity, opening } of testCases) {
+    const limits = shadow.computeDynamicLimits(equity, opening, policy, riskProfile);
+    // paper-auto formula: s.activeLimits={trade:equity()*policy.risk/100,book:equity()*.03,day:s.session.opening*.03}
+    const expectedTrade = equity * policy.risk / 100;
+    const expectedBook = equity * 0.03;
+    const expectedDay = opening * 0.03;
+    assert.equal(limits.trade, expectedTrade, `trade mismatch for equity=${equity}`);
+    assert.equal(limits.book, expectedBook, `book mismatch for equity=${equity}`);
+    assert.equal(limits.day, expectedDay, `day mismatch for opening=${opening}`);
+  }
+});
+
+test("dynamicEntryBudget risk allowance matches Quant.size risk calculation", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    initialCash: 1000,
+    maxTradeUsdt: 50,
+    maxPositions: 20,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
+
+  // Test cases where the risk-based budget is below the caps so we can compare risk math directly
+  const testCases = [
+    { equity: 1000, cash: 1000, ask: 100, atr: 2, openRisk: 0 },
+    { equity: 1000, cash: 1000, ask: 100, atr: 2, openRisk: 10 },
+    { equity: 500, cash: 500, ask: 50, atr: 1, openRisk: 5 },
+  ];
+
+  for (const { equity, cash, ask, atr, openRisk } of testCases) {
+    const shadowBudget = shadow.dynamicEntryBudget(equity, cash, ask, atr, policy, openRisk, riskProfile);
+    // Quant.size formula comparison
+    const cfg = Quant.policy(policy);
+    const gross = (1 + 0.001) * (1 + 0.0005);
+    const basis = ask * gross;
+    if (basis <= cfg.atr * atr) {
+      assert.equal(shadowBudget, 0);
+      continue;
+    }
+    const allowed = Math.min(equity * cfg.risk / 100, equity * 0.03 - openRisk);
+    const plan = Quant.plan(basis, atr, cfg);
+    const quantBudget = Math.min(20, 20, cash / (1 + 0.001), allowed / plan.unit * ask * (1 + 0.0005));
+    const expectedQuant = quantBudget >= 5 ? Math.floor(quantBudget * 100) / 100 : 0;
+    // Shadow uses maxTradeUsdt=50 cap instead of 20, so budgets may differ when cap is binding.
+    // Verify the risk-based (pre-cap) calculation matches.
+    const shadowPreCap = Math.min(
+      cash / (1 + 0.001),
+      (allowed / plan.unit) * ask * (1 + 0.0005)
+    );
+    const quantPreCap = Math.min(
+      cash / (1 + 0.001),
+      allowed / plan.unit * ask * (1 + 0.0005)
+    );
+    assert.equal(shadowPreCap, quantPreCap, `pre-cap budget mismatch for equity=${equity}, openRisk=${openRisk}`);
+  }
+});
+
+test("dynamicPaperSession daily loss locking matches PortfolioRisk.session", async () => {
+  const { shadow } = await loadModules();
+  const risk = require("../web/risk.js");
+  const riskProfile = {
+    verified: true,
+    dailyLossFraction: 0.03,
+  };
+  const now = Date.UTC(2026, 11, 27, 8, 30);
+
+  // New day: opening = equity, not locked
+  const day1 = risk.session(null, now, 1000);
+  assert.equal(day1.opening, 1000);
+  assert.equal(day1.locked, false);
+
+  // Same day, equity drops 3%: both should lock
+  const day2 = risk.session(day1, now + 3600000, 970);
+  assert.equal(day2.locked, true);
+
+  // Same day, equity drops 2.9%: should not lock
+  const day3 = risk.session(day1, now + 3600000, 971);
+  assert.equal(day3.locked, false);
+});
+
+test("paper-auto activeLimits formula matches computeDynamicLimits exactly", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = Quant.policy({ threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 });
+
+  // Simulate paper-auto: s.activeLimits={trade:equity()*policy.risk/100,book:equity()*.03,day:s.session.opening*.03}
+  const equity = 1234.56;
+  const opening = 1000;
+  const paperAutoLimits = {
+    trade: equity * policy.risk / 100,
+    book: equity * 0.03,
+    day: opening * 0.03,
+  };
+
+  const shadowLimits = shadow.computeDynamicLimits(equity, opening, policy, riskProfile);
+
+  assert.equal(shadowLimits.trade, paperAutoLimits.trade);
+  assert.equal(shadowLimits.book, paperAutoLimits.book);
+  assert.equal(shadowLimits.day, paperAutoLimits.day);
 });

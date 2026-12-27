@@ -46,7 +46,8 @@ export const DEFAULT_ENTRY_SHADOW_RUNNER_CONFIG = Object.freeze({
   reportPath: null,
   scanPath: null,
   portfolioSnapshotPath: null,
-  healthPath: null,
+  healthBeforePath: null,
+  healthAfterPath: null,
   policy: null,
   trail: false,
   smoothing: "simple",
@@ -142,7 +143,8 @@ export function resolveEntryRunnerConfig(input = {}) {
   for (const [field, label] of [
     ["scanPath", "scanPath"],
     ["portfolioSnapshotPath", "portfolioSnapshotPath"],
-    ["healthPath", "healthPath"],
+    ["healthBeforePath", "healthBeforePath"],
+    ["healthAfterPath", "healthAfterPath"],
     ["storePath", "storePath"],
   ]) {
     if (cfg[field] !== null && cfg[field] !== undefined) {
@@ -209,10 +211,11 @@ export async function runOneShotEntryShadow(rawConfig = {}, deps = {}) {
   }
   let healthBefore = deps.healthBefore ?? null;
   let healthAfter = deps.healthAfter ?? null;
-  if ((healthBefore === null || healthAfter === null) && config.healthPath) {
-    const health = readLocalJson(config.healthPath, "healthPath");
-    healthBefore = healthBefore ?? health;
-    healthAfter = healthAfter ?? health;
+  if (healthBefore === null && config.healthBeforePath) {
+    healthBefore = readLocalJson(config.healthBeforePath, "healthBeforePath");
+  }
+  if (healthAfter === null && config.healthAfterPath) {
+    healthAfter = readLocalJson(config.healthAfterPath, "healthAfterPath");
   }
 
   const quoteClient = deps.quoteClient ?? createEntryShadowQuoteClient(config, {
