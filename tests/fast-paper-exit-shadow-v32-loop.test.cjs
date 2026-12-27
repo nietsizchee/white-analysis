@@ -48,8 +48,9 @@ function healthFor(snapshot, overrides = {}) {
   return {
     control: {
       halted: false,
-      settings: { mode: "paper", revision: snapshot.revision },
-      revision: snapshot.revision,
+      settings: structuredClone(snapshot.policy ?? { ...Quant.defaults }),
+      revision: 4,
+      epoch: 1,
       ...overrides,
     },
   };
@@ -94,7 +95,7 @@ function makeSnapshot({
   journalOpen = {},
   journalClosed = [],
   orders = [],
-  policy = null,
+  policy = { ...Quant.defaults },
   failure = null,
   scan = null,
 }) {
@@ -178,6 +179,12 @@ test("V32 adapter converts positions array to verified unique dictionary and pre
   assert.equal(adapted.accountId, "fixture-account");
   assert.equal(adapted.experimentId, "v32-shadow-fixture");
   assert.equal(adapted.revision, 7);
+  assert.equal(adapted.portfolioRevision, 7);
+  assert.equal(adapted.controlRevision, 4);
+  assert.equal(adapted.controlEpoch, 11);
+  assert.equal(adapted.health.revision, 4);
+  assert.equal(adapted.health.epoch, 11);
+  assert.deepEqual(adapted.health.settings, snapshot.policy);
   assert.deepEqual(adapted.policy, snapshot.policy);
   assert.equal(Array.isArray(adapted.portfolio.positions), false);
   assert.deepEqual(Object.keys(adapted.portfolio.positions).sort(), ["BTCUSDT", "ETHUSDT"]);
@@ -252,7 +259,7 @@ test("V32 adapter skips ambiguous, duplicate-symbol and duplicate-identity posit
   assert.equal(adapted.portfolio.positions.SOLUSDT.symbol, "SOLUSDT");
 });
 
-test("V32 adapter refuses evaluation on health failure, halted control, revision mismatch, or disabled snapshot", async () => {
+test("V32 adapter refuses evaluation on health failure, halted control, invalid control fields, or disabled snapshot", async () => {
   const { adapter } = await loadModules();
   const snapshot = loadFixtureSnapshot();
   const health = loadFixtureHealth();
@@ -281,11 +288,17 @@ test("V32 adapter refuses evaluation on health failure, halted control, revision
   assert.equal(invalidSettings.shouldEvaluate, false);
   assert.equal(invalidSettings.reason, "control_settings_invalid");
 
-  const mismatch = adapter.adaptV32PaperSnapshot(snapshot, {
-    control: { ...health.control, revision: snapshot.revision + 1 },
+  const missingControlRevision = adapter.adaptV32PaperSnapshot(snapshot, {
+    control: { ...health.control, revision: null },
   });
-  assert.equal(mismatch.shouldEvaluate, false);
-  assert.equal(mismatch.reason, "health_revision_mismatch");
+  assert.equal(missingControlRevision.shouldEvaluate, false);
+  assert.equal(missingControlRevision.reason, "control_revision_invalid");
+
+  const missingEpoch = adapter.adaptV32PaperSnapshot(snapshot, {
+    control: { ...health.control, epoch: undefined },
+  });
+  assert.equal(missingEpoch.shouldEvaluate, false);
+  assert.equal(missingEpoch.reason, "control_epoch_invalid");
 
   const missingRevision = adapter.adaptV32PaperSnapshot({ ...snapshot, revision: null }, health);
   assert.equal(missingRevision.shouldEvaluate, false);
@@ -1027,6 +1040,455 @@ test("rerunning the loop from persisted state never refetches or double-closes a
 
   const lines = fs.readFileSync(jsonlPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(lines.filter(line => line.kind === "shadow_event").length, 1);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("V32 adapter accepts independent portfolio/control revisions (46 and 4) and loop reads healthBefore -> snapshot -> healthAfter", async () => {
+  const { adapter, loop } = await loadModules();
+  const dir = makeTempDir();
+  const policy = { ...Quant.defaults };
+  const snapshot = deepFreeze(makeSnapshot({
+    experimentId: "v32-independent-revisions",
+    revision: 46,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-independent-v32" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-independent-v32")],
+  }));
+  const health = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+
+  const direct = adapter.adaptV32PaperSnapshot(snapshot, {
+    healthBefore: health,
+    healthAfter: health,
+  }, { accountId: "independent-account" });
+  assert.equal(direct.ok, true);
+  assert.equal(direct.shouldEvaluate, true);
+  assert.equal(direct.revision, 46);
+  assert.equal(direct.portfolioRevision, 46);
+  assert.equal(direct.controlRevision, 4);
+  assert.equal(direct.controlEpoch, 9);
+  assert.deepEqual(direct.health.settings, policy);
+  assert.equal(direct.portfolio.revision, 46);
+
+  const viaOptions = adapter.adaptV32PaperSnapshot(snapshot, health, {
+    accountId: "independent-account",
+    healthAfter: health,
+  });
+  assert.equal(viaOptions.shouldEvaluate, true);
+  assert.equal(viaOptions.revision, 46);
+  assert.equal(viaOptions.controlRevision, 4);
+
+  const calls = [];
+  let healthCalls = 0;
+  let exchangeCalls = 0;
+  const exchange = makeExchange(async () => {
+    exchangeCalls += 1;
+    return jsonResponse([{ symbol: "BTCUSDT", bidPrice: "101", askPrice: "101.1", bidQty: "10" }]);
+  }, () => now);
+  const result = await loop.runFastPaperExitShadowLoop(
+    {
+      enabled: true,
+      accountId: "v32-loop-account",
+      storePath: path.join(dir, "independent.sqlite"),
+      maxSamples: 1,
+      maxDurationMs: 60_000,
+      sampleIntervalMs: 10_000,
+    },
+    {
+      snapshotProvider: async () => {
+        calls.push("snapshot");
+        return snapshot;
+      },
+      healthProvider: async () => {
+        healthCalls += 1;
+        calls.push(healthCalls === 1 ? "healthBefore" : "healthAfter");
+        return health;
+      },
+      exchange,
+      now: () => now,
+    }
+  );
+
+  assert.deepEqual(calls, ["healthBefore", "snapshot", "healthAfter"]);
+  assert.equal(result.status, "completed");
+  assert.equal(result.reason, "max_samples_reached");
+  assert.equal(result.sampleCount, 1);
+  assert.equal(result.samples[0].evaluated, true);
+  assert.equal(result.samples[0].status, "ok");
+  assert.equal(result.samples[0].revision, 46);
+  assert.equal(result.samples[0].controlRevision, 4);
+  assert.equal(result.samples[0].controlEpoch, 9);
+  assert.equal(result.samples[0].triggered.length, 0);
+  assert.equal(exchangeCalls, 1);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("V32 adapter and loop reject control changes between healthBefore and healthAfter or missing health", async () => {
+  const { adapter, loop } = await loadModules();
+  const dir = makeTempDir();
+  const policy = { ...Quant.defaults };
+  const snapshot = deepFreeze(makeSnapshot({
+    experimentId: "v32-control-change",
+    revision: 46,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-control-change-v32" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-control-change-v32")],
+  }));
+  const before = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+
+  const cases = [
+    {
+      name: "epoch changed",
+      before,
+      after: { control: { ...before.control, epoch: 10 } },
+      reason: "health_epoch_changed",
+    },
+    {
+      name: "control revision changed",
+      before,
+      after: { control: { ...before.control, revision: 5 } },
+      reason: "health_control_revision_changed",
+    },
+    {
+      name: "control settings changed",
+      before,
+      after: { control: { ...before.control, settings: { ...policy, reward: 3 } } },
+      reason: "health_settings_changed",
+    },
+    {
+      name: "halted after snapshot",
+      before,
+      after: { control: { ...before.control, halted: true } },
+      reason: "control_halted",
+    },
+    {
+      name: "halted before snapshot",
+      before: { control: { ...before.control, halted: true } },
+      after: before,
+      reason: "control_halted",
+    },
+  ];
+
+  for (const item of cases) {
+    const adapted = adapter.adaptV32PaperSnapshot(snapshot, {
+      healthBefore: item.before,
+      healthAfter: item.after,
+    });
+    assert.equal(adapted.shouldEvaluate, false, item.name);
+    assert.equal(adapted.ok, false, item.name);
+    assert.equal(adapted.reason, item.reason, item.name);
+    assert.equal(adapted.portfolio, null, item.name);
+  }
+
+  const missingAfter = adapter.adaptV32PaperSnapshot(snapshot, before, { healthAfter: null });
+  assert.equal(missingAfter.shouldEvaluate, false);
+  assert.equal(missingAfter.reason, "health_missing");
+
+  const missingBefore = adapter.adaptV32PaperSnapshot(snapshot, {
+    healthBefore: null,
+    healthAfter: before,
+  });
+  assert.equal(missingBefore.shouldEvaluate, false);
+  assert.equal(missingBefore.reason, "health_missing");
+
+  const missingFrameAfter = adapter.adaptV32PaperSnapshot(snapshot, { healthBefore: before });
+  assert.equal(missingFrameAfter.shouldEvaluate, false);
+  assert.equal(missingFrameAfter.reason, "health_missing");
+
+  // Loop: mid-read epoch change stops normally and never reaches an exchange.
+  {
+    let healthCalls = 0;
+    let exchangeCalls = 0;
+    const exchange = makeExchange(async () => {
+      exchangeCalls += 1;
+      throw new Error("must not fetch when control changed mid-read");
+    }, () => now);
+    const result = await loop.runFastPaperExitShadowLoop(
+      {
+        enabled: true,
+        accountId: "v32-loop-account",
+        storePath: path.join(dir, "changed.sqlite"),
+        maxSamples: 1,
+        maxDurationMs: 60_000,
+        sampleIntervalMs: 10_000,
+      },
+      {
+        snapshotProvider: async () => snapshot,
+        healthProvider: async () => {
+          healthCalls += 1;
+          return healthCalls === 1
+            ? before
+            : { control: { ...before.control, epoch: 10 } };
+        },
+        exchange,
+        now: () => now,
+      }
+    );
+    assert.equal(healthCalls, 2);
+    assert.equal(result.status, "stopped");
+    assert.equal(result.reason, "health_epoch_changed");
+    assert.equal(result.sampleCount, 1);
+    assert.equal(result.samples[0].evaluated, false);
+    assert.equal(result.triggered.length, 0);
+    assert.equal(exchangeCalls, 0);
+  }
+
+  // Loop: provider frame with missing after-health never evaluates.
+  {
+    let exchangeCalls = 0;
+    const exchange = makeExchange(async () => {
+      exchangeCalls += 1;
+      throw new Error("must not fetch when healthAfter is missing");
+    }, () => now);
+    const result = await loop.runFastPaperExitShadowLoop(
+      {
+        enabled: true,
+        accountId: "v32-loop-account",
+        storePath: path.join(dir, "missing-health.sqlite"),
+        maxSamples: 1,
+        maxDurationMs: 60_000,
+        sampleIntervalMs: 10_000,
+      },
+      {
+        snapshotProvider: async () => ({ snapshot, healthBefore: before, healthAfter: null }),
+        exchange,
+        now: () => now,
+      }
+    );
+    assert.equal(result.status, "stopped");
+    assert.equal(result.reason, "health_missing");
+    assert.equal(result.sampleCount, 1);
+    assert.equal(result.samples[0].evaluated, false);
+    assert.equal(result.triggered.length, 0);
+    assert.equal(exchangeCalls, 0);
+  }
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("V32 adapter rejects snapshot.policy and trusted control settings mismatches", async () => {
+  const { adapter } = await loadModules();
+  const policy = { ...Quant.defaults };
+  const snapshot = deepFreeze(makeSnapshot({
+    experimentId: "v32-policy-mismatch",
+    revision: 46,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-policy-mismatch-v32" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-policy-mismatch-v32")],
+  }));
+  const mismatchedHealth = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy, reward: 3 },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+
+  const mismatch = adapter.adaptV32PaperSnapshot(snapshot, {
+    healthBefore: mismatchedHealth,
+    healthAfter: mismatchedHealth,
+  });
+  assert.equal(mismatch.shouldEvaluate, false);
+  assert.equal(mismatch.status, "health_invalid");
+  assert.equal(mismatch.reason, "policy_mismatch");
+  assert.equal(mismatch.portfolio, null);
+
+  const missingPolicySnapshot = deepFreeze({ ...snapshot, policy: null });
+  const health = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+  const missingPolicy = adapter.adaptV32PaperSnapshot(missingPolicySnapshot, {
+    healthBefore: health,
+    healthAfter: health,
+  });
+  assert.equal(missingPolicy.shouldEvaluate, false);
+  assert.equal(missingPolicy.reason, "policy_mismatch");
+  assert.equal(missingPolicy.portfolio, null);
+});
+
+test("loop stops on regressed portfolio revision while keeping portfolio and control revisions independent", async () => {
+  const { adapter, loop } = await loadModules();
+  const dir = makeTempDir();
+  const policy = { ...Quant.defaults };
+  const first = deepFreeze(makeSnapshot({
+    experimentId: "v32-revision-regress",
+    revision: 46,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-revision-v32" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-revision-v32")],
+  }));
+  const second = deepFreeze({
+    ...structuredClone(first),
+    revision: 45,
+  });
+  const health = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+
+  const direct = adapter.adaptV32PaperSnapshot(second, {
+    healthBefore: health,
+    healthAfter: health,
+  }, { previousRevision: 46 });
+  assert.equal(direct.shouldEvaluate, false);
+  assert.equal(direct.status, "revision_regressed");
+  assert.equal(direct.reason, "portfolio_revision_regressed");
+  assert.equal(direct.revision, 45);
+
+  let current = now;
+  let sampleIndex = 0;
+  let exchangeCalls = 0;
+  const exchange = makeExchange(async () => {
+    exchangeCalls += 1;
+    return jsonResponse([{ symbol: "BTCUSDT", bidPrice: "101", askPrice: "101.1", bidQty: "10" }]);
+  }, () => current);
+  const provider = async () => {
+    const snap = sampleIndex === 0 ? first : second;
+    sampleIndex += 1;
+    return { snapshot: snap, healthBefore: health, healthAfter: health };
+  };
+
+  const result = await loop.runFastPaperExitShadowLoop(
+    {
+      enabled: true,
+      accountId: "v32-loop-account",
+      storePath: path.join(dir, "revision.sqlite"),
+      maxSamples: 2,
+      maxDurationMs: 60_000,
+      sampleIntervalMs: 10_000,
+    },
+    {
+      snapshotProvider: provider,
+      exchange,
+      now: () => current,
+      sleep: async ms => {
+        current += ms;
+      },
+    }
+  );
+
+  assert.equal(result.status, "stopped");
+  assert.equal(result.reason, "portfolio_revision_regressed");
+  assert.equal(result.sampleCount, 2);
+  assert.equal(result.samples[0].evaluated, true);
+  assert.equal(result.samples[0].revision, 46);
+  assert.equal(result.samples[0].controlRevision, 4);
+  assert.equal(result.samples[1].evaluated, false);
+  assert.equal(result.samples[1].status, "revision_regressed");
+  assert.equal(result.samples[1].reason, "portfolio_revision_regressed");
+  assert.equal(result.triggered.length, 0);
+  assert.equal(exchangeCalls, 1);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("loop stops when the experiment identity changes between samples", async () => {
+  const { adapter, loop } = await loadModules();
+  const dir = makeTempDir();
+  const policy = { ...Quant.defaults };
+  const first = deepFreeze(makeSnapshot({
+    experimentId: "v32-experiment-a",
+    revision: 46,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-experiment-a" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-experiment-a")],
+  }));
+  const second = deepFreeze(makeSnapshot({
+    experimentId: "v32-experiment-b",
+    revision: 47,
+    policy,
+    positions: [makePosition("BTCUSDT")],
+    journalOpen: { BTCUSDT: "buy-experiment-b" },
+    orders: [makeBuyOrder("BTCUSDT", "buy-experiment-b")],
+  }));
+  const health = deepFreeze({
+    control: {
+      halted: false,
+      settings: { ...policy },
+      revision: 4,
+      epoch: 9,
+    },
+  });
+
+  const mismatchConfig = adapter.adaptV32PaperSnapshot(first, {
+    healthBefore: health,
+    healthAfter: health,
+  }, { experimentId: "v32-expected-other" });
+  assert.equal(mismatchConfig.shouldEvaluate, false);
+  assert.equal(mismatchConfig.status, "invalid_snapshot");
+  assert.equal(mismatchConfig.reason, "experiment_id_mismatch");
+
+  let current = now;
+  let sampleIndex = 0;
+  let exchangeCalls = 0;
+  const exchange = makeExchange(async () => {
+    exchangeCalls += 1;
+    return jsonResponse([{ symbol: "BTCUSDT", bidPrice: "101", askPrice: "101.1", bidQty: "10" }]);
+  }, () => current);
+  const provider = async () => {
+    const snap = sampleIndex === 0 ? first : second;
+    sampleIndex += 1;
+    return { snapshot: snap, healthBefore: health, healthAfter: health };
+  };
+
+  const result = await loop.runFastPaperExitShadowLoop(
+    {
+      enabled: true,
+      accountId: "v32-loop-account",
+      storePath: path.join(dir, "experiment.sqlite"),
+      maxSamples: 2,
+      maxDurationMs: 60_000,
+      sampleIntervalMs: 10_000,
+    },
+    {
+      snapshotProvider: provider,
+      exchange,
+      now: () => current,
+      sleep: async ms => {
+        current += ms;
+      },
+    }
+  );
+
+  assert.equal(result.status, "stopped");
+  assert.equal(result.reason, "experiment_changed");
+  assert.equal(result.experimentId, "v32-experiment-a");
+  assert.equal(result.sampleCount, 2);
+  assert.equal(result.samples[0].evaluated, true);
+  assert.equal(result.samples[1].evaluated, false);
+  assert.equal(result.samples[1].reason, "experiment_changed");
+  assert.equal(result.triggered.length, 0);
+  assert.equal(exchangeCalls, 1);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

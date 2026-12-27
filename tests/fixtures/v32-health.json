@@ -2,9 +2,13 @@
   "control": {
     "halted": false,
     "settings": {
-      "mode": "paper",
-      "revision": 7
+      "threshold": 70,
+      "risk": 0.5,
+      "atr": 2,
+      "reward": 2,
+      "trail": 1.5
     },
-    "revision": 7
+    "revision": 4,
+    "epoch": 11
   }
 }

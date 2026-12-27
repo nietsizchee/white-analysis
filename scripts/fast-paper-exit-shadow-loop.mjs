@@ -140,55 +140,112 @@ export function createJsonFileSnapshotProvider({ snapshotPath, healthPath = null
     resolvedHealth = path.resolve(healthPath);
   }
   return async function readJsonSnapshot() {
-    const rawSnapshot = JSON.parse(fs.readFileSync(resolvedSnapshot, "utf8"));
     if (resolvedHealth) {
-      const health = JSON.parse(fs.readFileSync(resolvedHealth, "utf8"));
-      return { snapshot: rawSnapshot, health };
+      // Preserve the healthBefore -> snapshot -> healthAfter read ordering even
+      // for local fixture files.
+      const healthBefore = JSON.parse(fs.readFileSync(resolvedHealth, "utf8"));
+      const rawSnapshot = JSON.parse(fs.readFileSync(resolvedSnapshot, "utf8"));
+      const healthAfter = JSON.parse(fs.readFileSync(resolvedHealth, "utf8"));
+      return { snapshot: rawSnapshot, healthBefore, healthAfter };
     }
+    const rawSnapshot = JSON.parse(fs.readFileSync(resolvedSnapshot, "utf8"));
     if (
       rawSnapshot &&
       typeof rawSnapshot === "object" &&
       !Array.isArray(rawSnapshot) &&
-      Object.hasOwn(rawSnapshot, "snapshot") &&
-      Object.hasOwn(rawSnapshot, "health")
+      Object.hasOwn(rawSnapshot, "snapshot")
     ) {
-      return { snapshot: rawSnapshot.snapshot, health: rawSnapshot.health };
+      if (Object.hasOwn(rawSnapshot, "healthBefore") || Object.hasOwn(rawSnapshot, "healthAfter")) {
+        return {
+          snapshot: rawSnapshot.snapshot,
+          healthBefore: rawSnapshot.healthBefore ?? null,
+          healthAfter: rawSnapshot.healthAfter ?? null,
+        };
+      }
+      if (Object.hasOwn(rawSnapshot, "health")) {
+        return { snapshot: rawSnapshot.snapshot, health: rawSnapshot.health };
+      }
+      return { snapshot: rawSnapshot.snapshot, health: null };
     }
     return { snapshot: rawSnapshot, health: null };
   };
 }
 
-async function readSnapshotFromProvider(snapshotProvider, healthProvider) {
-  let raw;
-  if (typeof snapshotProvider === "function") {
-    raw = await snapshotProvider();
-  } else if (snapshotProvider && typeof snapshotProvider.readSnapshot === "function") {
-    raw = await snapshotProvider.readSnapshot();
-  } else {
-    throw new Error("Salt okunur snapshot sağlayıcı gerekli.");
+async function callSnapshotProvider(snapshotProvider) {
+  if (typeof snapshotProvider === "function") return snapshotProvider();
+  if (snapshotProvider && typeof snapshotProvider.readSnapshot === "function") {
+    return snapshotProvider.readSnapshot();
+  }
+  throw new Error("Salt okunur snapshot sağlayıcı gerekli.");
+}
+
+async function callHealthProvider(healthProvider) {
+  if (typeof healthProvider === "function") return healthProvider();
+  if (healthProvider && typeof healthProvider.readHealth === "function") {
+    return healthProvider.readHealth();
+  }
+  throw new Error("Sağlık sağlayıcı geçersiz.");
+}
+
+function snapshotFromRaw(raw) {
+  return raw && typeof raw === "object" && !Array.isArray(raw) && Object.hasOwn(raw, "snapshot")
+    ? raw.snapshot
+    : raw;
+}
+
+export async function readSnapshotWithHealthFrame(snapshotProvider, healthProvider = null) {
+  if (
+    snapshotProvider &&
+    typeof snapshotProvider === "object" &&
+    typeof snapshotProvider.readHealthBefore === "function" &&
+    typeof snapshotProvider.readHealthAfter === "function"
+  ) {
+    const healthBefore = await snapshotProvider.readHealthBefore();
+    const raw = await callSnapshotProvider(snapshotProvider);
+    const healthAfter = await snapshotProvider.readHealthAfter();
+    return { snapshot: snapshotFromRaw(raw), healthBefore, healthAfter };
   }
 
-  let snapshot;
-  let health;
-  if (raw && typeof raw === "object" && Object.hasOwn(raw, "snapshot")) {
-    snapshot = raw.snapshot;
-    health = raw.health;
-    if (!health && raw.control !== undefined) health = { control: raw.control };
-  } else {
-    snapshot = raw;
-    health = null;
+  let resolvedHealthProvider = healthProvider;
+  if (
+    !resolvedHealthProvider &&
+    snapshotProvider &&
+    typeof snapshotProvider === "object" &&
+    typeof snapshotProvider.readHealth === "function"
+  ) {
+    resolvedHealthProvider = snapshotProvider;
   }
 
-  if (healthProvider) {
-    if (typeof healthProvider === "function") {
-      health = await healthProvider();
-    } else if (typeof healthProvider.readHealth === "function") {
-      health = await healthProvider.readHealth();
-    } else {
-      throw new Error("Sağlık sağlayıcı geçersiz.");
+  if (resolvedHealthProvider) {
+    const healthBefore = await callHealthProvider(resolvedHealthProvider);
+    const raw = await callSnapshotProvider(snapshotProvider);
+    const healthAfter = await callHealthProvider(resolvedHealthProvider);
+    return { snapshot: snapshotFromRaw(raw), healthBefore, healthAfter };
+  }
+
+  const raw = await callSnapshotProvider(snapshotProvider);
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && Object.hasOwn(raw, "snapshot")) {
+    if (Object.hasOwn(raw, "healthBefore") || Object.hasOwn(raw, "healthAfter")) {
+      return {
+        snapshot: raw.snapshot,
+        healthBefore: raw.healthBefore ?? null,
+        healthAfter: raw.healthAfter ?? null,
+      };
     }
+    if (Object.hasOwn(raw, "health")) {
+      return {
+        snapshot: raw.snapshot,
+        healthBefore: raw.health ?? null,
+        healthAfter: raw.health ?? null,
+      };
+    }
+    if (raw.control !== undefined) {
+      const health = { control: raw.control };
+      return { snapshot: raw.snapshot, healthBefore: health, healthAfter: health };
+    }
+    return { snapshot: raw.snapshot, healthBefore: null, healthAfter: null };
   }
-  return { snapshot, health };
+  return { snapshot: raw, healthBefore: null, healthAfter: null };
 }
 
 function isStopped(signal, shouldStop) {
@@ -266,7 +323,10 @@ function loopSummary(overrides = {}) {
 /**
  * Run the bounded shadow loop with an injectable read-only snapshot provider.
  * deps.snapshotProvider may be a function or { readSnapshot() } returning either
- * { snapshot, health } or a raw snapshot when deps.healthProvider is supplied.
+ * { snapshot, healthBefore, healthAfter }, { snapshot, health }, or a raw
+ * snapshot when deps.healthProvider is supplied. When deps.healthProvider is
+ * supplied it is called twice around the snapshot read (before -> snapshot ->
+ * after) so a mid-read control change or missing health rejects evaluation.
  */
 export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
   const config = resolveLoopConfig(rawConfig);
@@ -325,6 +385,8 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
   let lastError = null;
   let consecutiveUnavailable = 0;
   let report = null;
+  let lastPortfolioRevision = null;
+  let expectedExperimentId = null;
 
   try {
     while (samples.length < config.maxSamples) {
@@ -343,7 +405,7 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
       const sampleAt = clock();
       let raw;
       try {
-        raw = await readSnapshotFromProvider(snapshotProvider, healthProvider);
+        raw = await readSnapshotWithHealthFrame(snapshotProvider, healthProvider);
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
         samples.push({
@@ -365,10 +427,11 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
         break;
       }
 
-      const adapted = adaptV32PaperSnapshot(raw?.snapshot, raw?.health, {
+      const adapted = adaptV32PaperSnapshot(raw?.snapshot, raw?.healthBefore, {
         accountId,
+        healthAfter: raw?.healthAfter,
+        ...(lastPortfolioRevision !== null ? { previousRevision: lastPortfolioRevision } : {}),
         ...(config.experimentId ? { experimentId: config.experimentId } : {}),
-        ...(config.policy !== null && config.policy !== undefined ? { policy: config.policy } : {}),
       });
 
       if (!adapted.shouldEvaluate) {
@@ -378,6 +441,9 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
           evaluated: false,
           status: adapted.status,
           reason: adapted.reason,
+          revision: adapted.revision ?? null,
+          controlRevision: adapted.controlRevision ?? null,
+          controlEpoch: adapted.controlEpoch ?? null,
           positionsSkipped: adapted.positionsSkipped ?? [],
         });
         status = "stopped";
@@ -385,8 +451,24 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
         break;
       }
 
-      accountId = adapted.accountId;
-      experimentId = adapted.experimentId;
+      if (expectedExperimentId === null) {
+        expectedExperimentId = adapted.experimentId;
+      } else if (adapted.experimentId !== expectedExperimentId) {
+        samples.push({
+          index: sampleIndex,
+          at: sampleAt,
+          evaluated: false,
+          status: "stopped",
+          reason: "experiment_changed",
+          experimentId: adapted.experimentId,
+          revision: adapted.revision,
+          controlRevision: adapted.controlRevision,
+          controlEpoch: adapted.controlEpoch,
+        });
+        status = "stopped";
+        reason = "experiment_changed";
+        break;
+      }
 
       if (isStopped(signal, shouldStop)) {
         status = "stopped";
@@ -394,7 +476,11 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
         break;
       }
 
-      const policy = config.policy ?? adapted.policy;
+      accountId = adapted.accountId;
+      experimentId = adapted.experimentId;
+      lastPortfolioRevision = adapted.revision;
+
+      const policy = adapted.policy;
       const result = await runPersistentFastPaperExitShadow(adapted.portfolio, store, {
         accountId: adapted.accountId,
         experimentId: adapted.experimentId,
@@ -422,9 +508,13 @@ export async function runFastPaperExitShadowLoop(rawConfig = {}, deps = {}) {
         triggered: result.triggered ?? [],
         skipped: result.skipped ?? [],
         error: result.error ?? null,
+        revision: adapted.revision,
+        controlRevision: adapted.controlRevision ?? adapted.health?.revision ?? null,
+        controlEpoch: adapted.controlEpoch ?? adapted.health?.epoch ?? null,
         health: {
           halted: adapted.health?.halted ?? null,
           revision: adapted.health?.revision ?? null,
+          epoch: adapted.health?.epoch ?? null,
         },
         positionsSkipped: adapted.positionsSkipped ?? [],
         ignoredSnapshotPriceFields: adapted.ignoredSnapshotPriceFields ?? [],

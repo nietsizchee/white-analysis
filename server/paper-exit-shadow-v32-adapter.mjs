@@ -1,4 +1,4 @@
-// Read-only adapter for a V32 paper snapshot + separate health payload.
+// Read-only adapter for a V32 paper snapshot + health frames.
 //
 // This module ONLY converts data in memory for the fast paper-exit shadow
 // engine. It never writes to snapshots, never calls an exchange, never places
@@ -8,6 +8,12 @@
 // verified unique symbol-keyed dictionary. Ambiguous/duplicate identities are
 // skipped instead of fabricated. Stale screen prices from the snapshot are
 // explicitly ignored; live quotes must come from the public bookTicker stream.
+//
+// Portfolio and control are independent D1 rows, so their revisions are
+// validated on separate axes. They must never be forced to be numerically
+// equal. Control reads taken before and after the snapshot must prove that
+// epoch/revision/settings/halted did not change mid-read, and snapshot.policy
+// must match the verified control settings.
 
 import {
   DEFAULT_ACCOUNT_ID,
@@ -43,9 +49,28 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function isNonNegativeSafeInteger(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 function cloneJson(value) {
   if (value === undefined) return undefined;
   return structuredClone(value);
+}
+
+function jsonEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((value, index) => jsonEqual(value, b[index]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every(key => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
+  }
+  return false;
 }
 
 function baseResult(overrides = {}) {
@@ -57,6 +82,9 @@ function baseResult(overrides = {}) {
     accountId: null,
     experimentId: null,
     revision: null,
+    portfolioRevision: null,
+    controlRevision: null,
+    controlEpoch: null,
     policy: null,
     portfolio: null,
     positionsSkipped: [],
@@ -148,74 +176,188 @@ function normalizePosition(rawPosition, index) {
   return { normalized, ignoredFields, index };
 }
 
-/**
- * Convert a V32 paper snapshot + health output into the verified portfolio
- * shape consumed by runPersistentFastPaperExitShadow / evaluateFastPaperExitShadow.
- */
-export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
-  const requestedAccountId = options?.accountId ?? null;
-  const accountId = requestedAccountId ?? snapshot?.accountId ?? DEFAULT_ACCOUNT_ID;
+function resolveHealthInputs(healthArg, options) {
+  const hasOptionBefore = Object.hasOwn(options, "healthBefore");
+  const hasOptionAfter = Object.hasOwn(options, "healthAfter");
+  if (
+    isPlainObject(healthArg) &&
+    (Object.hasOwn(healthArg, "healthBefore") || Object.hasOwn(healthArg, "healthAfter"))
+  ) {
+    return {
+      before: healthArg.healthBefore ?? null,
+      after: healthArg.healthAfter ?? null,
+    };
+  }
+  let before;
+  if (hasOptionBefore) before = options.healthBefore;
+  else before = healthArg;
+  let after;
+  if (hasOptionAfter) after = options.healthAfter;
+  else after = before;
+  return { before: before ?? null, after: after ?? null };
+}
 
+function validateControlHealth(health) {
   if (!isPlainObject(health) || !isPlainObject(health.control)) {
-    return failed("health_invalid", "health_missing", {
-      accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
-    });
+    return { ok: false, status: "health_invalid", reason: "health_missing" };
   }
   const control = health.control;
   if (control.halted === true) {
-    return failed("halted", "control_halted", {
-      accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
-      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
-      health: { halted: true, revision: Number.isSafeInteger(control.revision) ? control.revision : null },
-    });
+    return { ok: false, status: "halted", reason: "control_halted" };
   }
   if (control.halted !== false) {
-    return failed("health_invalid", "control_halted_invalid", {
-      accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
-    });
+    return { ok: false, status: "health_invalid", reason: "control_halted_invalid" };
   }
   if (!isPlainObject(control.settings)) {
-    return failed("health_invalid", "control_settings_invalid", {
+    return { ok: false, status: "health_invalid", reason: "control_settings_invalid" };
+  }
+  if (!isNonNegativeSafeInteger(control.revision)) {
+    return { ok: false, status: "health_invalid", reason: "control_revision_invalid" };
+  }
+  if (!isNonNegativeSafeInteger(control.epoch)) {
+    return { ok: false, status: "health_invalid", reason: "control_epoch_invalid" };
+  }
+  return { ok: true, control };
+}
+
+function controlSummary(control) {
+  return {
+    halted: false,
+    revision: control.revision,
+    epoch: control.epoch,
+    settings: cloneJson(control.settings),
+  };
+}
+
+/**
+ * Convert a V32 paper snapshot + health frames into the verified portfolio
+ * shape consumed by runPersistentFastPaperExitShadow / evaluateFastPaperExitShadow.
+ *
+ * healthArg may be a health payload (treated as both healthBefore and
+ * healthAfter for direct single-read use), a { healthBefore, healthAfter }
+ * frame, or omitted when healthBefore/healthAfter are supplied via options.
+ */
+export function adaptV32PaperSnapshot(snapshot, healthArg, options = {}) {
+  let safeOptions = isPlainObject(options) ? options : {};
+  if (
+    isPlainObject(options) &&
+    isPlainObject(options.control) &&
+    !Object.hasOwn(options, "healthAfter") &&
+    !Object.hasOwn(options, "healthBefore")
+  ) {
+    // Convenience form: adaptV32PaperSnapshot(snapshot, healthBefore, healthAfter).
+    safeOptions = { healthAfter: options };
+  }
+  const requestedAccountId = safeOptions.accountId ?? null;
+  const accountId = requestedAccountId ?? snapshot?.accountId ?? DEFAULT_ACCOUNT_ID;
+  const defaultExperimentId =
+    safeOptions.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID;
+  const healthInputs = resolveHealthInputs(healthArg, safeOptions);
+
+  const beforeValidation = validateControlHealth(healthInputs.before);
+  if (!beforeValidation.ok) {
+    return failed(beforeValidation.status, beforeValidation.reason, {
       accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
+      experimentId: defaultExperimentId,
+      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      portfolioRevision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
     });
   }
-  if (!Number.isSafeInteger(control.revision)) {
-    return failed("health_invalid", "control_revision_invalid", {
+  const beforeControl = beforeValidation.control;
+
+  const afterValidation = validateControlHealth(healthInputs.after);
+  if (!afterValidation.ok) {
+    return failed(afterValidation.status, afterValidation.reason, {
       accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
+      experimentId: defaultExperimentId,
+      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      portfolioRevision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      controlRevision: beforeControl.revision,
+      controlEpoch: beforeControl.epoch,
+      health: controlSummary(beforeControl),
+    });
+  }
+  const afterControl = afterValidation.control;
+
+  // The two control reads must be identical on the fields that authorize
+  // evaluation. Revisions from the control table and portfolio table are
+  // deliberately checked independently below.
+  if (beforeControl.epoch !== afterControl.epoch) {
+    return failed("health_invalid", "health_epoch_changed", {
+      accountId,
+      experimentId: defaultExperimentId,
+      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      portfolioRevision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
+    });
+  }
+  if (beforeControl.revision !== afterControl.revision) {
+    return failed("health_invalid", "health_control_revision_changed", {
+      accountId,
+      experimentId: defaultExperimentId,
+      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      portfolioRevision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
+    });
+  }
+  if (!jsonEqual(beforeControl.settings, afterControl.settings)) {
+    return failed("health_invalid", "health_settings_changed", {
+      accountId,
+      experimentId: defaultExperimentId,
+      revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      portfolioRevision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
 
   if (!isPlainObject(snapshot)) {
     return failed("invalid_snapshot", "snapshot_invalid", {
       accountId,
-      experimentId: options?.experimentId ?? DEFAULT_EXPERIMENT_ID,
-      health: { halted: false, revision: control.revision, settings: cloneJson(control.settings) },
+      experimentId: defaultExperimentId,
+      health: controlSummary(afterControl),
     });
   }
-  if (!Number.isSafeInteger(snapshot.revision)) {
+  if (!isNonNegativeSafeInteger(snapshot.revision)) {
     return failed("health_invalid", "snapshot_revision_invalid", {
       accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
+      experimentId: defaultExperimentId,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
-  if (control.revision !== snapshot.revision) {
-    return failed("health_invalid", "health_revision_mismatch", {
+  const portfolioRevision = snapshot.revision;
+
+  if (
+    Number.isSafeInteger(safeOptions.previousRevision) &&
+    portfolioRevision < safeOptions.previousRevision
+  ) {
+    return failed("revision_regressed", "portfolio_revision_regressed", {
       accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
-      revision: snapshot.revision,
+      experimentId: defaultExperimentId,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
+
   if (snapshot.enabled !== true) {
     return failed("disabled", "snapshot_disabled", {
       accountId,
-      experimentId: options?.experimentId ?? snapshot?.experiment?.id ?? DEFAULT_EXPERIMENT_ID,
-      revision: snapshot.revision,
-      health: { halted: false, revision: control.revision, settings: cloneJson(control.settings) },
+      experimentId: defaultExperimentId,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
   if (
@@ -225,15 +367,42 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
   ) {
     return failed("invalid_snapshot", "experiment_id_invalid", {
       accountId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
     });
   }
   const snapshotExperimentId = snapshot.experiment.id.trim();
-  const experimentId = options?.experimentId ?? snapshotExperimentId;
-  if (typeof experimentId !== "string" || !experimentId.trim()) {
-    return failed("invalid_snapshot", "experiment_id_invalid", {
+  if (
+    safeOptions.experimentId !== undefined &&
+    safeOptions.experimentId !== null &&
+    (typeof safeOptions.experimentId !== "string" ||
+      safeOptions.experimentId.trim() !== snapshotExperimentId)
+  ) {
+    return failed("invalid_snapshot", "experiment_id_mismatch", {
       accountId,
-      revision: snapshot.revision,
+      experimentId: snapshotExperimentId,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+    });
+  }
+  const experimentId = snapshotExperimentId;
+
+  // Snapshot policy and verified control settings are an independent
+  // consistency proof; neither can override the other.
+  const policy = cloneJson(snapshot.policy);
+  if (!isPlainObject(policy) || !jsonEqual(policy, afterControl.settings)) {
+    return failed("health_invalid", "policy_mismatch", {
+      accountId,
+      experimentId,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
 
@@ -241,21 +410,33 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
     return failed("invalid_snapshot", "positions_invalid", {
       accountId,
       experimentId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
   if (snapshot.orders !== undefined && !Array.isArray(snapshot.orders)) {
     return failed("invalid_snapshot", "orders_invalid", {
       accountId,
       experimentId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
   if (snapshot.journal !== undefined && !isPlainObject(snapshot.journal)) {
     return failed("invalid_snapshot", "journal_invalid", {
       accountId,
       experimentId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
   const rawJournal = snapshot.journal ?? {};
@@ -263,14 +444,22 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
     return failed("invalid_snapshot", "journal_open_invalid", {
       accountId,
       experimentId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
   if (rawJournal.closed !== undefined && !Array.isArray(rawJournal.closed)) {
     return failed("invalid_snapshot", "journal_closed_invalid", {
       accountId,
       experimentId,
-      revision: snapshot.revision,
+      revision: portfolioRevision,
+      portfolioRevision,
+      controlRevision: afterControl.revision,
+      controlEpoch: afterControl.epoch,
+      health: controlSummary(afterControl),
     });
   }
 
@@ -330,12 +519,6 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
   journalSkipped.push(...openSkipped);
   const normalizedClosed = Array.isArray(rawJournal.closed) ? cloneJson(rawJournal.closed) : [];
   const normalizedOrders = Array.isArray(snapshot.orders) ? cloneJson(snapshot.orders) : [];
-  const policy =
-    snapshot.policy !== undefined && snapshot.policy !== null
-      ? cloneJson(snapshot.policy)
-      : options?.policy !== undefined
-        ? cloneJson(options.policy)
-        : null;
 
   // Clone metadata/extra fields but strip stale top-level screen price maps.
   const normalizedPortfolio = cloneJson(snapshot);
@@ -343,11 +526,11 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
     delete normalizedPortfolio[field];
   }
   normalizedPortfolio.experiment = cloneJson(snapshot.experiment);
-  normalizedPortfolio.revision = snapshot.revision;
+  normalizedPortfolio.revision = portfolioRevision;
   normalizedPortfolio.enabled = true;
   normalizedPortfolio.checked = snapshot.checked ?? null;
   normalizedPortfolio.lastSuccess = snapshot.lastSuccess ?? null;
-  normalizedPortfolio.policy = policy;
+  normalizedPortfolio.policy = cloneJson(policy);
   normalizedPortfolio.orders = normalizedOrders;
   normalizedPortfolio.journal = {
     ...(isPlainObject(rawJournal) ? cloneJson(rawJournal) : {}),
@@ -403,16 +586,15 @@ export function adaptV32PaperSnapshot(snapshot, health, options = {}) {
     reason: null,
     accountId,
     experimentId,
-    revision: snapshot.revision,
+    revision: portfolioRevision,
+    portfolioRevision,
+    controlRevision: afterControl.revision,
+    controlEpoch: afterControl.epoch,
     policy,
     portfolio: normalizedPortfolio,
     positionsSkipped,
     journalSkipped,
     ignoredSnapshotPriceFields,
-    health: {
-      halted: false,
-      revision: control.revision,
-      settings: cloneJson(control.settings),
-    },
+    health: controlSummary(afterControl),
   });
 }
