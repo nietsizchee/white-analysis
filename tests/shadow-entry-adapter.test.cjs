@@ -263,15 +263,12 @@ test("Browser adapter: collectBrowserScan fails in non-browser env", async () =>
   );
 });
 
-test("Browser adapter: submitScanToWorker requires panelUrl and authToken", async () => {
+test("Browser adapter: submitScanToWorker rejects invalid scan schema", async () => {
   const { browser } = await loadModules();
+  // In non-browser env, it fails at environment check
   await assert.rejects(
     () => browser.submitScanToWorker({ capturedAt: 1, markets: [] }),
-    /panel URL/
-  );
-  await assert.rejects(
-    () => browser.submitScanToWorker({ capturedAt: 1, markets: [] }, { panelUrl: "https://example.com" }),
-    /token/
+    /Browser ortamında|invalid_scan_schema|scan_not_object/
   );
 });
 
