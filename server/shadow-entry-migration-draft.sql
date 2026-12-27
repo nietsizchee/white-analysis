@@ -19,6 +19,25 @@
 -- ============================================================================
 
 -- ---------------------------------------------------------------------------
+-- Shadow entry runtime state (atomic CAS persistence — single row per scope)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS shadow_entry_runtime (
+  account_id TEXT NOT NULL,
+  experiment_id TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  last_5m_boundary INTEGER NOT NULL,
+  last_scan_hash TEXT NOT NULL,
+  state_json TEXT NOT NULL,
+  report_json TEXT,
+  updated_at INTEGER NOT NULL,
+  ttl_expires_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, experiment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shadow_entry_runtime_ttl
+  ON shadow_entry_runtime (ttl_expires_at);
+
+-- ---------------------------------------------------------------------------
 -- Shadow entry experiment state (per account + experiment scope)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS shadow_entry_state (
