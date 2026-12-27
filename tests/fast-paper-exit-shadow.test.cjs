@@ -972,6 +972,7 @@ test("connection loss, HTTP 429/451, invalid JSON, timeout, and hourly scan fail
     const slow = await shadow.runPersistentFastPaperExitShadow(portfolio, db, {
       now: () => slowNow,
       maxQuoteAgeMs: 60_000,
+      leaseMs: 120_000,
       policy,
       exchange: makeExchange(async () => {
         slowNow = now + 135_000;
@@ -1316,6 +1317,188 @@ test("commitRunBatch checks lease ownership atomically and expired owners cannot
       db.db.prepare("SELECT owner_run_id FROM shadow_leases WHERE lock_key = ?").get(lockKey).owner_run_id,
       newRunId
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("commitRunBatch rejects the same owner at and after lease expiry without writing tables or JSONL", async () => {
+  const { store: storeMod } = await loadModules();
+  for (const leaseAt of [100010, 100011]) {
+    const dir = makeTempDir();
+    const jsonlPath = path.join(dir, "shadow.jsonl");
+    const db = storeMod.openShadowStore(path.join(dir, "shadow.sqlite"), { jsonlPath });
+    try {
+      const lease = db.acquireLease("a:e", "r", 100000, 10);
+      assert.equal(lease.acquired, true);
+      assert.equal(lease.expiresAt, 100010);
+
+      const rejected = db.commitRunBatch({
+        ...makeCommitBatchFixture({
+          accountId: "a",
+          experimentId: "e",
+          runId: "r",
+          eventId: `shadow-full-expired-${leaseAt}`,
+          startedAt: 100000,
+          finishedAt: leaseAt,
+        }),
+        leaseAt,
+        leaseToken: lease.leaseToken,
+      });
+      assert.equal(rejected.committed, false, `leaseAt=${leaseAt}`);
+      assert.equal(rejected.leaseLost, true, `leaseAt=${leaseAt}`);
+      assert.equal(rejected.leaseLostReason, "lease_expired", `leaseAt=${leaseAt}`);
+      assert.deepEqual(rejected.insertedEvents, [], `leaseAt=${leaseAt}`);
+      assert.deepEqual(rejected.insertedHourlyExits, [], `leaseAt=${leaseAt}`);
+      assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS, `leaseAt=${leaseAt}`);
+      assert.equal(fs.existsSync(jsonlPath), false, `leaseAt=${leaseAt} JSONL must not be written`);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // One millisecond before expiry is still valid; the boundary is <= leaseAt.
+  const dir = makeTempDir();
+  const db = storeMod.openShadowStore(path.join(dir, "shadow.sqlite"));
+  try {
+    const lease = db.acquireLease("a:e", "r", 100000, 10);
+    const accepted = db.commitRunBatch({
+      ...makeCommitBatchFixture({
+        accountId: "a",
+        experimentId: "e",
+        runId: "r",
+        eventId: "shadow-full-before-expiry",
+        startedAt: 100000,
+        finishedAt: 100009,
+      }),
+      leaseAt: 100009,
+      leaseToken: lease.leaseToken,
+    });
+    assert.equal(accepted.committed, true);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("same runId reacquisition creates a distinct lease generation that the old runner cannot write or release", async () => {
+  const { store: storeMod } = await loadModules();
+  const dir = makeTempDir();
+  const jsonlPath = path.join(dir, "shadow.jsonl");
+  const db = storeMod.openShadowStore(path.join(dir, "shadow.sqlite"), { jsonlPath });
+  try {
+    const lockKey = "a:e";
+    const runId = "reused-run";
+    const oldLease = db.acquireLease(lockKey, runId, 100000, 10);
+    assert.equal(oldLease.acquired, true);
+    const newLease = db.acquireLease(lockKey, runId, 100005, 30_000);
+    assert.equal(newLease.acquired, true);
+    assert.notEqual(newLease.leaseToken, oldLease.leaseToken);
+    assert.ok(newLease.leaseGeneration > oldLease.leaseGeneration);
+
+    const stale = db.commitRunBatch({
+      ...makeCommitBatchFixture({
+        accountId: "a",
+        experimentId: "e",
+        runId,
+        eventId: "shadow-full-stale-generation",
+        startedAt: 100000,
+        finishedAt: 100006,
+      }),
+      leaseAt: 100006,
+      leaseToken: oldLease.leaseToken,
+    });
+    assert.equal(stale.committed, false);
+    assert.equal(stale.leaseLost, true);
+    assert.equal(stale.leaseLostReason, "lease_generation_mismatch");
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+    assert.equal(fs.existsSync(jsonlPath), false);
+
+    // The old runner must not delete the newly acquired generation either.
+    assert.equal(db.releaseLease(lockKey, runId, oldLease.leaseToken), false);
+    const leaseRow = db.db
+      .prepare("SELECT owner_run_id, lease_generation, lease_token FROM shadow_leases WHERE lock_key = ?")
+      .get(lockKey);
+    assert.equal(leaseRow.owner_run_id, runId);
+    assert.equal(leaseRow.lease_generation, newLease.leaseGeneration);
+    assert.equal(leaseRow.lease_token, newLease.leaseToken);
+
+    const current = db.commitRunBatch({
+      ...makeCommitBatchFixture({
+        accountId: "a",
+        experimentId: "e",
+        runId,
+        eventId: "shadow-full-current-generation",
+        startedAt: 100005,
+        finishedAt: 100007,
+      }),
+      leaseAt: 100007,
+      leaseToken: newLease.leaseToken,
+    });
+    assert.equal(current.committed, true);
+    assert.equal(current.leaseLost, false);
+    assert.equal(current.insertedEvents.length, 1);
+    assert.equal(db.releaseLease(lockKey, runId, newLease.leaseToken), true);
+    assert.equal(
+      db.db.prepare("SELECT COUNT(*) AS c FROM shadow_leases WHERE lock_key = ?").get(lockKey).c,
+      0
+    );
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runPersistentFastPaperExitShadow cannot commit or release after the same runId acquires a new lease generation", async () => {
+  const { shadow, store: storeMod } = await loadModules();
+  const db = storeMod.openShadowStore(":memory:");
+  try {
+    const accountId = "multi-spot-paper";
+    const experimentId = "fast-exit-shadow-v1";
+    const lockKey = `${accountId}:${experimentId}`;
+    const runId = "reused-runner-run";
+    const portfolio = deepFreeze(withJournal({
+      cash: 80,
+      positions: { BTCUSDT: { amount: 0.2, basis: 100, atr: 1 } },
+    }, { BTCUSDT: "buy-race-reused-runner" }));
+
+    let current = now;
+    let reacquired = false;
+    let newLease = null;
+    const staleExchange = makeExchange(async () => {
+      if (!reacquired) {
+        reacquired = true;
+        current = now + 1000;
+        newLease = db.acquireLease(lockKey, runId, current, 30_000);
+        assert.equal(newLease.acquired, true);
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => [{ symbol: "BTCUSDT", bidPrice: "97", askPrice: "97.1", bidQty: "10" }],
+      };
+    }, () => current);
+
+    const stale = await shadow.runPersistentFastPaperExitShadow(portfolio, db, {
+      now: () => current,
+      leaseMs: 1000,
+      runId,
+      exchange: staleExchange,
+    });
+    assert.equal(stale.status, "lease_lost");
+    assert.equal(stale.reason, "lease_generation_mismatch");
+    assert.equal(stale.persisted.committed, false);
+    assert.equal(stale.persisted.leaseLost, true);
+    assert.deepEqual(shadowTableCounts(db), ZERO_SHADOW_COUNTS);
+
+    const leaseRow = db.db
+      .prepare("SELECT owner_run_id, lease_generation, lease_token FROM shadow_leases WHERE lock_key = ?")
+      .get(lockKey);
+    assert.equal(leaseRow.owner_run_id, runId);
+    assert.equal(leaseRow.lease_generation, newLease.leaseGeneration);
+    assert.equal(leaseRow.lease_token, newLease.leaseToken);
   } finally {
     db.close();
   }

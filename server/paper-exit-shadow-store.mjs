@@ -6,6 +6,7 @@
 // white_testnet, and white_testnet_auto. All records represent paper shadow
 // simulations — NEVER real exchange executions.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -42,7 +43,10 @@ CREATE TABLE IF NOT EXISTS shadow_leases (
   lock_key TEXT PRIMARY KEY NOT NULL,
   owner_run_id TEXT NOT NULL,
   acquired_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  lease_generation INTEGER NOT NULL DEFAULT 0,
+  lease_token TEXT NOT NULL DEFAULT '',
+  prior_owner_run_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS shadow_runs (
@@ -252,6 +256,20 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
   }
   db.exec(SCHEMA_SQL);
 
+  // Migrate stores created before lease generations/tokens were introduced.
+  const leaseColumns = new Set(
+    db.prepare("PRAGMA table_info(shadow_leases)").all().map(column => column.name)
+  );
+  if (!leaseColumns.has("lease_generation")) {
+    db.exec("ALTER TABLE shadow_leases ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0;");
+  }
+  if (!leaseColumns.has("lease_token")) {
+    db.exec("ALTER TABLE shadow_leases ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';");
+  }
+  if (!leaseColumns.has("prior_owner_run_id")) {
+    db.exec("ALTER TABLE shadow_leases ADD COLUMN prior_owner_run_id TEXT;");
+  }
+
   const jsonlSeen = resolvedJsonl ? readJsonlIds(resolvedJsonl) : null;
 
   function withTransaction(fn) {
@@ -289,7 +307,10 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
   function acquireLease(lockKey, ownerRunId, now, leaseMs = 30_000) {
     return withTransaction(() => {
       const row = db
-        .prepare("SELECT owner_run_id, acquired_at, expires_at FROM shadow_leases WHERE lock_key = ?")
+        .prepare(
+          `SELECT owner_run_id, acquired_at, expires_at, lease_generation, lease_token
+           FROM shadow_leases WHERE lock_key = ?`
+        )
         .get(lockKey);
       if (row && row.expires_at > now && row.owner_run_id !== ownerRunId) {
         return {
@@ -300,20 +321,68 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
         };
       }
       const expiresAt = now + leaseMs;
+      const leaseGeneration = (row?.lease_generation ?? 0) + 1;
+      const leaseToken = crypto.randomBytes(16).toString("hex");
       db.prepare(
-        `INSERT INTO shadow_leases (lock_key, owner_run_id, acquired_at, expires_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO shadow_leases (
+           lock_key, owner_run_id, acquired_at, expires_at,
+           lease_generation, lease_token, prior_owner_run_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(lock_key) DO UPDATE SET
            owner_run_id = excluded.owner_run_id,
            acquired_at = excluded.acquired_at,
-           expires_at = excluded.expires_at`
-      ).run(lockKey, ownerRunId, now, expiresAt);
-      return { acquired: true, ownerRunId, acquiredAt: now, expiresAt };
+           expires_at = excluded.expires_at,
+           lease_generation = excluded.lease_generation,
+           lease_token = excluded.lease_token,
+           prior_owner_run_id = excluded.prior_owner_run_id`
+      ).run(
+        lockKey,
+        ownerRunId,
+        now,
+        expiresAt,
+        leaseGeneration,
+        leaseToken,
+        row?.owner_run_id ?? null
+      );
+      return {
+        acquired: true,
+        ownerRunId,
+        acquiredAt: now,
+        expiresAt,
+        leaseGeneration,
+        leaseToken,
+      };
     });
   }
 
-  function releaseLease(lockKey, ownerRunId) {
+  function releaseLease(lockKey, ownerRunId, explicitLeaseToken = null) {
     return withTransaction(() => {
+      const leaseToken = explicitLeaseToken ?? null;
+      if (leaseToken !== null) {
+        if (typeof leaseToken !== "string" || !leaseToken) return false;
+        const info = db
+          .prepare(
+            `DELETE FROM shadow_leases
+             WHERE lock_key = ? AND owner_run_id = ? AND lease_token = ?`
+          )
+          .run(lockKey, ownerRunId, leaseToken);
+        return info.changes > 0;
+      }
+      // Legacy two-argument callers cannot prove ownership across a same-runId
+      // reacquisition, so require a token whenever the prior owner is identical.
+      const row = db
+        .prepare(
+          `SELECT owner_run_id, prior_owner_run_id
+           FROM shadow_leases WHERE lock_key = ?`
+        )
+        .get(lockKey);
+      if (
+        !row ||
+        row.owner_run_id !== ownerRunId ||
+        row.prior_owner_run_id === ownerRunId
+      ) {
+        return false;
+      }
       const info = db
         .prepare("DELETE FROM shadow_leases WHERE lock_key = ? AND owner_run_id = ?")
         .run(lockKey, ownerRunId);
@@ -456,6 +525,8 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
     leaseKey: explicitLeaseKey = null,
     leaseOwnerRunId: explicitLeaseOwner = null,
     leaseAt: explicitLeaseAt = null,
+    leaseToken: explicitLeaseToken = null,
+    leaseGeneration: explicitLeaseGeneration = null,
   }) {
     if (
       !run ||
@@ -478,6 +549,12 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
     if (!Number.isSafeInteger(leaseAt)) {
       throw new Error("commitRunBatch için güvenli tam sayı lease zamanı gerekli.");
     }
+    if (explicitLeaseToken !== null && (typeof explicitLeaseToken !== "string" || !explicitLeaseToken)) {
+      throw new Error("commitRunBatch için geçerli leaseToken gerekli.");
+    }
+    if (explicitLeaseGeneration !== null && (!Number.isSafeInteger(explicitLeaseGeneration) || explicitLeaseGeneration <= 0)) {
+      throw new Error("commitRunBatch için geçerli leaseGeneration gerekli.");
+    }
 
     const insertedEvents = [];
     const duplicateEvents = [];
@@ -488,7 +565,11 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
       // Ownership is checked in the same IMMEDIATE transaction as every write.
       // An expired owner, or an old owner racing with a new owner, writes nothing.
       const leaseRow = db
-        .prepare("SELECT owner_run_id, expires_at FROM shadow_leases WHERE lock_key = ?")
+        .prepare(
+          `SELECT owner_run_id, acquired_at, expires_at,
+                  lease_generation, lease_token, prior_owner_run_id
+           FROM shadow_leases WHERE lock_key = ?`
+        )
         .get(leaseKey);
       if (!leaseRow) {
         leaseLostReason = "lease_missing";
@@ -499,6 +580,29 @@ export function openShadowStore(storePath = ":memory:", { jsonlPath = null } = {
           ? "lease_expired_reclaimed"
           : "lease_owner_mismatch";
         return;
+      }
+      if (leaseRow.expires_at <= leaseAt) {
+        leaseLostReason = "lease_expired";
+        return;
+      }
+      if (explicitLeaseToken !== null && leaseRow.lease_token !== explicitLeaseToken) {
+        leaseLostReason = "lease_generation_mismatch";
+        return;
+      }
+      if (explicitLeaseGeneration !== null && leaseRow.lease_generation !== explicitLeaseGeneration) {
+        leaseLostReason = "lease_generation_mismatch";
+        return;
+      }
+      if (explicitLeaseToken === null && explicitLeaseGeneration === null) {
+        // Exact-ownership fallback for legacy callers without a token: reject
+        // same-runId generations and require acquisition to match run start.
+        if (
+          leaseRow.prior_owner_run_id === leaseOwnerRunId ||
+          leaseRow.acquired_at !== run.startedAt
+        ) {
+          leaseLostReason = "lease_generation_mismatch";
+          return;
+        }
       }
 
       db.prepare(

@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS shadow_leases (
   lock_key TEXT PRIMARY KEY NOT NULL,
   owner_run_id TEXT NOT NULL,
   acquired_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  lease_generation INTEGER NOT NULL DEFAULT 0,
+  lease_token TEXT NOT NULL DEFAULT '',
+  prior_owner_run_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS shadow_runs (

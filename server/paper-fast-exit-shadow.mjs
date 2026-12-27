@@ -1471,6 +1471,8 @@ export async function runPersistentFastPaperExitShadow(portfolio, store, options
       leaseKey: lockKey,
       leaseOwnerRunId: runId,
       leaseAt: finishedAt,
+      leaseToken: lease.leaseToken,
+      leaseGeneration: lease.leaseGeneration,
     });
 
     if (commitResult?.committed === false) {
@@ -1513,6 +1515,6 @@ export async function runPersistentFastPaperExitShadow(portfolio, store, options
       serverTimestampAvailable: false,
     };
   } finally {
-    store.releaseLease(lockKey, runId);
+    store.releaseLease(lockKey, runId, lease.leaseToken);
   }
 }
