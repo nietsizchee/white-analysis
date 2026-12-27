@@ -428,8 +428,15 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
   }
 
   const nestedExperiment = isPlainObject(portfolio.experiment) ? portfolio.experiment : null;
-  if (nestedExperiment && typeof options.experimentId === "string" && options.experimentId.length > 0) {
-    if (typeof nestedExperiment.id === "string" && nestedExperiment.id !== options.experimentId) {
+  const hasRequestedExperimentId = typeof options.experimentId === "string" && options.experimentId.length > 0;
+  if (hasRequestedExperimentId) {
+    if (!nestedExperiment || typeof nestedExperiment.id !== "string" || nestedExperiment.id.length === 0) {
+      return unverified("experiment_id_missing", "unverified_profile", {
+        controlRevision: after.revision,
+        controlEpoch: after.epoch,
+      });
+    }
+    if (nestedExperiment.id !== options.experimentId) {
       return unverified("experiment_id_mismatch", "unverified_profile", {
         controlRevision: after.revision,
         controlEpoch: after.epoch,
@@ -437,15 +444,12 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     }
   }
 
-  const profileSource = isPlainObject(portfolio.profile)
-    ? portfolio.profile
-    : isPlainObject(portfolio.limitsConfig)
-      ? portfolio.limitsConfig
-      : isPlainObject(portfolio.config)
-        ? portfolio.config
-        : isPlainObject(portfolio.experiment)
-          ? portfolio.experiment
-          : {};
+  const profileSources = [
+    isPlainObject(portfolio.profile) ? portfolio.profile : null,
+    isPlainObject(portfolio.limitsConfig) ? portfolio.limitsConfig : null,
+    isPlainObject(portfolio.config) ? portfolio.config : null,
+    nestedExperiment,
+  ].filter(Boolean);
 
   if (isLegacyLimitsObject(portfolio.activeLimits) || (!portfolio.activeLimits && isLegacyLimitsObject(portfolio.limits))) {
     return unverified("legacy_profile_rejected", "unverified_profile", {
@@ -454,15 +458,26 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     });
   }
 
+  const collectFromSources = (topLevelValues, fieldNames) => {
+    const values = [...topLevelValues];
+    for (const source of profileSources) {
+      for (const field of fieldNames) {
+        values.push(source[field]);
+      }
+    }
+    return values;
+  };
+
   const initialCashPick = pickUnique(
-    portfolio.initialCash,
-    portfolio.initialCapital,
-    portfolio.capital,
-    portfolio.startingCapital,
-    profileSource.initialCash,
-    profileSource.initialCapital,
-    profileSource.capital,
-    profileSource.startingCapital
+    ...collectFromSources(
+      [
+        portfolio.initialCash,
+        portfolio.initialCapital,
+        portfolio.capital,
+        portfolio.startingCapital,
+      ],
+      ["initialCash", "initialCapital", "capital", "startingCapital"]
+    )
   );
   if (initialCashPick.conflict) {
     return unverified("conflicting_initial_capital", "unverified_profile", {
@@ -492,14 +507,15 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
   }
 
   const maxTradePick = pickUnique(
-    portfolio.maxTradeUsdt,
-    portfolio.maxOrderUsdt,
-    portfolio.tradeCap,
-    portfolio.maxOrder,
-    profileSource.maxTradeUsdt,
-    profileSource.maxOrderUsdt,
-    profileSource.tradeCap,
-    profileSource.maxOrder
+    ...collectFromSources(
+      [
+        portfolio.maxTradeUsdt,
+        portfolio.maxOrderUsdt,
+        portfolio.tradeCap,
+        portfolio.maxOrder,
+      ],
+      ["maxTradeUsdt", "maxOrderUsdt", "tradeCap", "maxOrder"]
+    )
   );
   if (maxTradePick.conflict) {
     return unverified("conflicting_max_trade_usdt", "unverified_profile", {
@@ -523,8 +539,10 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
   }
 
   const maxPositionsPick = pickUnique(
-    portfolio.maxPositions,
-    profileSource.maxPositions
+    ...collectFromSources(
+      [portfolio.maxPositions],
+      ["maxPositions"]
+    )
   );
   if (maxPositionsPick.conflict) {
     return unverified("conflicting_max_positions", "unverified_profile", {
@@ -552,16 +570,32 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     });
   }
 
-  const rawBookFrac = pickDefined(
-    portfolio.bookRiskFraction,
-    profileSource.bookRiskFraction,
-    ACTIVE_BOOK_RISK_FRACTION
+  const bookFracPick = pickUnique(
+    ...collectFromSources(
+      [portfolio.bookRiskFraction],
+      ["bookRiskFraction"]
+    )
   );
-  const rawDayFrac = pickDefined(
-    portfolio.dailyLossFraction,
-    profileSource.dailyLossFraction,
-    ACTIVE_DAILY_LOSS_FRACTION
+  if (bookFracPick.conflict) {
+    return unverified("conflicting_book_risk_fraction", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const rawBookFrac = bookFracPick.value ?? ACTIVE_BOOK_RISK_FRACTION;
+  const dayFracPick = pickUnique(
+    ...collectFromSources(
+      [portfolio.dailyLossFraction],
+      ["dailyLossFraction"]
+    )
   );
+  if (dayFracPick.conflict) {
+    return unverified("conflicting_daily_loss_fraction", "unverified_profile", {
+      controlRevision: after.revision,
+      controlEpoch: after.epoch,
+    });
+  }
+  const rawDayFrac = dayFracPick.value ?? ACTIVE_DAILY_LOSS_FRACTION;
   const bookRiskFraction = finitePositive(rawBookFrac);
   const dailyLossFraction = finitePositive(rawDayFrac);
   if (

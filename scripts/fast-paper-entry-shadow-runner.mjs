@@ -159,6 +159,12 @@ export function resolveEntryRunnerConfig(input = {}) {
       assertLocalPath(cfg[field], label);
     }
   }
+  if (
+    cfg.healthBeforePath && cfg.healthAfterPath &&
+    path.resolve(cfg.healthBeforePath) === path.resolve(cfg.healthAfterPath)
+  ) {
+    throw new Error("Gölge runner healthBeforePath ve healthAfterPath aynı dosyaya işaret edemez.");
+  }
   return cfg;
 }
 

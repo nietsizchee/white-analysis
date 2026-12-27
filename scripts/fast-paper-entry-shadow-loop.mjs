@@ -184,6 +184,12 @@ export function resolveEntryLoopConfig(input = {}) {
       assertLocalPath(cfg[field], label);
     }
   }
+  if (
+    cfg.healthBeforePath && cfg.healthAfterPath &&
+    path.resolve(cfg.healthBeforePath) === path.resolve(cfg.healthAfterPath)
+  ) {
+    throw new Error("Gölge döngü healthBeforePath ve healthAfterPath aynı dosyaya işaret edemez.");
+  }
   return cfg;
 }
 

@@ -104,6 +104,63 @@ function makeFastEntryScan(markets, at = now) {
   };
 }
 
+function makeValidHourlyRows(count = 240, endAt = now) {
+  const hourBoundary = Math.floor(endAt / hour) * hour;
+  const lastClosed = hourBoundary - hour;
+  const rows = [];
+  for (let i = 0; i < count; i++) {
+    const t = lastClosed - (count - 1 - i) * hour;
+    const base = 100 + Math.sin(i / 5) * 3;
+    const open = base;
+    const close = base + Math.cos(i / 3) * 1.5;
+    const high = Math.max(open, close) + 1;
+    const low = Math.min(open, close) - 1;
+    rows.push([t, open, high, low, close, 100 + i, 10000 + i * 100]);
+  }
+  return rows;
+}
+
+function makeValidFastRows(count = 96, endAt = now) {
+  const period = 300_000;
+  const cutoff = Math.floor(endAt / period) * period;
+  const rows = [];
+  for (let i = 0; i < count; i++) {
+    const t = cutoff - (count - i) * period;
+    const base = 100 + Math.sin(i / 3) * 2;
+    const open = base;
+    const close = base + Math.cos(i / 2) * 0.5;
+    const high = Math.max(open, close) + 0.3;
+    const low = Math.min(open, close) - 0.3;
+    rows.push([t, open, high, low, close, 10 + i]);
+  }
+  return rows;
+}
+
+function makeValidEntryMarket(symbol, bid, at = now) {
+  return {
+    symbol,
+    bid,
+    ask: bid * 1.0005,
+    volume: 5e6,
+    rows: makeValidHourlyRows(240, at),
+    fastRows: makeValidFastRows(96, at),
+  };
+}
+
+function makeValidEntryScan(markets, at = now) {
+  return {
+    capturedAt: at,
+    quotedAt: at,
+    multiFrame: true,
+    universe: markets.length,
+    eligible: markets.length,
+    complete: true,
+    excluded: { testnet: 0, volume: 0, spread: 0, missing: 0 },
+    breadth: 0.8,
+    markets,
+  };
+}
+
 function liveQuote(symbol, bid, receivedAt = now, { ask = bid, bidQty = 5, requestedAt = receivedAt - 50 } = {}) {
   return {
     symbol,
@@ -481,46 +538,103 @@ test("dynamicEntryBudget computes correct budget for verified profile", async ()
   assert.ok(budget <= 50); // maxTradeUsdt cap
 });
 
-test("loop passes healthBefore and healthAfter to persistent runner", async () => {
-  const { loop } = await loadModules();
+test("loop passes healthBefore and healthAfter through actual persistent runner result", async () => {
+  const { shadow, store, loop } = await loadModules();
   const tempDir = makeTempDir();
   const storePath = path.join(tempDir, "test.sqlite");
-  const scanPath = path.join(tempDir, "scan.json");
-  const portfolioPath = path.join(tempDir, "portfolio.json");
-  const healthBeforePath = path.join(tempDir, "health-before.json");
-  const healthAfterPath = path.join(tempDir, "health-after.json");
 
-  const scan = makeFastEntryScan([makeHourlyItem("BTCUSDT", 100)]);
-  const portfolio = makeActivePortfolio();
-  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
-  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
-
-  fs.writeFileSync(scanPath, JSON.stringify(scan));
-  fs.writeFileSync(portfolioPath, JSON.stringify(portfolio));
-  fs.writeFileSync(healthBeforePath, JSON.stringify(healthBefore));
-  fs.writeFileSync(healthAfterPath, JSON.stringify(healthAfter));
-
-  let capturedOptions = null;
-  const mockProvider = async () => ({
-    scan,
-    portfolio,
-    healthBefore,
-    healthAfter,
-  });
-
-  // We can't easily mock runPersistentFastPaperEntryShadow, so we test the config resolution
-  const config = loop.resolveEntryLoopConfig({
+  const scan = makeValidEntryScan([makeValidEntryMarket("BTCUSDT", 100)]);
+  const portfolio = {
+    revision: 1,
     enabled: true,
-    scanPath,
-    portfolioSnapshotPath: portfolioPath,
-    healthBeforePath,
-    healthAfterPath,
-    storePath,
-  });
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "test-experiment",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  // healthBefore and healthAfter have DIFFERENT control revisions -> should be rejected
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 2, epoch: 1 });
 
-  assert.equal(config.healthBeforePath, healthBeforePath);
-  assert.equal(config.healthAfterPath, healthAfterPath);
-  assert.equal(config.enabled, true);
+  const db = store.openEntryShadowStore(storePath);
+  try {
+    const mockQuoteClient = {
+      fetchSymbols: async (symbols) => ({
+        mode: "live",
+        quotes: Object.fromEntries(symbols.map(s => [s, {
+          symbol: s,
+          bid: 100,
+          ask: 100.05,
+          bidQty: 10,
+          requestedAt: now - 50,
+          receivedAt: now,
+          quotedAt: now,
+          mode: "live",
+          source: "test",
+        }])),
+        skipped: [],
+        meta: { startedAt: now, receivedAt: now, requests: 1, cacheHits: 0, batches: 1, requestBudget: 4, budgetExhausted: false, retryAt: null, blockedReason: null, symbolsRequested: symbols, skipped: [] },
+      }),
+      clearCache: () => {},
+      cacheSize: () => 0,
+      getBlockedUntil: () => 0,
+      getLastMeta: () => null,
+    };
+
+    const result = await shadow.runPersistentFastPaperEntryShadow(scan, portfolio, db, {
+      accountId: "multi-spot-paper",
+      experimentId: "test-experiment",
+      healthBefore,
+      healthAfter,
+      quoteClient: mockQuoteClient,
+      now: () => now,
+    });
+
+    // The health control revision change should cause the profile to be unverified
+    assert.equal(result.status, "health_invalid");
+    assert.ok(
+      result.error?.reason === "health_control_revision_changed" ||
+      result.reason === "health_control_revision_changed" ||
+      JSON.stringify(result).includes("health_control_revision_changed"),
+      `Expected health_control_revision_changed, got status=${result.status}, error=${JSON.stringify(result.error)}`
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("loop config rejects same healthBeforePath and healthAfterPath", async () => {
+  const { loop } = await loadModules();
+  assert.throws(() => {
+    loop.resolveEntryLoopConfig({
+      enabled: true,
+      scanPath: "/tmp/scan.json",
+      portfolioSnapshotPath: "/tmp/portfolio.json",
+      healthBeforePath: "/tmp/health.json",
+      healthAfterPath: "/tmp/health.json",
+      storePath: "/tmp/store.sqlite",
+    });
+  }, /aynı dosya/);
+});
+
+test("runner config rejects same healthBeforePath and healthAfterPath", async () => {
+  const { runner } = await loadModules();
+  assert.throws(() => {
+    runner.resolveEntryRunnerConfig({
+      enabled: true,
+      scanPath: "/tmp/scan.json",
+      portfolioSnapshotPath: "/tmp/portfolio.json",
+      healthBeforePath: "/tmp/health.json",
+      healthAfterPath: "/tmp/health.json",
+      storePath: "/tmp/store.sqlite",
+    });
+  }, /aynı dosya/);
 });
 
 test("runner config accepts healthBeforePath/healthAfterPath and rejects forbidden keys", async () => {
@@ -856,7 +970,7 @@ test("computeDynamicLimits matches paper-auto activeLimits formula", async () =>
   }
 });
 
-test("dynamicEntryBudget risk allowance matches Quant.size risk calculation", async () => {
+test("dynamicEntryBudget actual output matches independent paper-auto formula with 50 USDT cap", async () => {
   const { shadow } = await loadModules();
   const riskProfile = {
     verified: true,
@@ -869,38 +983,37 @@ test("dynamicEntryBudget risk allowance matches Quant.size risk calculation", as
   };
   const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
 
-  // Test cases where the risk-based budget is below the caps so we can compare risk math directly
   const testCases = [
     { equity: 1000, cash: 1000, ask: 100, atr: 2, openRisk: 0 },
     { equity: 1000, cash: 1000, ask: 100, atr: 2, openRisk: 10 },
     { equity: 500, cash: 500, ask: 50, atr: 1, openRisk: 5 },
+    { equity: 1000, cash: 30, ask: 100, atr: 2, openRisk: 0 },
+    { equity: 1000, cash: 1000, ask: 100, atr: 2, openRisk: 25 },
   ];
 
   for (const { equity, cash, ask, atr, openRisk } of testCases) {
     const shadowBudget = shadow.dynamicEntryBudget(equity, cash, ask, atr, policy, openRisk, riskProfile);
-    // Quant.size formula comparison
+
+    // Independent expected calculation using paper-auto building blocks (Quant.policy/Quant.plan)
+    // but with the shadow's 50 USDT cap instead of Quant.size's hardcoded 20.
     const cfg = Quant.policy(policy);
-    const gross = (1 + 0.001) * (1 + 0.0005);
+    const fee = 0.001, slip = 0.0005;
+    const gross = (1 + fee) * (1 + slip);
     const basis = ask * gross;
-    if (basis <= cfg.atr * atr) {
-      assert.equal(shadowBudget, 0);
-      continue;
+    let expected = 0;
+    if (basis > cfg.atr * atr) {
+      const allowed = Math.min(equity * cfg.risk / 100, equity * 0.03 - openRisk);
+      if (allowed > 0) {
+        const plan = Quant.plan(basis, atr, cfg);
+        const rawBudget = Math.min(
+          50,
+          cash / (1 + fee),
+          (allowed / plan.unit) * ask * (1 + slip)
+        );
+        expected = rawBudget >= 5 ? Math.floor(rawBudget * 100) / 100 : 0;
+      }
     }
-    const allowed = Math.min(equity * cfg.risk / 100, equity * 0.03 - openRisk);
-    const plan = Quant.plan(basis, atr, cfg);
-    const quantBudget = Math.min(20, 20, cash / (1 + 0.001), allowed / plan.unit * ask * (1 + 0.0005));
-    const expectedQuant = quantBudget >= 5 ? Math.floor(quantBudget * 100) / 100 : 0;
-    // Shadow uses maxTradeUsdt=50 cap instead of 20, so budgets may differ when cap is binding.
-    // Verify the risk-based (pre-cap) calculation matches.
-    const shadowPreCap = Math.min(
-      cash / (1 + 0.001),
-      (allowed / plan.unit) * ask * (1 + 0.0005)
-    );
-    const quantPreCap = Math.min(
-      cash / (1 + 0.001),
-      allowed / plan.unit * ask * (1 + 0.0005)
-    );
-    assert.equal(shadowPreCap, quantPreCap, `pre-cap budget mismatch for equity=${equity}, openRisk=${openRisk}`);
+    assert.equal(shadowBudget, expected, `budget mismatch for equity=${equity}, cash=${cash}, ask=${ask}, atr=${atr}, openRisk=${openRisk}`);
   }
 });
 
@@ -951,4 +1064,213 @@ test("paper-auto activeLimits formula matches computeDynamicLimits exactly", asy
   assert.equal(shadowLimits.trade, paperAutoLimits.trade);
   assert.equal(shadowLimits.book, paperAutoLimits.book);
   assert.equal(shadowLimits.day, paperAutoLimits.day);
+});
+
+test("resolveVerifiedEntryProfile fails closed when options.experimentId provided but snapshot experiment.id is missing", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    startingCapital: 1000,
+    maxOrder: 50,
+    maxPositions: 20,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    // No experiment object at all
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "test-experiment",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "experiment_id_missing");
+});
+
+test("resolveVerifiedEntryProfile fails closed when snapshot experiment.id is empty string", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    experiment: {
+      id: "",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "test-experiment",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "experiment_id_missing");
+});
+
+test("resolveVerifiedEntryProfile detects conflict between profile and experiment sources", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    profile: {
+      startingCapital: 500,
+    },
+    experiment: {
+      id: "test-experiment",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "test-experiment",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_initial_capital");
+});
+
+test("resolveVerifiedEntryProfile detects conflict between limitsConfig and experiment sources", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    limitsConfig: {
+      maxOrder: 100,
+    },
+    experiment: {
+      id: "test-experiment",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "test-experiment",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_max_trade_usdt");
+});
+
+test("resolveVerifiedEntryProfile detects conflict between config and top-level sources", async () => {
+  const { shadow } = await loadModules();
+  const portfolio = {
+    revision: 1,
+    enabled: true,
+    cash: 1000,
+    maxPositions: 10,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+    positions: {},
+    orders: [],
+    config: {
+      maxPositions: 20,
+    },
+    experiment: {
+      id: "test-experiment",
+      startingCapital: 1000,
+      maxOrder: 50,
+      maxPositions: 20,
+    },
+  };
+  const healthBefore = makeHealthFrame({ revision: 1, epoch: 1 });
+  const healthAfter = makeHealthFrame({ revision: 1, epoch: 1 });
+
+  const result = shadow.resolveVerifiedEntryProfile(portfolio, {
+    healthBefore,
+    healthAfter,
+    experimentId: "test-experiment",
+  });
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "conflicting_max_positions");
+});
+
+test("dynamicEntryBudget respects 50 USDT maxTradeUsdt cap boundary", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    initialCash: 1000,
+    maxTradeUsdt: 50,
+    maxPositions: 20,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
+
+  // With very low ATR, the risk-based budget would be huge, so the 50 cap should bind
+  const budget = shadow.dynamicEntryBudget(100000, 100000, 100, 0.01, policy, 0, riskProfile);
+  assert.ok(budget <= 50, `Budget ${budget} should not exceed 50 cap`);
+  assert.ok(budget > 0, "Budget should be positive");
+});
+
+test("dynamicEntryBudget respects cash cap boundary", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    initialCash: 1000,
+    maxTradeUsdt: 50,
+    maxPositions: 20,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
+
+  // With very low cash, the cash cap should bind
+  const budget = shadow.dynamicEntryBudget(1000, 10, 100, 2, policy, 0, riskProfile);
+  // cash/(1+fee) = 10/1.001 ≈ 9.99, so budget should be around 9.99 or 0 if below MIN_TRADE_USDT
+  assert.ok(budget <= 10, `Budget ${budget} should not exceed cash cap`);
+});
+
+test("dynamicEntryBudget returns 0 when allowed risk is exhausted by openRisk", async () => {
+  const { shadow } = await loadModules();
+  const riskProfile = {
+    verified: true,
+    initialCash: 1000,
+    maxTradeUsdt: 50,
+    maxPositions: 20,
+    bookRiskFraction: 0.03,
+    dailyLossFraction: 0.03,
+    policy: { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 },
+  };
+  const policy = { threshold: 70, risk: 0.5, atr: 2, reward: 2, trail: 1.5 };
+
+  // equity * 0.03 = 30 book risk, openRisk = 30 means no risk left
+  const budget = shadow.dynamicEntryBudget(1000, 1000, 100, 2, policy, 30, riskProfile);
+  assert.equal(budget, 0);
 });
