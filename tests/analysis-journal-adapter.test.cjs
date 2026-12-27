@@ -459,3 +459,146 @@ test("final paper decision wins conflicts, strategies stay separate, and missing
   assert.equal(storedSolPb.rejectReason, "score");
   assert.equal(result.executions.boughtCount, 1);
 });
+
+test("split final decisions persist per strategy without copying the first outcome or reject reason to the other strategy", async (t) => {
+  const { adapter, store: storeModule } = await loadModules();
+  const dir = makeTempDir(t);
+  const store = storeModule.openAnalysisJournalStore(path.join(dir, "strategy-split.sqlite"));
+  t.after(() => store.close());
+
+  const experimentId = "exp-strategy-split";
+  const input = cloneFixtureInput();
+  input.experimentId = experimentId;
+  input.paper.scan.signals = 1;
+  input.paper.scan.strategies = { classic: 0, momentum: 1, breakout: 1, pullback: 0 };
+  input.paper.scan.candidates = [
+    { symbol: "BTCUSDT", strategies: ["momentum", "breakout"], score: 90, outcome: "bought" },
+  ];
+  input.paper.decisions = [
+    { symbol: "BTCUSDT", strategies: ["momentum"], strategy: "momentum", score: 90, outcome: "bought", time: fixture.decisionTime },
+    { symbol: "BTCUSDT", strategies: ["breakout"], strategy: "breakout", score: 90, outcome: "marketRisk", time: fixture.decisionTime },
+  ];
+
+  const adapted = adapter.adaptScanForJournal(input);
+  const adaptedMom = adapted.candidates.find(candidate => candidate.strategy === "momentum");
+  const adaptedBrk = adapted.candidates.find(candidate => candidate.strategy === "breakout");
+  assert.equal(adaptedMom.decision, "accepted");
+  assert.equal(adaptedMom.rejectReason, null);
+  assert.equal(adaptedBrk.decision, "rejected");
+  assert.equal(adaptedBrk.rejectReason, "marketRisk");
+  assert.equal(adapted.report.executions.boughtCount, 1);
+  assert.equal(adapted.report.executions.acceptedStrategyCandidates, 1);
+  assert.deepEqual(adapted.report.executions.bought[0].strategies, ["momentum"]);
+
+  const result = adapter.ingestAnalysisScan(store, input);
+  assert.equal(result.stored.inserted.length, 2);
+  assert.equal(result.stored.duplicates.length, 0);
+  assert.equal(result.executions.boughtCount, 1);
+  assert.equal(result.executions.acceptedStrategyCandidates, 1);
+  assert.deepEqual(result.executions.bought[0].strategies, ["momentum"]);
+
+  const momId = candidateId(experimentId, "BTCUSDT", "momentum");
+  const brkId = candidateId(experimentId, "BTCUSDT", "breakout");
+  const mom = store.getCandidate(momId);
+  const brk = store.getCandidate(brkId);
+  assert.equal(mom.decision, "accepted");
+  assert.equal(mom.rejectReason, null);
+  assert.equal(brk.decision, "rejected");
+  assert.equal(brk.rejectReason, "marketRisk");
+  assert.deepEqual(mom.journalSnapshot.strategies, ["momentum", "breakout"]);
+  assert.deepEqual(brk.journalSnapshot.strategies, ["momentum", "breakout"]);
+  assert.equal(mom.journalSnapshot.reason, "bought");
+  assert.equal(brk.journalSnapshot.reason, "marketRisk");
+  assert.equal(store.listCandidates({ experimentId }).length, 2);
+  assert.equal(store.listFollowups({ experimentId }).length, 6);
+
+  // Re-running is idempotent and a changed rerun can never overwrite stored decisions.
+  const rerun = adapter.ingestAnalysisScan(store, input);
+  assert.equal(rerun.stored.inserted.length, 0);
+  assert.equal(rerun.stored.duplicates.length, 2);
+  assert.equal(rerun.executions.boughtCount, 1);
+  assert.equal(store.listCandidates({ experimentId }).length, 2);
+  assert.equal(store.listFollowups({ experimentId }).length, 6);
+  assert.equal(store.getCandidate(momId).decision, "accepted");
+  assert.equal(store.getCandidate(brkId).decision, "rejected");
+  assert.equal(store.getCandidate(brkId).rejectReason, "marketRisk");
+
+  const changed = cloneFixtureInput();
+  changed.experimentId = experimentId;
+  changed.paper.scan.signals = 1;
+  changed.paper.scan.candidates = [
+    { symbol: "BTCUSDT", strategies: ["momentum", "breakout"], score: 90, outcome: "bought" },
+  ];
+  changed.paper.decisions = [
+    { symbol: "BTCUSDT", strategies: ["momentum"], strategy: "momentum", score: 90, outcome: "marketRisk", time: fixture.decisionTime },
+    { symbol: "BTCUSDT", strategies: ["breakout"], strategy: "breakout", score: 90, outcome: "bought", time: fixture.decisionTime },
+  ];
+  const overwrite = adapter.ingestAnalysisScan(store, changed);
+  assert.equal(overwrite.stored.inserted.length, 0);
+  assert.equal(overwrite.stored.duplicates.length, 2);
+  assert.equal(overwrite.executions.boughtCount, 1);
+  assert.equal(store.getCandidate(momId).decision, "accepted");
+  assert.equal(store.getCandidate(brkId).decision, "rejected");
+  assert.equal(store.getCandidate(brkId).rejectReason, "marketRisk");
+});
+
+test("reverse split persists momentum rejected and breakout accepted as separate immutable decisions", async (t) => {
+  const { adapter, store: storeModule } = await loadModules();
+  const dir = makeTempDir(t);
+  const store = storeModule.openAnalysisJournalStore(path.join(dir, "strategy-split-reverse.sqlite"));
+  t.after(() => store.close());
+
+  const experimentId = "exp-strategy-split-reverse";
+  const input = cloneFixtureInput();
+  input.experimentId = experimentId;
+  input.paper.scan.signals = 1;
+  input.paper.scan.strategies = { classic: 0, momentum: 1, breakout: 1, pullback: 0 };
+  input.paper.scan.candidates = [
+    { symbol: "BTCUSDT", strategies: ["momentum", "breakout"], score: 88, outcome: "bought" },
+  ];
+  input.paper.decisions = [
+    { symbol: "BTCUSDT", strategies: ["momentum"], strategy: "momentum", score: 88, outcome: "marketRisk", time: fixture.decisionTime },
+    { symbol: "BTCUSDT", strategies: ["breakout"], strategy: "breakout", score: 88, outcome: "bought", time: fixture.decisionTime },
+  ];
+
+  const adapted = adapter.adaptScanForJournal(input);
+  const adaptedMom = adapted.candidates.find(candidate => candidate.strategy === "momentum");
+  const adaptedBrk = adapted.candidates.find(candidate => candidate.strategy === "breakout");
+  assert.equal(adaptedMom.decision, "rejected");
+  assert.equal(adaptedMom.rejectReason, "marketRisk");
+  assert.equal(adaptedBrk.decision, "accepted");
+  assert.equal(adaptedBrk.rejectReason, null);
+  assert.equal(adapted.report.executions.boughtCount, 1);
+  assert.deepEqual(adapted.report.executions.bought[0].strategies, ["breakout"]);
+
+  const result = adapter.ingestAnalysisScan(store, input);
+  assert.equal(result.stored.inserted.length, 2);
+  assert.equal(result.stored.duplicates.length, 0);
+  assert.equal(result.executions.boughtCount, 1);
+  assert.equal(result.executions.acceptedStrategyCandidates, 1);
+  assert.deepEqual(result.executions.bought[0].strategies, ["breakout"]);
+
+  const momId = candidateId(experimentId, "BTCUSDT", "momentum");
+  const brkId = candidateId(experimentId, "BTCUSDT", "breakout");
+  const mom = store.getCandidate(momId);
+  const brk = store.getCandidate(brkId);
+  assert.equal(mom.decision, "rejected");
+  assert.equal(mom.rejectReason, "marketRisk");
+  assert.equal(brk.decision, "accepted");
+  assert.equal(brk.rejectReason, null);
+  assert.deepEqual(mom.journalSnapshot.strategies, ["momentum", "breakout"]);
+  assert.deepEqual(brk.journalSnapshot.strategies, ["momentum", "breakout"]);
+  assert.equal(mom.journalSnapshot.reason, "marketRisk");
+  assert.equal(brk.journalSnapshot.reason, "bought");
+
+  const rerun = adapter.ingestAnalysisScan(store, input);
+  assert.equal(rerun.stored.inserted.length, 0);
+  assert.equal(rerun.stored.duplicates.length, 2);
+  assert.equal(rerun.executions.boughtCount, 1);
+  assert.equal(store.listCandidates({ experimentId }).length, 2);
+  assert.equal(store.listFollowups({ experimentId }).length, 6);
+  assert.equal(store.getCandidate(momId).decision, "rejected");
+  assert.equal(store.getCandidate(momId).rejectReason, "marketRisk");
+  assert.equal(store.getCandidate(brkId).decision, "accepted");
+  assert.equal(store.getCandidate(brkId).rejectReason, null);
+});

@@ -815,35 +815,7 @@ export function ingestAnalysisScan(store, input) {
     throw new Error("Geçerli bir analiz günlüğü deposu gerekli.");
   }
   const adapted = adaptScanForJournal(input);
-  // Store expects one entry per symbol decision with its full strategy list so
-  // each per-strategy row keeps the complete execution snapshot. Deduplicate
-  // the already strategy-expanded adapter rows back into those symbol entries.
-  const groupedCandidates = [];
-  const seenGroups = new Set();
-  for (const candidate of adapted.candidates) {
-    const allStrategies = Array.isArray(candidate.allStrategies) && candidate.allStrategies.length
-      ? candidate.allStrategies
-      : [candidate.strategy];
-    const key = JSON.stringify([
-      candidate.symbol,
-      allStrategies,
-      candidate.outcome,
-      candidate.decision,
-      candidate.rejectReason,
-      candidate.score,
-      candidate.entryPrice,
-      candidate.decisionTime,
-      candidate.dataTime,
-    ]);
-    if (seenGroups.has(key)) continue;
-    seenGroups.add(key);
-    groupedCandidates.push({
-      ...candidate,
-      strategy: allStrategies[0],
-      strategies: allStrategies,
-    });
-  }
-  const stored = store.recordScanCandidates({ ...adapted, candidates: groupedCandidates });
+  const stored = store.recordScanCandidates(adapted);
   return {
     adapted,
     stored,

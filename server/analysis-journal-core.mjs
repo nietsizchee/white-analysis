@@ -468,6 +468,14 @@ export function recordScanCandidates(journal, {
     const q = market?.q ?? null;
     const parsedStrategies = entryStrategies(entry);
     const strategies = parsedStrategies.length ? parsedStrategies : ["unknown"];
+    const snapshotStrategies = Array.isArray(entry?.allStrategies) && entry.allStrategies.length
+      ? [...new Set(
+          entry.allStrategies
+            .filter(strategy => typeof strategy === "string" && strategy.trim())
+            .map(strategy => strategy.trim())
+        )]
+      : strategies;
+    const snapshotStrategyList = snapshotStrategies.length ? snapshotStrategies : strategies;
 
     const outcome = entry?.outcome ?? fallbackDecision?.outcome ?? null;
     const score = entry?.score ?? fallbackDecision?.score ?? q?.score ?? null;
@@ -482,7 +490,7 @@ export function recordScanCandidates(journal, {
     const refCloseTime = safeIntOrNull(q?.end ?? null);
 
     const journalSnapshot = q
-      ? TradeJournal.snapshot(q, strategies, outcome, market?.protect ?? null, effectiveDecisionTime ?? scanTime, {
+      ? TradeJournal.snapshot(q, snapshotStrategyList, outcome, market?.protect ?? null, effectiveDecisionTime ?? scanTime, {
           bid: market?.bid,
           ask: market?.ask,
           volume: market?.volume,
