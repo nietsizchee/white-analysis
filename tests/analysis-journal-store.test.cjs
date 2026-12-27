@@ -572,7 +572,7 @@ test("rollback keeps candidate ingestion and follow-up resolution atomic on SQLi
   store.close();
 });
 
-test("legacy local schema upgrades in place and legacy rows with missing times produce no results", async (t) => {
+test("legacy local schema upgrades in place, derives verifiable follow-up times, and reports ambiguous rows", async (t) => {
   const { openAnalysisJournalStore } = await loadStoreModule();
   const dir = makeTempDir(t);
   const dbPath = path.join(dir, "legacy.sqlite");
@@ -634,27 +634,69 @@ test("legacy local schema upgrades in place and legacy rows with missing times p
     `INSERT INTO analysis_followups (followup_id, candidate_id, experiment_id, scan_time, symbol, strategy, horizon_hours, target_time, entry_price, status)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(`${legacyId}:1h`, legacyId, "legacy-exp", 1000, "BTCUSDT", "momentum", 1, 1000 + HOUR, 100, "pending");
+  const ambiguousId = candidateIdOf("legacy-exp", "bad-scan", "ETHUSDT", "momentum");
+  legacy.prepare(
+    `INSERT INTO analysis_candidates (candidate_id, experiment_id, scan_time, symbol, strategy, decision, missing_data_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(ambiguousId, "legacy-exp", "bad-scan", "ETHUSDT", "momentum", "accepted", "[]");
+  legacy.prepare(
+    `INSERT INTO analysis_followups (followup_id, candidate_id, experiment_id, scan_time, symbol, strategy, horizon_hours, target_time, entry_price, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(`${ambiguousId}:1h`, ambiguousId, "legacy-exp", "bad-scan", "ETHUSDT", "momentum", 1, "bad-target", 50, "pending");
   legacy.close();
 
   const store = openAnalysisJournalStore(dbPath);
   t.after(() => store.close());
 
+  const expectedTargetClose = Math.ceil((1000 + HOUR) / FIVE_MIN) * FIVE_MIN;
+  const expectedTargetOpen = expectedTargetClose - FIVE_MIN;
+  const migration = store.getMigrationReport();
+  assert.equal(migration.updatedCandidates, 1);
+  assert.equal(migration.updatedFollowups, 1);
+  assert.equal(migration.unresolved.length, 2);
+  assert.ok(migration.derived.some(entry => entry.table === "candidate" && entry.id === legacyId));
+  assert.ok(migration.derived.some(entry => entry.table === "followup" && entry.id === `${legacyId}:1h`));
+  assert.ok(migration.unresolved.some(entry => entry.table === "candidate" && entry.id === ambiguousId));
+  assert.ok(migration.unresolved.some(entry => entry.table === "followup" && entry.id === `${ambiguousId}:1h`));
+
   const legacyJournal = store.loadJournal({ experimentId: "legacy-exp" });
   const legacyCandidate = legacyJournal.candidates[legacyId];
   const legacyFollowup = legacyJournal.followups[`${legacyId}:1h`];
-  assert.equal(legacyCandidate.decisionTime, null);
-  assert.equal(legacyFollowup.decisionTime, null);
-  assert.equal(legacyFollowup.targetCandleOpenTime, null);
-  assert.equal(legacyFollowup.targetCandleCloseTime, null);
+  assert.equal(legacyCandidate.decisionTime, 1000);
+  assert.equal(legacyFollowup.decisionTime, 1000);
+  assert.equal(legacyFollowup.targetCandleOpenTime, expectedTargetOpen);
+  assert.equal(legacyFollowup.targetCandleCloseTime, expectedTargetClose);
 
-  // Legacy row lacks target candle timing so it is never listed as matured.
-  assert.equal(store.listMaturedFollowups(Number.MAX_SAFE_INTEGER, { experimentId: "legacy-exp" }).length, 0);
+  const ambiguousCandidate = legacyJournal.candidates[ambiguousId];
+  const ambiguousFollowup = legacyJournal.followups[`${ambiguousId}:1h`];
+  assert.equal(ambiguousCandidate.decisionTime, null);
+  assert.equal(ambiguousFollowup.decisionTime, null);
+  assert.equal(ambiguousFollowup.targetCandleOpenTime, null);
+  assert.equal(ambiguousFollowup.targetCandleCloseTime, null);
+
+  // Verifiable legacy row becomes due and resolves with its exact closed candle.
+  const maturedLegacy = store.listMaturedFollowups(expectedTargetClose, { experimentId: "legacy-exp" });
+  assert.equal(maturedLegacy.length, 1);
+  assert.equal(maturedLegacy[0].id, `${legacyId}:1h`);
   const legacyResolve = store.resolveFollowup(legacyId, 1, {
-    now: 1000 + 2 * HOUR,
+    now: expectedTargetClose,
     closePrice: 101,
+    candleOpenTime: expectedTargetOpen,
+    candleCloseTime: expectedTargetClose,
   });
-  assert.equal(legacyResolve.item.closePrice, null);
-  assert.equal(legacyResolve.item.returnPct, null);
+  assert.equal(legacyResolve.updated, true);
+  assert.equal(legacyResolve.item.status, "recorded");
+  assert.ok(Math.abs(legacyResolve.item.returnPct - 1) < 1e-12);
+
+  // Ambiguous row is reported, never fabricated, and cannot resolve silently.
+  const ambiguousResolve = store.resolveFollowup(ambiguousId, 1, {
+    now: Number.MAX_SAFE_INTEGER,
+    closePrice: 51,
+  });
+  assert.equal(ambiguousResolve.updated, false);
+  assert.equal(ambiguousResolve.reason, "missing_target_candle_time");
+  assert.equal(ambiguousResolve.item.closePrice, null);
+  assert.equal(ambiguousResolve.item.returnPct, null);
 
   // New rows in the migrated database still receive all decision/candle time fields.
   const newRecord = store.addCandidate({

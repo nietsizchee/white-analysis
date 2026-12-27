@@ -8,7 +8,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  FIVE_MIN_MS,
   FOLLOWUP_HORIZONS,
+  HOUR_MS,
   addCandidate as addCandidateToJournal,
   createAnalysisJournal,
   followupId,
@@ -157,6 +159,186 @@ function followupResultChanged(before, after) {
   );
 }
 
+function safeInt(value) {
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function addDerived(report, table, id, fields, source) {
+  report.derived.push({ table, id, fields: [...fields], source });
+}
+
+function addUnresolved(report, table, id, fields, reason, details = null) {
+  const entry = { table, id, fields: [...fields], reason };
+  if (details) entry.details = details;
+  report.unresolved.push(entry);
+}
+
+function backfillLegacyTimings(db) {
+  const report = {
+    version: 1,
+    updatedCandidates: 0,
+    updatedFollowups: 0,
+    derived: [],
+    unresolved: [],
+  };
+  const selectCandidates = db.prepare(
+    "SELECT candidate_id, scan_time, data_time, decision_time FROM analysis_candidates"
+  );
+  const selectFollowups = db.prepare(
+    `SELECT followup_id, candidate_id, scan_time, decision_time, horizon_hours,
+            target_time, target_candle_open_time, target_candle_close_time
+     FROM analysis_followups ORDER BY candidate_id ASC, horizon_hours ASC`
+  );
+  const updateCandidate = db.prepare(
+    "UPDATE analysis_candidates SET decision_time = ? WHERE candidate_id = ? AND decision_time IS NULL"
+  );
+  const updateFollowup = db.prepare(
+    `UPDATE analysis_followups SET
+       decision_time = COALESCE(decision_time, ?),
+       target_candle_open_time = COALESCE(target_candle_open_time, ?),
+       target_candle_close_time = COALESCE(target_candle_close_time, ?)
+     WHERE followup_id = ?`
+  );
+
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    const candidateRows = selectCandidates.all();
+    const followupRows = selectFollowups.all();
+    const followupsByCandidate = new Map();
+    for (const followup of followupRows) {
+      const list = followupsByCandidate.get(followup.candidate_id) ?? [];
+      list.push(followup);
+      followupsByCandidate.set(followup.candidate_id, list);
+    }
+    const decisionByCandidate = new Map();
+
+    for (const candidate of candidateRows) {
+      const followups = followupsByCandidate.get(candidate.candidate_id) ?? [];
+      const anchors = new Set();
+      for (const followup of followups) {
+        const horizon = safeInt(followup.horizon_hours);
+        const targetTime = safeInt(followup.target_time);
+        if (horizon !== null && FOLLOWUP_HORIZONS.includes(horizon) && targetTime !== null) {
+          const anchor = safeInt(targetTime - horizon * HOUR_MS);
+          if (anchor !== null) anchors.add(anchor);
+        }
+      }
+      let candidateDecision = safeInt(candidate.decision_time);
+      if (candidateDecision === null) {
+        if (anchors.size === 1) {
+          candidateDecision = [...anchors][0];
+          updateCandidate.run(candidateDecision, candidate.candidate_id);
+          report.updatedCandidates++;
+          addDerived(report, "candidate", candidate.candidate_id, ["decision_time"], "followup_target_time");
+        } else if (anchors.size > 1) {
+          addUnresolved(report, "candidate", candidate.candidate_id, ["decision_time"], "conflicting_followup_target_times", {
+            anchors: [...anchors].sort((a, b) => a - b),
+          });
+        } else {
+          const fallback = safeInt(candidate.data_time) ?? safeInt(candidate.scan_time);
+          if (fallback !== null) {
+            candidateDecision = fallback;
+            updateCandidate.run(candidateDecision, candidate.candidate_id);
+            report.updatedCandidates++;
+            addDerived(report, "candidate", candidate.candidate_id, ["decision_time"], "candidate_data_or_scan_time");
+          } else {
+            addUnresolved(report, "candidate", candidate.candidate_id, ["decision_time"], "missing_verifiable_time");
+          }
+        }
+      }
+      decisionByCandidate.set(candidate.candidate_id, candidateDecision);
+    }
+
+    for (const followup of followupRows) {
+      const horizon = safeInt(followup.horizon_hours);
+      const targetTimeExisting = safeInt(followup.target_time);
+      const fromTarget = horizon !== null && FOLLOWUP_HORIZONS.includes(horizon) && targetTimeExisting !== null
+        ? safeInt(targetTimeExisting - horizon * HOUR_MS)
+        : null;
+      const candidateDecision = decisionByCandidate.get(followup.candidate_id) ?? null;
+      let decisionTime = safeInt(followup.decision_time);
+      let targetOpen = safeInt(followup.target_candle_open_time);
+      let targetClose = safeInt(followup.target_candle_close_time);
+      const fields = [];
+      let source = null;
+
+      if (decisionTime === null && fromTarget !== null) {
+        decisionTime = fromTarget;
+        fields.push("decision_time");
+        source = "followup_target_time";
+      } else if (decisionTime === null && candidateDecision !== null) {
+        decisionTime = candidateDecision;
+        fields.push("decision_time");
+        source = "candidate_decision_time";
+      } else if (decisionTime === null) {
+        const fallback = safeInt(followup.scan_time);
+        if (fallback !== null) {
+          decisionTime = fallback;
+          fields.push("decision_time");
+          source = "followup_scan_time";
+        }
+      }
+
+      let targetTime = targetTimeExisting;
+      if (targetTime === null && decisionTime !== null && horizon !== null && FOLLOWUP_HORIZONS.includes(horizon)) {
+        targetTime = safeInt(decisionTime + horizon * HOUR_MS);
+      }
+      if (targetTime !== null) {
+        const close = safeInt(Math.ceil(targetTime / FIVE_MIN_MS) * FIVE_MIN_MS);
+        const open = close !== null ? safeInt(close - FIVE_MIN_MS) : null;
+        if (targetClose === null && close !== null) {
+          targetClose = close;
+          fields.push("target_candle_close_time");
+          source ??= "followup_target_time";
+        }
+        if (targetOpen === null && open !== null) {
+          targetOpen = open;
+          fields.push("target_candle_open_time");
+          source ??= "followup_target_time";
+        }
+      }
+      if (targetClose === null && targetOpen !== null) {
+        const close = safeInt(targetOpen + FIVE_MIN_MS);
+        if (close !== null) {
+          targetClose = close;
+          fields.push("target_candle_close_time");
+          source ??= "target_candle_open_time";
+        }
+      }
+      if (targetOpen === null && targetClose !== null) {
+        const open = safeInt(targetClose - FIVE_MIN_MS);
+        if (open !== null) {
+          targetOpen = open;
+          fields.push("target_candle_open_time");
+          source ??= "target_candle_close_time";
+        }
+      }
+
+      if (fields.length > 0) {
+        updateFollowup.run(decisionTime, targetOpen, targetClose, followup.followup_id);
+        report.updatedFollowups++;
+        addDerived(report, "followup", followup.followup_id, fields, source ?? "existing_record");
+      }
+      const stillMissing = [];
+      if (decisionTime === null) stillMissing.push("decision_time");
+      if (targetOpen === null) stillMissing.push("target_candle_open_time");
+      if (targetClose === null) stillMissing.push("target_candle_close_time");
+      if (stillMissing.length > 0) {
+        addUnresolved(report, "followup", followup.followup_id, stillMissing, "missing_verifiable_time");
+      }
+    }
+    db.exec("COMMIT;");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback failure after a closed/corrupted transaction.
+    }
+    throw error;
+  }
+  return report;
+}
+
 function normalizeLimit(limit) {
   if (limit === null || limit === undefined) return null;
   if (!Number.isSafeInteger(limit) || limit <= 0) {
@@ -191,6 +373,7 @@ export function openAnalysisJournalStore(storePath = ":memory:") {
   migrateExistingSchema(db);
   db.exec(SCHEMA_SQL);
   migrateExistingSchema(db);
+  const migrationReport = backfillLegacyTimings(db);
 
   let closed = false;
 
@@ -463,6 +646,16 @@ export function openAnalysisJournalStore(storePath = ":memory:") {
     return listFollowups({ experimentId, statuses, maturedAt: now, limit });
   }
 
+  // Pending rows plus previously-missing rows that can be retried after a
+  // temporary data outage. Recorded rows are never returned for retry.
+  function listRetryableFollowups(now, { experimentId = null, limit = null } = {}) {
+    return listMaturedFollowups(now, {
+      experimentId,
+      statuses: ["pending", "missing"],
+      limit,
+    });
+  }
+
   function getFollowup(candidateId, horizonHours) {
     assertOpen();
     if (!FOLLOWUP_HORIZONS.includes(horizonHours)) {
@@ -484,6 +677,12 @@ export function openAnalysisJournalStore(storePath = ":memory:") {
       const original = followupFromRow(row);
       if (experimentId !== null && original.experimentId !== experimentId) {
         return { updated: false, reason: "experiment_mismatch", item: null };
+      }
+      if (
+        !Number.isSafeInteger(original.targetCandleOpenTime) ||
+        !Number.isSafeInteger(original.targetCandleCloseTime)
+      ) {
+        return { updated: false, reason: "missing_target_candle_time", item: original };
       }
 
       const working = { ...original };
@@ -535,6 +734,18 @@ export function openAnalysisJournalStore(storePath = ":memory:") {
     return { version: 1, candidates, followups };
   }
 
+  function getMigrationReport() {
+    return {
+      ...migrationReport,
+      derived: migrationReport.derived.map(entry => ({ ...entry, fields: [...entry.fields] })),
+      unresolved: migrationReport.unresolved.map(entry => ({
+        ...entry,
+        fields: [...entry.fields],
+        ...(entry.details ? { details: { ...entry.details } } : {}),
+      })),
+    };
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -549,9 +760,12 @@ export function openAnalysisJournalStore(storePath = ":memory:") {
     getFollowup,
     listFollowups,
     listMaturedFollowups,
+    listRetryableFollowups,
     resolveFollowup,
     summarizeFollowups,
     loadJournal,
+    getMigrationReport,
+    getLegacyTimingReport: getMigrationReport,
     close,
   };
 }
