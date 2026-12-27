@@ -67,6 +67,7 @@ test("collector 6-field fastRows are converted only from the verified collector 
   // Collector 6-field validation rejects duplicate, gapped, malformed or stale rows.
   assert.equal(adapter.adaptCollectorFastRows([[0, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 101], [FIVE_MIN * 2, 1, 1, 1, 1, 1]], fixture.capturedAt), null);
   assert.equal(adapter.adaptCollectorFastRows([[0, 1, 1, 1, 1]], fixture.capturedAt), null);
+  assert.equal(adapter.adaptCollectorFastRows([[0, 1, 1, 1, 1, 1]], fixture.capturedAt + 10 * FIVE_MIN), null);
   assert.equal(adapter.adaptCollectorFastRows([[0, 1, 1, 0.5, 1.5, 1]], fixture.capturedAt + 10 * FIVE_MIN), null);
 
   const collectorAdapted = adapter.adaptScanForJournal(cloneFixtureInput());
@@ -204,8 +205,8 @@ test("real collector scan adapts into SQLite with strategy separation, single ex
   assert.ok(Number.isFinite(btcMomentum.vwapDistancePct));
   assert.equal(btcMomentum.marketBreadth, fixture.scan.breadth);
   assert.equal(btcMomentum.journalSnapshot.score, 76);
-  assert.deepEqual(btcMomentum.journalSnapshot.strategies, ["momentum"]);
-  assert.deepEqual(btcBreakout.journalSnapshot.strategies, ["breakout"]);
+  assert.deepEqual(btcMomentum.journalSnapshot.strategies, ["momentum", "breakout"]);
+  assert.deepEqual(btcBreakout.journalSnapshot.strategies, ["momentum", "breakout"]);
   assert.equal(btcMomentum.hasMissingData, false);
 
   const ethPullback = store.getCandidate(candidateId(fixture.experimentId, "ETHUSDT", "pullback"));

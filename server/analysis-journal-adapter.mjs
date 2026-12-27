@@ -128,7 +128,10 @@ export function adaptCollectorFastRows(fastRows, capturedAt = null, periodMs = F
   }
   if (!Number.isSafeInteger(capturedAt)) return bars;
   const closed = bars.filter(bar => bar.t + periodMs <= capturedAt);
-  return closed.length ? closed : null;
+  if (!closed.length) return null;
+  const expectedLastOpen = Math.floor(capturedAt / periodMs) * periodMs - periodMs;
+  if (closed[closed.length - 1].t !== expectedLastOpen) return null;
+  return closed;
 }
 
 /**
@@ -342,16 +345,16 @@ function summarizeDecisionMap(decisionLines) {
   return map;
 }
 
-function decisionLineForCandidate(decisionMap, symbol, strategies) {
+function decisionLineForStrategy(decisionMap, symbol, strategy) {
   const lines = decisionMap.get(symbol) ?? [];
   const matching = lines.filter(line => {
     const explicit = explicitStrategies(line);
-    return explicit.length === 0 || explicit.some(strategy => strategies.includes(strategy));
+    return explicit.length === 0 || explicit.includes(strategy);
   });
   return matching.length ? matching[matching.length - 1] : null;
 }
 
-function resolveFinalOutcome(candidate, decisionLine, conflicts) {
+function resolveFinalOutcome(candidate, decisionLine, conflicts, conflictKeys = null) {
   const summaryOutcome = typeof candidate?.outcome === "string" && candidate.outcome.trim()
     ? candidate.outcome.trim()
     : null;
@@ -379,13 +382,26 @@ function resolveFinalOutcome(candidate, decisionLine, conflicts) {
     decisionOutcome !== "candidate" &&
     summaryOutcome !== decisionOutcome
   ) {
-    conflicts.push({
+    const conflict = {
       symbol: candidate?.symbol ?? null,
       summaryOutcome,
       decisionOutcome,
       chosen: chosen ?? null,
       source: source ?? null,
-    });
+    };
+    const key = conflictKeys
+      ? JSON.stringify([
+          conflict.symbol,
+          conflict.summaryOutcome,
+          conflict.decisionOutcome,
+          conflict.chosen,
+          conflict.source,
+        ])
+      : null;
+    if (!key || !conflictKeys.has(key)) {
+      conflicts.push(conflict);
+      if (key) conflictKeys.add(key);
+    }
   }
   return { outcome: chosen ?? null, source };
 }
@@ -495,6 +511,7 @@ export function adaptScanForJournal(input = {}) {
   const decisionLines = collectDecisionLines(input, state, summary);
   const decisionMap = summarizeDecisionMap(decisionLines);
   const conflicts = [];
+  const conflictKeys = new Set();
   const missingOutcome = [];
   const missingStrategy = [];
   const missingMarket = [];
@@ -528,40 +545,47 @@ export function adaptScanForJournal(input = {}) {
     if (!symbol) continue;
     coveredSymbols.add(symbol);
     const strategies = entryStrategies(rawCandidate);
-    const decisionLine = decisionLineForCandidate(decisionMap, symbol, strategies);
-    const final = resolveFinalOutcome(rawCandidate, decisionLine, conflicts);
-    if (!final.outcome) missingOutcome.push(symbol);
+    const strategyFinals = new Map();
+    let anyMissingOutcome = false;
+    for (const strategy of strategies) {
+      const decisionLine = decisionLineForStrategy(decisionMap, symbol, strategy);
+      const final = resolveFinalOutcome(rawCandidate, decisionLine, conflicts, conflictKeys);
+      strategyFinals.set(strategy, { decisionLine, final });
+      if (!final.outcome) anyMissingOutcome = true;
+    }
+    if (anyMissingOutcome) missingOutcome.push(symbol);
     const market = marketsBySymbol[symbol] ?? null;
     const metric = metricsBySymbol[symbol] ?? null;
     if (!market) missingMarket.push(symbol);
     if (strategies.length === 1 && strategies[0] === "unknown") missingStrategy.push(symbol);
-    const score = finiteOrNull(
-      rawCandidate.score ?? decisionLine?.score ?? market?.q?.score ?? null
-    );
-    const entryPrice = positiveOrNull(
-      market?.ask ?? rawCandidate.ask ?? rawCandidate.entryPrice ?? market?.q?.price
-    );
-    const rejectReason = final.outcome === "bought"
-      ? null
-      : typeof rawCandidate.rejectReason === "string" && rawCandidate.rejectReason.trim()
-        ? rawCandidate.rejectReason.trim()
-        : final.outcome;
     const ema21Reference = metric?.ema21Reference ?? null;
     const vwapReference = metric?.vwapReference ?? null;
-    const journalSnapshot = market?.q
-      ? TradeJournal.snapshot(
-          market.q,
-          strategies,
-          final.outcome,
-          null,
-          decisionTime,
-          { bid: market.bid, ask: market.ask, volume: market.volume, breadth }
-        )
-      : null;
 
     for (const strategy of strategies) {
+      const { decisionLine, final } = strategyFinals.get(strategy);
       coveredStrategyKeys.add(`${symbol}:${strategy}`);
       strategyCoverage[strategy] = (strategyCoverage[strategy] ?? 0) + 1;
+      const score = finiteOrNull(
+        rawCandidate.score ?? decisionLine?.score ?? market?.q?.score ?? null
+      );
+      const entryPrice = positiveOrNull(
+        market?.ask ?? rawCandidate.ask ?? rawCandidate.entryPrice ?? market?.q?.price
+      );
+      const rejectReason = final.outcome === "bought"
+        ? null
+        : typeof rawCandidate.rejectReason === "string" && rawCandidate.rejectReason.trim()
+          ? rawCandidate.rejectReason.trim()
+          : final.outcome;
+      const journalSnapshot = market?.q
+        ? TradeJournal.snapshot(
+            market.q,
+            strategies,
+            final.outcome,
+            null,
+            decisionTime,
+            { bid: market.bid, ask: market.ask, volume: market.volume, breadth }
+          )
+        : null;
       const candidate = {
         symbol,
         strategy,
@@ -594,8 +618,15 @@ export function adaptScanForJournal(input = {}) {
       }
       candidates.push(candidate);
     }
-    if (final.outcome === "bought") {
-      addBought(symbol, strategies, score, "scan_candidates");
+    const boughtStrategies = strategies.filter(
+      strategy => strategyFinals.get(strategy).final.outcome === "bought"
+    );
+    if (boughtStrategies.length) {
+      const firstLine = strategyFinals.get(boughtStrategies[0]).decisionLine;
+      const boughtScore = finiteOrNull(
+        rawCandidate.score ?? firstLine?.score ?? market?.q?.score ?? null
+      );
+      addBought(symbol, boughtStrategies, boughtScore, "scan_candidates");
     }
   }
 
@@ -784,7 +815,35 @@ export function ingestAnalysisScan(store, input) {
     throw new Error("Geçerli bir analiz günlüğü deposu gerekli.");
   }
   const adapted = adaptScanForJournal(input);
-  const stored = store.recordScanCandidates(adapted);
+  // Store expects one entry per symbol decision with its full strategy list so
+  // each per-strategy row keeps the complete execution snapshot. Deduplicate
+  // the already strategy-expanded adapter rows back into those symbol entries.
+  const groupedCandidates = [];
+  const seenGroups = new Set();
+  for (const candidate of adapted.candidates) {
+    const allStrategies = Array.isArray(candidate.allStrategies) && candidate.allStrategies.length
+      ? candidate.allStrategies
+      : [candidate.strategy];
+    const key = JSON.stringify([
+      candidate.symbol,
+      allStrategies,
+      candidate.outcome,
+      candidate.decision,
+      candidate.rejectReason,
+      candidate.score,
+      candidate.entryPrice,
+      candidate.decisionTime,
+      candidate.dataTime,
+    ]);
+    if (seenGroups.has(key)) continue;
+    seenGroups.add(key);
+    groupedCandidates.push({
+      ...candidate,
+      strategy: allStrategies[0],
+      strategies: allStrategies,
+    });
+  }
+  const stored = store.recordScanCandidates({ ...adapted, candidates: groupedCandidates });
   return {
     adapted,
     stored,
