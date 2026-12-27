@@ -1,0 +1,42 @@
+{
+  "experimentId": "exp-journal-fixture-v1",
+  "scan": {
+    "capturedAt": 1798358400000,
+    "quotedAt": 1798358405000,
+    "breadth": 0.62
+  },
+  "feeRate": 0.001,
+  "slippageRate": 0.0005,
+  "candidates": [
+    {
+      "symbol": "BTCUSDT",
+      "strategies": ["momentum", "breakout"],
+      "score": 82,
+      "outcome": "bought",
+      "entryPrice": 100
+    },
+    {
+      "symbol": "SOLUSDT",
+      "strategies": ["momentum"],
+      "score": 64,
+      "outcome": "score",
+      "entryPrice": 200
+    }
+  ],
+  "decisions": [
+    {
+      "symbol": "ADAUSDT",
+      "score": 55,
+      "outcome": "quality"
+    }
+  ],
+  "followups": {
+    "1hClose": {
+      "BTCUSDT": 102,
+      "SOLUSDT": null
+    },
+    "4hClose": {
+      "BTCUSDT": 99
+    }
+  }
+}
