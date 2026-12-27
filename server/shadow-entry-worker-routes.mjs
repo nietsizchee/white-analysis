@@ -31,6 +31,12 @@ import { validateScanSchema, computeScanHash, PAIR_CODE } from "../shared/collec
 export const ALLOWED_EXPERIMENT_ID = "multi-spot-paper-1000-20261225";
 export const ALLOWED_ACCOUNT_ID = "multi-spot-paper";
 
+// Active portfolio workspace (NOT the archive 'multi-spot-paper').
+// The CAS guard and paper snapshot reads MUST use this active workspace.
+export const ACTIVE_PAPER_WORKSPACE = "multi-spot-paper-1000-20261225";
+export const ARCHIVE_PAPER_WORKSPACE = "multi-spot-paper";
+export const CONTROL_WORKSPACE = "terminal-policy-v1";
+
 const FRAME_5M = 300_000;
 const RUNTIME_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_STATE_JSON_BYTES = 900_000; // D1 row size safety bound
@@ -107,22 +113,31 @@ function controlToHealthFrame(control) {
 
 function boundRuntimeState(evalResult) {
   const state = evalResult.state ?? {};
-  // Keep only essential fields to stay within D1 row size limits
+  // Keep ALL fields the evaluator needs in the next round (cloneEntryShadowState).
+  // Bounded to stay within D1 row size limits.
   const bounded = {
     version: state.version,
+    mode: state.mode,
+    accountId: state.accountId,
+    experimentId: state.experimentId,
+    mutatesPortfolio: state.mutatesPortfolio,
+    initialized: state.initialized,
     cash: state.cash,
     realized: state.realized,
     fees: state.fees,
-    initialized: state.initialized,
     profile: state.profile,
     session: state.session,
     positions: state.positions,
-    signals: (state.signals ?? []).slice(-200), // bounded
-    hourlyBuys: (state.hourlyBuys ?? []).slice(-100), // bounded
     closedPositions: (state.closedPositions ?? []).slice(-50),
+    signals: (state.signals ?? []).slice(-200),
+    hourlyBuys: (state.hourlyBuys ?? []).slice(-100),
+    session: state.session,
+    marks: state.marks,
+    lastQuotes: state.lastQuotes,
     evaluations: state.evaluations,
     lastRunAt: state.lastRunAt,
     lastSuccessAt: state.lastSuccessAt,
+    lastFailure: state.lastFailure,
   };
   const json = JSON.stringify(bounded);
   if (json.length > MAX_STATE_JSON_BYTES) {
@@ -212,7 +227,7 @@ export async function handleShadowEntryIngest(request, env, deps) {
   // -------------------------------------------------------------------------
   // READ 2: paper snapshot + healthForEvaluator (independent second read)
   // -------------------------------------------------------------------------
-  const paperBefore = await multiPaperLoad(db);
+  const paperBefore = await multiPaperLoad(db, ACTIVE_PAPER_WORKSPACE);
   const controlForEval = await readControl(db);
   const healthForEvaluator = controlToHealthFrame(controlForEval);
   const portfolioRevisionBefore = paperBefore?.revision;
@@ -272,8 +287,8 @@ export async function handleShadowEntryIngest(request, env, deps) {
       {
         accountId,
         experimentId,
-        healthBefore: healthForEvaluator, // independent second read
-        healthAfter: healthForEvaluator,  // will be replaced by third read below
+        healthBefore: healthBefore,      // READ 1 (first independent read)
+        healthAfter: healthForEvaluator, // READ 2 (second independent read)
         quoteResult,
         runId,
         now: () => Date.now(),
@@ -284,7 +299,7 @@ export async function handleShadowEntryIngest(request, env, deps) {
     // READ 3: healthAfter + paper revision (after evaluation)
     // -------------------------------------------------------------------------
     const controlAfter = await readControl(db);
-    const paperAfter = await multiPaperLoad(db);
+    const paperAfter = await multiPaperLoad(db, ACTIVE_PAPER_WORKSPACE);
     const healthAfter = controlToHealthFrame(controlAfter);
 
     // Fail-closed: if anything changed, do NOT commit
@@ -303,15 +318,16 @@ export async function handleShadowEntryIngest(request, env, deps) {
     }
 
     // -------------------------------------------------------------------------
-    // Verify lease still owned
+    // Verify lease still owned (use Date.now() at commit time)
     // -------------------------------------------------------------------------
+    const commitNow = Date.now();
     const leaseCheck = await db.prepare(
       "SELECT owner_run_id, lease_token, lease_generation, expires_at FROM shadow_entry_leases WHERE lock_key = ?"
     ).bind(lockKey).first();
     if (!leaseCheck || leaseCheck.owner_run_id !== runId ||
         leaseCheck.lease_token !== lease.leaseToken ||
         leaseCheck.lease_generation !== lease.leaseGeneration ||
-        leaseCheck.expires_at <= now) {
+        leaseCheck.expires_at <= commitNow) {
       throw new WorkerRouteError("lease_lost", "Lease kaybedildi; shadow commit iptal", 409);
     }
 
@@ -319,15 +335,41 @@ export async function handleShadowEntryIngest(request, env, deps) {
     // ATOMIC state persistence: single CAS statement on shadow_entry_runtime
     // -------------------------------------------------------------------------
     const { json: stateJson } = boundRuntimeState(evalResult);
+    // Bounded run/signal/report history stored in the same atomic JSON write.
+    // Previous history is preserved and appended (bounded to last 50 entries).
+    const prevReport = previousRuntime?.reportJson
+      ? JSON.parse(previousRuntime.reportJson)
+      : { runs: [], signals: [] };
     const reportJson = JSON.stringify({
-      status: evalResult.status,
-      buys: evalResult.buys?.length ?? 0,
-      rejected: evalResult.rejected?.length ?? 0,
-      gaps: evalResult.gaps?.length ?? 0,
-      evaluatedAt: now,
+      runs: [
+        ...(prevReport.runs ?? []),
+        {
+          runId,
+          status: evalResult.status,
+          buys: evalResult.buys?.length ?? 0,
+          rejected: evalResult.rejected?.length ?? 0,
+          gaps: evalResult.gaps?.length ?? 0,
+          evaluatedAt: commitNow,
+          serverQuoteVerified: false,
+          browserSimulation: true,
+        },
+      ].slice(-50),
+      signals: [
+        ...(prevReport.signals ?? []),
+        ...(evalResult.signals ?? []).map(s => ({
+          signalId: s.id,
+          symbol: s.symbol,
+          side: s.side ?? "BUY",
+          status: s.status,
+          reason: s.reason ?? null,
+          signalAt: s.signalAt ?? commitNow,
+          serverQuoteVerified: false,
+          browserSimulation: true,
+        })),
+      ].slice(-200),
     });
     const newRevision = (previousRuntime?.revision ?? 0) + 1;
-    const ttlExpiresAt = now + RUNTIME_TTL_MS;
+    const ttlExpiresAt = commitNow + RUNTIME_TTL_MS;
 
     // Single CAS statement with ALL guards in WHERE/EXISTS:
     // - Lease token/generation/expiry must match
@@ -355,7 +397,7 @@ export async function handleShadowEntryIngest(request, env, deps) {
            )
            AND EXISTS (
              SELECT 1 FROM white_paper
-             WHERE workspace = 'multi-spot-paper' AND revision = ?
+             WHERE workspace = 'multi-spot-paper-1000-20261225' AND revision = ?
            )
            AND EXISTS (
              SELECT 1 FROM white_paper
@@ -372,7 +414,7 @@ export async function handleShadowEntryIngest(request, env, deps) {
          )
          AND EXISTS (
            SELECT 1 FROM white_paper
-           WHERE workspace = 'multi-spot-paper' AND revision = ?
+           WHERE workspace = 'multi-spot-paper-1000-20261225' AND revision = ?
          )
          AND EXISTS (
            SELECT 1 FROM white_paper
@@ -381,18 +423,18 @@ export async function handleShadowEntryIngest(request, env, deps) {
 
     const casParams = previousRuntime
       ? [
-          scan5mBoundary, scanHash, stateJson, reportJson, now, ttlExpiresAt,
+          scan5mBoundary, scanHash, stateJson, reportJson, commitNow, ttlExpiresAt,
           accountId, experimentId,
           previousRuntime.revision,
           scan5mBoundary, scanHash,
-          lockKey, runId, lease.leaseToken, lease.leaseGeneration, now,
+          lockKey, runId, lease.leaseToken, lease.leaseGeneration, commitNow,
           portfolioRevisionBefore,
           controlForEval.revision,
         ]
       : [
           accountId, experimentId,
-          scan5mBoundary, scanHash, stateJson, reportJson, now, ttlExpiresAt,
-          lockKey, runId, lease.leaseToken, lease.leaseGeneration, now,
+          scan5mBoundary, scanHash, stateJson, reportJson, commitNow, ttlExpiresAt,
+          lockKey, runId, lease.leaseToken, lease.leaseGeneration, commitNow,
           portfolioRevisionBefore,
           controlForEval.revision,
         ];
@@ -403,62 +445,10 @@ export async function handleShadowEntryIngest(request, env, deps) {
     }
 
     // -------------------------------------------------------------------------
-    // Insert run + signals (after CAS succeeds — runtime state is source of truth)
+    // State and bounded run/signal/report history are stored in the SAME
+    // atomic CAS write on shadow_entry_runtime. No separate INSERTs.
+    // Report derives from shadow_entry_runtime.state_json + report_json.
     // -------------------------------------------------------------------------
-    await db.prepare(
-      `INSERT INTO shadow_entry_runs (
-        run_id, account_id, experiment_id, started_at, finished_at, status,
-        quote_status, evaluated, signals, buys, rejected, gaps, error_reason,
-        source, server_quote_verified, browser_simulation, is_simulated,
-        is_real_execution, meta_json, ttl_expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'browser', 0, 1, 1, 0, ?, ?)`
-    ).bind(
-      runId, accountId, experimentId, now, now, evalResult.status,
-      evalResult.quoteStatus ?? null,
-      evalResult.stats?.evaluated ?? 0,
-      evalResult.signals?.length ?? 0,
-      evalResult.buys?.length ?? 0,
-      evalResult.rejected?.length ?? 0,
-      evalResult.gaps?.length ?? 0,
-      evalResult.error?.reason ?? null,
-      evalResult.meta ? JSON.stringify(evalResult.meta) : null,
-      ttlExpiresAt
-    ).run();
-
-    for (const signal of evalResult.signals ?? []) {
-      await db.prepare(
-        `INSERT INTO shadow_entry_signals (
-          signal_id, run_id, account_id, experiment_id, symbol, side, signal_at,
-          candle_closed_at, fast_closed_at, status, reason, detail,
-          reference_price, live_bid, live_ask, live_ask_qty,
-          server_quote_verified, browser_simulation, is_simulated, ttl_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?)`
-      ).bind(
-        signal.id, runId, accountId, experimentId, signal.symbol,
-        signal.side ?? "BUY", signal.signalAt ?? now,
-        signal.candleClosedAt ?? null, signal.fastClosedAt ?? null,
-        signal.status, signal.reason ?? null, signal.detail ?? null,
-        signal.referencePrice ?? null, signal.liveBid ?? null,
-        signal.liveAsk ?? null, signal.liveAskQty ?? null,
-        ttlExpiresAt
-      ).run();
-    }
-
-    // Insert ingest record
-    await db.prepare(
-      `INSERT INTO shadow_entry_scan_ingest (
-        ingest_id, run_id, account_id, experiment_id, source,
-        server_quote_verified, browser_simulation, scan_hash,
-        captured_at, received_at, symbol_count, status, reject_reason, ttl_expires_at
-      ) VALUES (?, ?, ?, ?, 'browser', 0, 1, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      `ing-${scanHash.slice(0, 16)}`, runId, accountId, experimentId,
-      scanHash, enforcedScan.capturedAt, now,
-      enforcedScan.markets.length,
-      evalResult.status === "ok" ? "accepted" : "rejected",
-      evalResult.error?.reason ?? null,
-      ttlExpiresAt
-    ).run();
 
     await releaseShadowLease(db, lockKey, runId, lease.leaseToken);
 
@@ -490,7 +480,7 @@ export async function handleShadowEntryIngest(request, env, deps) {
 // ---------------------------------------------------------------------------
 
 export async function handleShadowEntryReport(request, env, deps) {
-  const { loadShadowRuntime, loadShadowSignals } = deps;
+  const { loadShadowRuntime } = deps;
   if (!env.DB) throw new WorkerRouteError("db_unavailable", "D1 veritabanı kullanılamıyor", 503);
 
   const runtime = await loadShadowRuntime(env.DB, ALLOWED_ACCOUNT_ID, ALLOWED_EXPERIMENT_ID);
@@ -507,9 +497,8 @@ export async function handleShadowEntryReport(request, env, deps) {
     };
   }
 
-  const signals = await loadShadowSignals(env.DB, ALLOWED_ACCOUNT_ID, ALLOWED_EXPERIMENT_ID);
   const state = JSON.parse(runtime.stateJson);
-  const report = JSON.parse(runtime.reportJson ?? "{}");
+  const reportData = JSON.parse(runtime.reportJson ?? '{"runs":[],"signals":[]}');
 
   return {
     experimentId: ALLOWED_EXPERIMENT_ID,
@@ -523,23 +512,18 @@ export async function handleShadowEntryReport(request, env, deps) {
       evaluations: state.evaluations,
       positionCount: Object.keys(state.positions ?? {}).length,
       signalCount: (state.signals ?? []).length,
+      hasOpenPositions: Object.keys(state.positions ?? {}).length > 0,
     },
     summary: {
-      totalBuys: report.buys ?? 0,
-      totalRejected: report.rejected ?? 0,
-      totalGaps: report.gaps ?? 0,
+      totalRuns: (reportData.runs ?? []).length,
+      totalBuys: (reportData.runs ?? []).reduce((s, r) => s + (r.buys ?? 0), 0),
+      totalRejected: (reportData.runs ?? []).reduce((s, r) => s + (r.rejected ?? 0), 0),
+      totalGaps: (reportData.runs ?? []).reduce((s, r) => s + (r.gaps ?? 0), 0),
       browserSimulated: true,
       anyServerVerified: false,
     },
-    recentSignals: signals.slice(0, 20).map(s => ({
-      symbol: s.symbol,
-      side: s.side,
-      status: s.status,
-      reason: s.reason,
-      signalAt: s.signal_at,
-      serverQuoteVerified: s.server_quote_verified === 1,
-      browserSimulation: s.browser_simulation === 1,
-    })),
+    recentRuns: (reportData.runs ?? []).slice(-10).reverse(),
+    recentSignals: (reportData.signals ?? []).slice(-20).reverse(),
     disclaimer: "Shadow simulation only. No real orders. Browser-sourced data is not server-verified.",
   };
 }
