@@ -443,9 +443,11 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     portfolio.initialCash,
     portfolio.initialCapital,
     portfolio.capital,
+    portfolio.startingCapital,
     profileSource.initialCash,
     profileSource.initialCapital,
-    profileSource.capital
+    profileSource.capital,
+    profileSource.startingCapital
   );
   if (rawInitialCash === undefined) {
     return unverified("ambiguous_initial_capital", "unverified_profile", {
@@ -471,9 +473,11 @@ export function resolveVerifiedEntryProfile(portfolio, options = {}) {
     portfolio.maxTradeUsdt,
     portfolio.maxOrderUsdt,
     portfolio.tradeCap,
+    portfolio.maxOrder,
     profileSource.maxTradeUsdt,
     profileSource.maxOrderUsdt,
-    profileSource.tradeCap
+    profileSource.tradeCap,
+    profileSource.maxOrder
   );
   if (rawMaxTrade === undefined) {
     return unverified("ambiguous_max_trade_usdt", "unverified_profile", {

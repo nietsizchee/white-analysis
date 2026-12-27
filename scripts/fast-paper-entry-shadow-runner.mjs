@@ -46,6 +46,7 @@ export const DEFAULT_ENTRY_SHADOW_RUNNER_CONFIG = Object.freeze({
   reportPath: null,
   scanPath: null,
   portfolioSnapshotPath: null,
+  healthPath: null,
   policy: null,
   trail: false,
   smoothing: "simple",
@@ -141,6 +142,7 @@ export function resolveEntryRunnerConfig(input = {}) {
   for (const [field, label] of [
     ["scanPath", "scanPath"],
     ["portfolioSnapshotPath", "portfolioSnapshotPath"],
+    ["healthPath", "healthPath"],
     ["storePath", "storePath"],
   ]) {
     if (cfg[field] !== null && cfg[field] !== undefined) {
@@ -205,6 +207,13 @@ export async function runOneShotEntryShadow(rawConfig = {}, deps = {}) {
     }
     scan = readLocalJson(config.scanPath, "scanPath");
   }
+  let healthBefore = deps.healthBefore ?? null;
+  let healthAfter = deps.healthAfter ?? null;
+  if ((healthBefore === null || healthAfter === null) && config.healthPath) {
+    const health = readLocalJson(config.healthPath, "healthPath");
+    healthBefore = healthBefore ?? health;
+    healthAfter = healthAfter ?? health;
+  }
 
   const quoteClient = deps.quoteClient ?? createEntryShadowQuoteClient(config, {
     exchange: deps.exchange,
@@ -232,6 +241,8 @@ export async function runOneShotEntryShadow(rawConfig = {}, deps = {}) {
       quoteClient,
       now: deps.now,
       runId: deps.runId,
+      healthBefore,
+      healthAfter,
     });
     const report = result.report ?? store.buildComparisonReport(config.accountId, config.experimentId, {
       comparisonWindowMs: config.comparisonWindowMs,

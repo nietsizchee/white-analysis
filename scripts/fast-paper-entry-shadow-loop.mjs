@@ -424,6 +424,8 @@ export async function runFastPaperEntryShadowLoop(rawConfig = {}, deps = {}) {
         comparisonWindowMs: config.comparisonWindowMs,
         quoteClient,
         now: clock,
+        healthBefore: input?.healthBefore ?? null,
+        healthAfter: input?.healthAfter ?? null,
       });
 
       const sample = {

@@ -14,7 +14,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   DEFAULT_COMPARISON_WINDOW_MS,
   DEFAULT_EXPERIMENT_ID,
-  PAPER_INITIAL_CASH,
+  ACTIVE_INITIAL_CASH,
   SIMULATION_DISCLAIMER,
   buildEntryComparisonReport,
   createEntryShadowState,
@@ -757,7 +757,7 @@ export function openEntryShadowStore(storePath = ":memory:", { jsonlPath = null 
         ).run(
           run.accountId,
           run.experimentId,
-          Number.isFinite(scopeState.cash) ? scopeState.cash : PAPER_INITIAL_CASH,
+          Number.isFinite(scopeState.cash) ? scopeState.cash : ACTIVE_INITIAL_CASH,
           Number.isFinite(scopeState.realized) ? scopeState.realized : 0,
           Number.isFinite(scopeState.fees) ? scopeState.fees : 0,
           scopeState.session ? JSON.stringify(scopeState.session) : null,
