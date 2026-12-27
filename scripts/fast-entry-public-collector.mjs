@@ -6,17 +6,19 @@
 //
 // Guarantees:
 // - Fail closed on missing, malformed, stale, or future candles/quotes.
-// - Closed candles only; each timeframe is cached by its boundary so repeated
-//   5-minute loop samples do not refetch unchanged data.
-// - Bounded request budget and concurrency; 418/429/451 backoff with
-//   Retry-After is delegated to web/exchange.js.
+// - Closed candles only; 1h and 5m are cached by timeframe boundary so repeated
+//   5-minute loop samples do not refetch unchanged data. 15m is aggregated
+//   internally by MultiStrategy from 5m rows; 4h trend derives from 1h
+//   technicals — no separate 15m/4h klines are fetched.
+// - Real Binance request-weight accounting with a rolling 60-second window,
+//   per-scan counter reset, atomic reservation across concurrent workers, and
+//   bounded concurrency. 418/429/451 stops all workers via a shared block.
 // - Produces a scan object consumed by server/paper-fast-entry-shadow.mjs.
 
 import {
   DEFAULT_MAX_FUTURE_MS,
   DEFAULT_MAX_QUOTE_AGE_MS,
   DEFAULT_MAX_SCAN_AGE_MS,
-  MAX_ENTRY_DEVIATION,
   MIN_VOLUME_USDT,
   MAX_SPREAD_RATIO,
 } from "../server/paper-fast-entry-shadow.mjs";
@@ -30,6 +32,28 @@ export const FRAME_MS = Object.freeze({
   "4h": 14_400_000,
 });
 
+// Binance public API request weights (per API documentation).
+// klines: weight 1 for limit<=100, 2 for limit<=500, 5 for limit<=1000.
+// bookTicker: weight 1 for single/no symbol, 3 for symbols array.
+// time/exchangeInfo/24hr (no symbol): weight 1.
+export function klineWeight(limit) {
+  if (limit <= 100) return 1;
+  if (limit <= 500) return 2;
+  return 5;
+}
+export function bookTickerWeight(symbolCount) {
+  if (symbolCount <= 1) return 1;
+  return 3;
+}
+export const ENDPOINT_WEIGHTS = Object.freeze({
+  time: 1,
+  exchangeInfo: 1,
+  ticker24hr: 1,
+});
+
+export const ROLLING_WINDOW_MS = 60_000;
+export const DEFAULT_MAX_WEIGHT_PER_MINUTE = 1200;
+
 export const COLLECTOR_DEFAULTS = Object.freeze({
   spotOrigin: COLLECTOR_SPOT_ORIGIN,
   minVolumeUsdt: MIN_VOLUME_USDT,
@@ -37,16 +61,15 @@ export const COLLECTOR_DEFAULTS = Object.freeze({
   maxTickerAgeMs: 120_000,
   hourlyLimit: 240,
   fastLimit: 96,
-  fifteenLimit: 96,
-  fourHourLimit: 96,
   maxParallel: 2,
-  requestBudget: 20,
+  maxWeightPerMinute: DEFAULT_MAX_WEIGHT_PER_MINUTE,
   minRequestIntervalMs: 120,
   quoteTimeoutMs: 5_000,
   maxQuoteAgeMs: DEFAULT_MAX_QUOTE_AGE_MS,
   maxFutureMs: DEFAULT_MAX_FUTURE_MS,
   maxScanAgeMs: DEFAULT_MAX_SCAN_AGE_MS,
-  maxTickerRows: 2000,
+  bookTickerBatchSize: 100,
+  cacheMaxEntries: 5000,
 });
 
 const PAIR_CODE = /^[\p{Lu}\p{Lo}0-9]{1,30}USDT$/u;
@@ -94,18 +117,21 @@ function toFastRow(candle) {
   return [candle.openTime, candle.open, candle.high, candle.low, candle.close, candle.baseVolume];
 }
 
-function toTechnicalRow(candle) {
-  return [candle.openTime, candle.open, candle.high, candle.low, candle.close, candle.quoteVolume];
-}
-
 export function createPublicSpotCollector({
-  exchange,
+  exchange = null,
   now = () => Date.now(),
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   defaults = {},
 } = {}) {
-  if (!exchange || typeof exchange.read !== "function") {
-    throw new Error("Kamuya açık Spot exchange istemcisi gereklidir.");
+  let exchangeClient = exchange;
+  if (!exchangeClient) {
+    // Lazy import of the default exchange client to avoid circular deps.
+    throw new Error(
+      "exchange istemcisi gerekli. SpotExchange.create() ile oluşturulmuş bir istemci verin."
+    );
+  }
+  if (typeof exchangeClient.read !== "function") {
+    throw new Error("Geçerli exchange.read() fonksiyonu gerekli.");
   }
   const cfg = { ...COLLECTOR_DEFAULTS, ...defaults };
   if (cfg.spotOrigin !== COLLECTOR_SPOT_ORIGIN) {
@@ -113,23 +139,59 @@ export function createPublicSpotCollector({
   }
 
   const candleCache = new Map();
-  const quoteCache = new Map();
-  let requestCount = 0;
   let nextRequestAt = 0;
   let blockedUntil = 0;
   let blockedReason = null;
-  const stats = {
-    requests: 0,
-    cacheHits: 0,
-    candleFetches: 0,
-    quoteFetches: 0,
-    budgetExhausted: false,
-    rateLimited: false,
-    restrictedLocation: false,
-  };
+
+  // Per-scan state (reset at the start of every collectScan).
+  let scanRequests = 0;
+  let scanWeight = 0;
+  let scanCacheHits = 0;
+  let scanCandleFetches = 0;
+  let scanQuoteFetches = 0;
+  let scanBudgetExhausted = false;
+  let scanRateLimited = false;
+  let scanRestrictedLocation = false;
+
+  // Rolling 60-second weight window for rate-limit safety.
+  const weightWindow = [];
 
   function clock() {
     return typeof now === "function" ? now() : now ?? Date.now();
+  }
+
+  function pruneWeightWindow() {
+    const cutoff = clock() - ROLLING_WINDOW_MS;
+    while (weightWindow.length && weightWindow[0].at <= cutoff) weightWindow.shift();
+  }
+
+  function windowWeight() {
+    pruneWeightWindow();
+    let sum = 0;
+    for (const entry of weightWindow) sum += entry.weight;
+    return sum;
+  }
+
+  // Atomic reservation: synchronous check-and-record so concurrent workers
+  // cannot overshoot the rolling-minute budget.
+  function reserveWeight(weight, label) {
+    if (blockedUntil > clock()) {
+      const err = new Error(`İstek sınırı: ${blockedReason ?? "rate_limited"}`);
+      err.httpStatus = blockedReason === "restricted_location" ? 451 : 429;
+      err.retryAt = blockedUntil;
+      throw err;
+    }
+    pruneWeightWindow();
+    const current = weightWindow.reduce((sum, e) => sum + e.weight, 0);
+    if (current + weight > cfg.maxWeightPerMinute) {
+      scanBudgetExhausted = true;
+      const err = new Error(`Rolling dakika bütçesi aşılacak (${label}): ${current}+${weight}>${cfg.maxWeightPerMinute}`);
+      err.code = "budget_exhausted";
+      throw err;
+    }
+    weightWindow.push({ at: clock(), weight, label });
+    scanWeight += weight;
+    scanRequests += 1;
   }
 
   function checkBlock() {
@@ -145,43 +207,57 @@ export function createPublicSpotCollector({
     const status = Number.isInteger(error?.httpStatus) ? error.httpStatus : null;
     const retryAt = Number.isSafeInteger(error?.retryAt) ? error.retryAt : null;
     if (status === 451) {
-      stats.restrictedLocation = true;
+      scanRestrictedLocation = true;
       blockedReason = "restricted_location";
       blockedUntil = retryAt ?? clock() + 300_000;
     } else if (status === 418 || status === 429) {
-      stats.rateLimited = true;
+      scanRateLimited = true;
       blockedReason = "rate_limited";
       blockedUntil = retryAt ?? clock() + 60_000;
     }
   }
 
-  async function throttledRead(url, { timeout = cfg.quoteTimeoutMs, budget = true } = {}) {
+  async function throttledRead(url, weight, { timeout = cfg.quoteTimeoutMs } = {}) {
     checkBlock();
-    if (budget && requestCount >= cfg.requestBudget) {
-      stats.budgetExhausted = true;
-      const err = new Error("İstek bütçesi tükenildi.");
-      err.code = "budget_exhausted";
-      throw err;
-    }
+    reserveWeight(weight, url.pathname);
     const wait = nextRequestAt - clock();
     if (wait > 0) await sleep(wait);
     checkBlock();
     const startedAt = clock();
     nextRequestAt = startedAt + cfg.minRequestIntervalMs;
-    requestCount += 1;
-    stats.requests += 1;
     try {
-      return await exchange.read(url, { timeout, attempts: 2 });
+      return await exchangeClient.read(url, { timeout, attempts: 2 });
     } catch (error) {
       markBlocked(error);
       throw error;
     }
   }
 
+  function pruneCandleCache() {
+    if (candleCache.size <= cfg.cacheMaxEntries) return;
+    const entries = [...candleCache.entries()];
+    entries.sort((a, b) => a[1].fetchedAt - b[1].fetchedAt);
+    const removeCount = candleCache.size - cfg.cacheMaxEntries + 100;
+    for (let i = 0; i < removeCount && i < entries.length; i++) {
+      candleCache.delete(entries[i][0]);
+    }
+  }
+
+  function pruneOldBoundaries(symbol, interval, currentBoundary) {
+    const prefix = `${symbol}:${interval}:`;
+    for (const key of [...candleCache.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const boundary = Number(key.slice(prefix.length));
+      if (Number.isSafeInteger(boundary) && boundary < currentBoundary) {
+        candleCache.delete(key);
+      }
+    }
+  }
+
   async function fetchServerTime() {
     const url = new URL("/api/v3/time", cfg.spotOrigin);
     const before = clock();
-    const data = await throttledRead(url, { timeout: 3_500 });
+    const data = await throttledRead(url, ENDPOINT_WEIGHTS.time, { timeout: 3_500 });
     const after = clock();
     const serverTime = data?.serverTime;
     if (!isSafeTime(serverTime)) {
@@ -206,8 +282,8 @@ export function createPublicSpotCollector({
     tickersUrl.searchParams.set("symbolStatus", "TRADING");
 
     const [info, tickers] = await Promise.all([
-      throttledRead(infoUrl, { timeout: 8_000 }),
-      throttledRead(tickersUrl, { timeout: 8_000 }),
+      throttledRead(infoUrl, ENDPOINT_WEIGHTS.exchangeInfo, { timeout: 8_000 }),
+      throttledRead(tickersUrl, ENDPOINT_WEIGHTS.ticker24hr, { timeout: 8_000 }),
     ]);
 
     if (!info || !Array.isArray(info.symbols)) {
@@ -296,15 +372,10 @@ export function createPublicSpotCollector({
     const key = cacheKey(symbol, interval, boundary);
     const cached = candleCache.get(key);
     if (cached && cached.rows.length === limit) {
-      stats.cacheHits += 1;
+      scanCacheHits += 1;
       return cached.rows;
     }
-    if (requestCount >= cfg.requestBudget) {
-      stats.budgetExhausted = true;
-      const err = new Error("İstek bütçesi tükenildi.");
-      err.code = "budget_exhausted";
-      throw err;
-    }
+    pruneOldBoundaries(symbol, interval, boundary);
 
     const url = new URL("/api/v3/klines", cfg.spotOrigin);
     url.search = new URLSearchParams({
@@ -313,8 +384,8 @@ export function createPublicSpotCollector({
       limit: String(limit),
       endTime: String(boundary - 1),
     });
-    stats.candleFetches += 1;
-    const raw = await throttledRead(url, { timeout: 10_000 });
+    scanCandleFetches += 1;
+    const raw = await throttledRead(url, klineWeight(limit), { timeout: 10_000 });
     if (!Array.isArray(raw) || raw.length !== limit) {
       const err = new Error(`Eksik mum verisi: ${symbol} ${interval}`);
       err.code = "incomplete_candles";
@@ -337,6 +408,7 @@ export function createPublicSpotCollector({
       throw err;
     }
     candleCache.set(key, { rows: candles, boundary, fetchedAt: clock() });
+    pruneCandleCache();
     return candles;
   }
 
@@ -344,18 +416,14 @@ export function createPublicSpotCollector({
     const unique = [...new Set(symbols.filter(s => PAIR_CODE.test(s)))];
     if (!unique.length) return new Map();
     const quotes = new Map();
-    const batchSize = 100;
+    const batchSize = cfg.bookTickerBatchSize;
     for (let i = 0; i < unique.length; i += batchSize) {
-      if (requestCount >= cfg.requestBudget) {
-        stats.budgetExhausted = true;
-        break;
-      }
       const chunk = unique.slice(i, i + batchSize);
       const url = new URL("/api/v3/ticker/bookTicker", cfg.spotOrigin);
       url.searchParams.set("symbols", JSON.stringify(chunk));
-      stats.quoteFetches += 1;
+      scanQuoteFetches += 1;
       const before = clock();
-      const rows = await throttledRead(url, { timeout: cfg.quoteTimeoutMs });
+      const rows = await throttledRead(url, bookTickerWeight(chunk.length), { timeout: cfg.quoteTimeoutMs });
       const receivedAt = clock();
       if (!Array.isArray(rows)) {
         const err = new Error("bookTicker geçersiz.");
@@ -392,141 +460,171 @@ export function createPublicSpotCollector({
     return quotes;
   }
 
+  function resetScanCounters() {
+    scanRequests = 0;
+    scanWeight = 0;
+    scanCacheHits = 0;
+    scanCandleFetches = 0;
+    scanQuoteFetches = 0;
+    scanBudgetExhausted = false;
+    scanRateLimited = false;
+    scanRestrictedLocation = false;
+  }
+
   async function collectScan({
     alwaysInclude = [],
     multiFrame = true,
-    requestBudget = cfg.requestBudget,
   } = {}) {
-    const budget = Number.isSafeInteger(requestBudget) && requestBudget >= 0
-      ? Math.min(requestBudget, cfg.requestBudget)
-      : cfg.requestBudget;
-    const savedBudget = cfg.requestBudget;
-    cfg.requestBudget = budget;
-    try {
-      const { serverTime, receivedAt } = await fetchServerTime();
-      const capturedAt = serverTime;
-      const { active, market, eligible, excluded, breadth, universe } =
-        await fetchActiveMarkets(capturedAt);
+    resetScanCounters();
+    const { serverTime, receivedAt } = await fetchServerTime();
+    const capturedAt = serverTime;
+    const { active, market, eligible, excluded, breadth, universe } =
+      await fetchActiveMarkets(capturedAt);
 
-      const required = new Set([
-        "BTCUSDT",
-        ...alwaysInclude.filter(s => PAIR_CODE.test(s)),
-      ]);
-      for (const symbol of required) {
-        if (!market.has(symbol)) {
-          const err = new Error(`Zorunlu piyasa eksik: ${symbol}`);
-          err.code = "missing_required_market";
-          throw err;
-        }
+    // Prioritize BTC and explicitly required symbols; no symbol disappears silently.
+    const required = new Set([
+      "BTCUSDT",
+      ...alwaysInclude.filter(s => PAIR_CODE.test(s)),
+    ]);
+    for (const symbol of required) {
+      if (!market.has(symbol)) {
+        const err = new Error(`Zorunlu piyasa eksik: ${symbol}`);
+        err.code = "missing_required_market";
+        throw err;
       }
-
-      const targets = [...new Set([...eligible, ...required])].sort();
-      const hourlyBoundary = Math.floor(capturedAt / FRAME_MS["1h"]) * FRAME_MS["1h"];
-      const fastBoundary = Math.floor(capturedAt / FRAME_MS["5m"]) * FRAME_MS["5m"];
-      const fifteenBoundary = Math.floor(capturedAt / FRAME_MS["15m"]) * FRAME_MS["15m"];
-      const fourHourBoundary = Math.floor(capturedAt / FRAME_MS["4h"]) * FRAME_MS["4h"];
-
-      const markets = [];
-      const gaps = [];
-      const parallel = Math.max(1, Math.min(cfg.maxParallel, 4));
-      let cursor = 0;
-
-      async function worker() {
-        while (cursor < targets.length) {
-          const index = cursor;
-          cursor += 1;
-          const symbol = targets[index];
-          try {
-            checkBlock();
-            const ticker = market.get(symbol);
-            const bid = finitePositive(Number(ticker?.bidPrice));
-            const ask = finitePositive(Number(ticker?.askPrice));
-            const volume = finiteNonNegative(Number(ticker?.quoteVolume));
-            if (bid === null || ask === null || volume === null || ask < bid) {
-              gaps.push({ symbol, reason: "invalid_ticker" });
-              continue;
-            }
-
-            const hourlyCandles = await fetchCandles(symbol, "1h", cfg.hourlyLimit, hourlyBoundary);
-            // Cache 15m/1h/4h closed candles by timeframe boundary for reuse.
-            await fetchCandles(symbol, "15m", cfg.fifteenLimit, fifteenBoundary).catch(() => null);
-            await fetchCandles(symbol, "4h", cfg.fourHourLimit, fourHourBoundary).catch(() => null);
-
-            let fastRows = null;
-            if (multiFrame) {
-              const fastCandles = await fetchCandles(symbol, "5m", cfg.fastLimit, fastBoundary);
-              fastRows = fastCandles.map(toFastRow);
-            }
-
-            markets.push({
-              symbol,
-              bid,
-              ask,
-              volume,
-              rows: hourlyCandles.map(toHourlyRow),
-              fastRows,
-            });
-          } catch (error) {
-            if (error?.code === "budget_exhausted" || error?.httpStatus === 418 || error?.httpStatus === 429) {
-              throw error;
-            }
-            gaps.push({ symbol, reason: error?.code ?? "candle_error" });
-          }
-        }
-      }
-
-      await Promise.all(Array.from({ length: parallel }, () => worker()));
-
-      const quoteSymbols = markets.map(m => m.symbol);
-      const quotes = await fetchBookTicker(quoteSymbols);
-      const quotedAt = clock();
-      for (const item of markets) {
-        const quote = quotes.get(item.symbol);
-        if (!quote) {
-          gaps.push({ symbol: item.symbol, reason: "missing_live_quote" });
-          continue;
-        }
-        item.bid = quote.bid;
-        item.ask = quote.ask;
-        item.askQty = quote.askQty;
-        item.bidQty = quote.bidQty;
-      }
-
-      const complete = gaps.length === 0 && markets.length === targets.length;
-      return {
-        capturedAt,
-        quotedAt,
-        multiFrame,
-        universe,
-        eligible: eligible.size,
-        complete,
-        excluded,
-        breadth,
-        markets,
-        gaps,
-        meta: {
-          requests: stats.requests,
-          cacheHits: stats.cacheHits,
-          candleFetches: stats.candleFetches,
-          quoteFetches: stats.quoteFetches,
-          budgetExhausted: stats.budgetExhausted,
-          rateLimited: stats.rateLimited,
-          restrictedLocation: stats.restrictedLocation,
-          serverTimeOffsetMs: receivedAt - capturedAt,
-        },
-      };
-    } finally {
-      cfg.requestBudget = savedBudget;
     }
+
+    // BTC first, then required, then remaining eligible alphabetically.
+    const targets = [
+      ...["BTCUSDT"].filter(s => required.has(s) || eligible.has(s)),
+      ...[...required].filter(s => s !== "BTCUSDT").sort(),
+      ...[...eligible].filter(s => s !== "BTCUSDT" && !required.has(s)).sort(),
+    ];
+
+    const hourlyBoundary = Math.floor(capturedAt / FRAME_MS["1h"]) * FRAME_MS["1h"];
+    const fastBoundary = Math.floor(capturedAt / FRAME_MS["5m"]) * FRAME_MS["5m"];
+
+    const markets = [];
+    const gaps = [];
+    const parallel = Math.max(1, Math.min(cfg.maxParallel, 4));
+    let cursor = 0;
+    let fatalError = null;
+
+    async function worker() {
+      while (cursor < targets.length && !fatalError) {
+        checkBlock();
+        const index = cursor;
+        cursor += 1;
+        const symbol = targets[index];
+        try {
+          const ticker = market.get(symbol);
+          const bid = finitePositive(Number(ticker?.bidPrice));
+          const ask = finitePositive(Number(ticker?.askPrice));
+          const volume = finiteNonNegative(Number(ticker?.quoteVolume));
+          if (bid === null || ask === null || volume === null || ask < bid) {
+            gaps.push({ symbol, reason: "invalid_ticker" });
+            continue;
+          }
+
+          const hourlyCandles = await fetchCandles(symbol, "1h", cfg.hourlyLimit, hourlyBoundary);
+
+          let fastRows = null;
+          if (multiFrame) {
+            const fastCandles = await fetchCandles(symbol, "5m", cfg.fastLimit, fastBoundary);
+            fastRows = fastCandles.map(toFastRow);
+          }
+
+          markets.push({
+            symbol,
+            bid,
+            ask,
+            volume,
+            rows: hourlyCandles.map(toHourlyRow),
+            fastRows,
+          });
+        } catch (error) {
+          if (error?.code === "budget_exhausted" ||
+              error?.httpStatus === 418 || error?.httpStatus === 429 || error?.httpStatus === 451) {
+            fatalError = error;
+            return;
+          }
+          gaps.push({ symbol, reason: error?.code ?? "candle_error" });
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: parallel }, () => worker()));
+    if (fatalError) throw fatalError;
+
+    const quoteSymbols = markets.map(m => m.symbol);
+    const quotes = await fetchBookTicker(quoteSymbols);
+    const quotedAt = clock();
+    for (const item of markets) {
+      const quote = quotes.get(item.symbol);
+      if (!quote) {
+        gaps.push({ symbol: item.symbol, reason: "missing_live_quote" });
+        continue;
+      }
+      item.bid = quote.bid;
+      item.ask = quote.ask;
+      item.askQty = quote.askQty;
+      item.bidQty = quote.bidQty;
+    }
+
+    const complete = gaps.length === 0 && markets.length === targets.length;
+    return {
+      capturedAt,
+      quotedAt,
+      multiFrame,
+      universe,
+      eligible: eligible.size,
+      complete,
+      excluded,
+      breadth,
+      markets,
+      gaps,
+      coverage: {
+        targets: targets.length,
+        collected: markets.length,
+        missing: gaps.length,
+        btcIncluded: markets.some(m => m.symbol === "BTCUSDT"),
+        requiredIncluded: [...required].every(s => markets.some(m => m.symbol === s)),
+      },
+      meta: {
+        requests: scanRequests,
+        weight: scanWeight,
+        cacheHits: scanCacheHits,
+        candleFetches: scanCandleFetches,
+        quoteFetches: scanQuoteFetches,
+        budgetExhausted: scanBudgetExhausted,
+        rateLimited: scanRateLimited,
+        restrictedLocation: scanRestrictedLocation,
+        serverTimeOffsetMs: receivedAt - capturedAt,
+        windowWeight: windowWeight(),
+      },
+    };
   }
 
   function getStats() {
-    return { ...stats, blockedUntil, blockedReason, cachedCandles: candleCache.size };
+    return {
+      scanRequests,
+      scanWeight,
+      scanCacheHits,
+      scanCandleFetches,
+      scanQuoteFetches,
+      scanBudgetExhausted,
+      scanRateLimited,
+      scanRestrictedLocation,
+      blockedUntil,
+      blockedReason,
+      cachedCandles: candleCache.size,
+      windowWeight: windowWeight(),
+    };
   }
 
   function clearCaches() {
     candleCache.clear();
-    quoteCache.clear();
+    weightWindow.length = 0;
   }
 
   return {
@@ -540,33 +638,38 @@ export function createPublicSpotCollector({
   };
 }
 
-export function createCollectorInputProvider(collector, {
+export async function createCollectorInputProvider(collector, {
   portfolioSnapshotPath = null,
   healthBeforePath = null,
   healthAfterPath = null,
   readLocalJson = null,
   alwaysInclude = [],
   multiFrame = true,
-  requestBudget = undefined,
 } = {}) {
   if (!collector || typeof collector.collectScan !== "function") {
     throw new Error("Geçerli public Spot collector gereklidir.");
   }
-  const readJson = readLocalJson ?? ((filePath) => {
-    // Lazy require to keep this module isomorphic.
-    const fs = require("node:fs");
-    const path = require("node:path");
-    return JSON.parse(fs.readFileSync(path.resolve(filePath), "utf8"));
-  });
+  let readJson = readLocalJson;
+  if (!readJson) {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    readJson = (filePath) =>
+      JSON.parse(fs.readFileSync(path.resolve(filePath), "utf8"));
+  }
 
   return async function readCollectorInput() {
     if (!portfolioSnapshotPath) {
       throw new Error("portfolioSnapshotPath gereklidir.");
     }
-    const portfolio = readJson(portfolioSnapshotPath);
+    // Independent fresh reads in strict order:
+    // 1. healthBefore BEFORE portfolio and scan
+    // 2. portfolio snapshot
+    // 3. scan collection
+    // 4. healthAfter AFTER scan
     const healthBefore = healthBeforePath ? readJson(healthBeforePath) : null;
+    const portfolio = readJson(portfolioSnapshotPath);
+    const scan = await collector.collectScan({ alwaysInclude, multiFrame });
     const healthAfter = healthAfterPath ? readJson(healthAfterPath) : null;
-    const scan = await collector.collectScan({ alwaysInclude, multiFrame, requestBudget });
     return { scan, portfolio, healthBefore, healthAfter };
   };
 }

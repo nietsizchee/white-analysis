@@ -34,6 +34,7 @@ import {
   runPersistentFastPaperEntryShadow,
 } from "../server/paper-fast-entry-shadow.mjs";
 import { openEntryShadowStore, writeJsonAtomic } from "../server/paper-entry-shadow-store.mjs";
+import SpotExchange from "../web/exchange.js";
 import {
   createPublicSpotCollector,
   createCollectorInputProvider,
@@ -62,7 +63,7 @@ export const DEFAULT_ENTRY_SHADOW_LOOP_CONFIG = Object.freeze({
   healthBeforePath: null,
   healthAfterPath: null,
   useCollector: false,
-  collectorRequestBudget: COLLECTOR_DEFAULTS.requestBudget,
+  collectorMaxWeightPerMinute: COLLECTOR_DEFAULTS.maxWeightPerMinute,
   collectorMaxParallel: COLLECTOR_DEFAULTS.maxParallel,
   sampleIntervalMs: DEFAULT_ENTRY_LOOP_SAMPLE_INTERVAL_MS,
   maxDurationMs: DEFAULT_ENTRY_LOOP_MAX_DURATION_MS,
@@ -176,8 +177,8 @@ export function resolveEntryLoopConfig(input = {}) {
   if (typeof cfg.useCollector !== "boolean") {
     throw new Error("Gölge döngü useCollector boolean olmalıdır.");
   }
-  if (!Number.isSafeInteger(cfg.collectorRequestBudget) || cfg.collectorRequestBudget < 0 || cfg.collectorRequestBudget > 50) {
-    throw new Error("Gölge döngü collectorRequestBudget 0-50 arasında olmalıdır.");
+  if (!Number.isSafeInteger(cfg.collectorMaxWeightPerMinute) || cfg.collectorMaxWeightPerMinute < 100 || cfg.collectorMaxWeightPerMinute > 6000) {
+    throw new Error("Gölge döngü collectorMaxWeightPerMinute 100-6000 arasında olmalıdır.");
   }
   if (!positiveInt(cfg.collectorMaxParallel) || cfg.collectorMaxParallel > 4) {
     throw new Error("Gölge döngü collectorMaxParallel 1-4 arasında olmalıdır.");
@@ -343,11 +344,11 @@ export async function runFastPaperEntryShadowLoop(rawConfig = {}, deps = {}) {
   if (!provider) {
     if (config.useCollector) {
       const collector = deps.collector ?? createPublicSpotCollector({
-        exchange: deps.exchange,
+        exchange: deps.exchange ?? SpotExchange,
         now: clock,
         sleep,
         defaults: {
-          requestBudget: config.collectorRequestBudget,
+          maxWeightPerMinute: config.collectorMaxWeightPerMinute,
           maxParallel: config.collectorMaxParallel,
           maxQuoteAgeMs: config.maxQuoteAgeMs,
           maxFutureMs: config.maxFutureMs,
@@ -355,11 +356,10 @@ export async function runFastPaperEntryShadowLoop(rawConfig = {}, deps = {}) {
           quoteTimeoutMs: config.timeoutMs,
         },
       });
-      provider = createCollectorInputProvider(collector, {
+      provider = await createCollectorInputProvider(collector, {
         portfolioSnapshotPath: config.portfolioSnapshotPath,
         healthBeforePath: config.healthBeforePath,
         healthAfterPath: config.healthAfterPath,
-        requestBudget: config.collectorRequestBudget,
       });
     } else {
       if (!config.scanPath || !config.portfolioSnapshotPath) {
