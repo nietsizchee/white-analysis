@@ -379,16 +379,13 @@ test("collector rejects missing exchange client", async () => {
   }, /exchange/);
 });
 
-test("klineWeight and bookTickerWeight match Binance docs", async () => {
+test("official Binance endpoint weights match developer docs", async () => {
   const mod = await loadCollector();
-  assert.equal(mod.klineWeight(96), 1);
-  assert.equal(mod.klineWeight(100), 1);
-  assert.equal(mod.klineWeight(240), 2);
-  assert.equal(mod.klineWeight(500), 2);
-  assert.equal(mod.klineWeight(1000), 5);
-  assert.equal(mod.bookTickerWeight(1), 1);
-  assert.equal(mod.bookTickerWeight(50), 3);
-  assert.equal(mod.bookTickerWeight(100), 3);
+  assert.equal(mod.ENDPOINT_WEIGHTS.time, 1);
+  assert.equal(mod.ENDPOINT_WEIGHTS.exchangeInfo, 20);
+  assert.equal(mod.ENDPOINT_WEIGHTS.ticker24hr, 80);
+  assert.equal(mod.ENDPOINT_WEIGHTS.klines, 2);
+  assert.equal(mod.ENDPOINT_WEIGHTS.bookTicker, 4);
 });
 
 test("collector resets scan counters between scans", async () => {
@@ -474,10 +471,10 @@ test("collector handles 100+ symbols within weight budget", async () => {
   assert.equal(scan.complete, true);
   assert.ok(scan.coverage.btcIncluded);
   assert.ok(scan.coverage.requiredIncluded);
-  // Weight: time(1) + exchangeInfo(1) + 24hr(1) + 121*1h(2) + 121*5m(1) + bookTicker(3)
-  // = 1+1+1+242+121+3 = 369 weight, well within 6000/minute
+  // Official weights: time(1) + exchangeInfo(20) + 24hr(80) + 121*1h(2) + 121*5m(2)
+  // + 2*bookTicker batches(4) = 1+20+80+242+242+8 = 593 weight
+  assert.equal(scan.meta.weight, 593, `Expected 593 weight, got ${scan.meta.weight}`);
   assert.ok(scan.meta.weight <= 6000, `Weight ${scan.meta.weight} should be within budget`);
-  assert.ok(scan.meta.weight >= 300, `Weight ${scan.meta.weight} should be reasonable`);
 });
 
 test("collector prunes old boundary cache entries", async () => {
@@ -551,4 +548,225 @@ test("collector stops all workers on 429 during scan", async () => {
   );
   const stats = collector.getStats();
   assert.equal(stats.scanRateLimited, true);
+});
+
+test("collector retry accounts weight for each actual attempt", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  let callCount = 0;
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": () => {
+      callCount += 1;
+      if (callCount === 1) {
+        const err = new Error("Network error");
+        err.name = "NetworkError";
+        throw err;
+      }
+      return { serverTime: now };
+    },
+  });
+  const collector = createPublicSpotCollector({
+    exchange,
+    now: () => now,
+    sleep: async () => {},
+    defaults: { maxRetries: 2 },
+  });
+
+  const result = await collector.fetchServerTime();
+  assert.equal(result.serverTime, now);
+  assert.equal(callCount, 2, "Should retry once after network error");
+  const stats = collector.getStats();
+  assert.equal(stats.scanRetries, 1, "Should track 1 retry");
+  // Weight: 2 attempts × time weight(1) = 2
+  assert.equal(stats.scanWeight, 2);
+});
+
+test("collector does not retry on 429 (fail fast)", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  let callCount = 0;
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": () => {
+      callCount += 1;
+      throw rateLimitError(429);
+    },
+  });
+  const collector = createPublicSpotCollector({
+    exchange,
+    now: () => now,
+    sleep: async () => {},
+    defaults: { maxRetries: 2 },
+  });
+
+  await assert.rejects(() => collector.fetchServerTime());
+  assert.equal(callCount, 1, "Should not retry on 429");
+  const stats = collector.getStats();
+  assert.equal(stats.scanRetries, 0);
+  assert.equal(stats.scanRateLimited, true);
+});
+
+test("collector includes open position symbols from portfolio", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary1h = Math.floor(now / HOUR) * HOUR;
+  const boundary5m = Math.floor(now / MIN5) * MIN5;
+
+  const symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
+  const exchangeInfo = {
+    symbols: symbols.map(s => ({
+      symbol: s, quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true,
+    })),
+  };
+  const tickers = symbols.map(s => ({
+    symbol: s, bidPrice: "100", askPrice: "100.1", quoteVolume: "5000000",
+    closeTime: now, priceChangePercent: "1.0",
+  }));
+  const bookTicker = symbols.map(s => ({
+    symbol: s, bidPrice: "100", askPrice: "100.1", bidQty: "5", askQty: "10",
+  }));
+  const hourlyRows = makeValidKlines("BTCUSDT", "1h", 240, boundary1h);
+  const fastRows = makeValidKlines("BTCUSDT", "5m", 96, boundary5m);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/exchangeInfo": exchangeInfo,
+    "/api/v3/ticker/24hr": tickers,
+    "/api/v3/klines": (u) => {
+      const interval = u.searchParams.get("interval");
+      if (interval === "1h") return hourlyRows;
+      if (interval === "5m") return fastRows;
+      throw new Error(`Unexpected interval: ${interval}`);
+    },
+    "/api/v3/ticker/bookTicker": bookTicker,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const portfolio = {
+    positions: {
+      ETHUSDT: { amount: 1, basis: 100 },
+      SOLUSDT: { amount: 2, basis: 50 },
+    },
+  };
+  const scan = await collector.collectScan({ portfolio, multiFrame: true });
+
+  assert.ok(scan.coverage.openPositionsIncluded, "Open positions should be included");
+  const symbols_in_scan = scan.markets.map(m => m.symbol);
+  assert.ok(symbols_in_scan.includes("ETHUSDT"));
+  assert.ok(symbols_in_scan.includes("SOLUSDT"));
+});
+
+test("collector enforces scan deadline (fail closed on stale scan)", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  let currentTime = now;
+  const mockNow = () => currentTime;
+
+  const boundary1h = Math.floor(now / HOUR) * HOUR;
+  const boundary5m = Math.floor(now / MIN5) * MIN5;
+  const hourlyRows = makeValidKlines("BTCUSDT", "1h", 240, boundary1h);
+  const fastRows = makeValidKlines("BTCUSDT", "5m", 96, boundary5m);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": () => ({ serverTime: currentTime }),
+    "/api/v3/exchangeInfo": {
+      symbols: [
+        { symbol: "BTCUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      ],
+    },
+    "/api/v3/ticker/24hr": [
+      { symbol: "BTCUSDT", bidPrice: "100", askPrice: "100.1", quoteVolume: "5000000", closeTime: now, priceChangePercent: "1.0" },
+    ],
+    "/api/v3/klines": (u) => {
+      const interval = u.searchParams.get("interval");
+      if (interval === "1h") return hourlyRows;
+      if (interval === "5m") return fastRows;
+      return hourlyRows;
+    },
+    "/api/v3/ticker/bookTicker": [
+      { symbol: "BTCUSDT", bidPrice: "100", askPrice: "100.1", bidQty: "5", askQty: "10" },
+    ],
+  });
+  const collector = createPublicSpotCollector({
+    exchange,
+    now: mockNow,
+    sleep: async (ms) => { currentTime += ms; },
+    defaults: { scanDeadlineMs: 200, minRequestIntervalMs: 150 },
+  });
+
+  await assert.rejects(
+    () => collector.collectScan({ alwaysInclude: ["BTCUSDT"] }),
+    /deadline|süresini/
+  );
+});
+
+test("clearCaches preserves rolling weight window", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  const validRows = makeValidKlines("BTCUSDT", "1h", 240, boundary);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": validRows,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await collector.fetchServerTime();
+  await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+  const statsBefore = collector.getStats();
+  assert.ok(statsBefore.windowWeight > 0);
+
+  collector.clearCaches();
+  const statsAfter = collector.getStats();
+  assert.equal(statsAfter.cachedCandles, 0, "Candle cache should be cleared");
+  assert.equal(statsAfter.windowWeight, statsBefore.windowWeight,
+    "Rolling weight window should NOT be reset by clearCaches");
+});
+
+test("two consecutive scans: second uses cache and resets counters", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary1h = Math.floor(now / HOUR) * HOUR;
+  const boundary5m = Math.floor(now / MIN5) * MIN5;
+
+  const symbols = ["BTCUSDT", "ETHUSDT"];
+  const exchangeInfo = {
+    symbols: symbols.map(s => ({
+      symbol: s, quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true,
+    })),
+  };
+  const tickers = symbols.map(s => ({
+    symbol: s, bidPrice: "100", askPrice: "100.1", quoteVolume: "5000000",
+    closeTime: now, priceChangePercent: "1.0",
+  }));
+  const bookTicker = symbols.map(s => ({
+    symbol: s, bidPrice: "100", askPrice: "100.1", bidQty: "5", askQty: "10",
+  }));
+  const hourlyRows = makeValidKlines("BTCUSDT", "1h", 240, boundary1h);
+  const fastRows = makeValidKlines("BTCUSDT", "5m", 96, boundary5m);
+  let klineFetchCount = 0;
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/exchangeInfo": exchangeInfo,
+    "/api/v3/ticker/24hr": tickers,
+    "/api/v3/klines": (u) => {
+      klineFetchCount += 1;
+      const interval = u.searchParams.get("interval");
+      if (interval === "1h") return hourlyRows;
+      if (interval === "5m") return fastRows;
+      throw new Error(`Unexpected interval: ${interval}`);
+    },
+    "/api/v3/ticker/bookTicker": bookTicker,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const scan1 = await collector.collectScan({ alwaysInclude: ["BTCUSDT"] });
+  const klineFetches1 = klineFetchCount;
+  assert.ok(klineFetches1 > 0, "First scan should fetch candles");
+  assert.ok(scan1.meta.cacheHits === 0, "First scan should have no cache hits");
+
+  const scan2 = await collector.collectScan({ alwaysInclude: ["BTCUSDT"] });
+  const klineFetches2 = klineFetchCount;
+  assert.equal(klineFetches2, klineFetches1, "Second scan should not refetch candles");
+  assert.ok(scan2.meta.cacheHits > 0, "Second scan should hit candle cache");
+  // Counters reset: scan2 requests should be less than scan1 (no kline fetches)
+  assert.ok(scan2.meta.requests < scan1.meta.requests,
+    `Scan2 requests (${scan2.meta.requests}) should be less than scan1 (${scan1.meta.requests})`);
 });

@@ -4,15 +4,29 @@
 // web/exchange.js. Never touches signed endpoints, Testnet, production D1,
 // the live site, or any private credential.
 //
+// Official Binance Spot REST request weights (per developer docs):
+//   GET /api/v3/time           -> 1
+//   GET /api/v3/exchangeInfo   -> 20
+//   GET /api/v3/ticker/24hr    -> 80 (all symbols)
+//   GET /api/v3/klines         -> 2 (per request, any limit)
+//   GET /api/v3/ticker/bookTicker (symbols array) -> 4 (per batch)
+//
 // Guarantees:
 // - Fail closed on missing, malformed, stale, or future candles/quotes.
 // - Closed candles only; 1h and 5m are cached by timeframe boundary so repeated
 //   5-minute loop samples do not refetch unchanged data. 15m is aggregated
 //   internally by MultiStrategy from 5m rows; 4h trend derives from 1h
-//   technicals — no separate 15m/4h klines are fetched.
+//   technicals — no separate 15m/4h klines are fetched. This derivation is
+//   NOT equivalent to fetching native 15m/4h klines; strategy rules are
+//   unchanged.
 // - Real Binance request-weight accounting with a rolling 60-second window,
-//   per-scan counter reset, atomic reservation across concurrent workers, and
-//   bounded concurrency. 418/429/451 stops all workers via a shared block.
+//   per-scan counter reset, atomic reservation across concurrent workers.
+// - exchange.read is called with attempts:1; the collector controls retries
+//   itself so every actual HTTP attempt reserves its weight atomically.
+//   Retryable errors (network, 408, 500, 502, 503, 504) retry with exponential
+//   backoff; 418/429/451 stop all workers immediately via a shared block.
+// - 120ms minimum pacing between requests; 5-minute scan deadline enforced
+//   with fail-closed on stale scan.
 // - Produces a scan object consumed by server/paper-fast-entry-shadow.mjs.
 
 import {
@@ -32,27 +46,19 @@ export const FRAME_MS = Object.freeze({
   "4h": 14_400_000,
 });
 
-// Binance public API request weights (per API documentation).
-// klines: weight 1 for limit<=100, 2 for limit<=500, 5 for limit<=1000.
-// bookTicker: weight 1 for single/no symbol, 3 for symbols array.
-// time/exchangeInfo/24hr (no symbol): weight 1.
-export function klineWeight(limit) {
-  if (limit <= 100) return 1;
-  if (limit <= 500) return 2;
-  return 5;
-}
-export function bookTickerWeight(symbolCount) {
-  if (symbolCount <= 1) return 1;
-  return 3;
-}
+// Official Binance Spot REST request weights.
 export const ENDPOINT_WEIGHTS = Object.freeze({
   time: 1,
-  exchangeInfo: 1,
-  ticker24hr: 1,
+  exchangeInfo: 20,
+  ticker24hr: 80,
+  klines: 2,
+  bookTicker: 4,
 });
 
 export const ROLLING_WINDOW_MS = 60_000;
 export const DEFAULT_MAX_WEIGHT_PER_MINUTE = 1200;
+export const DEFAULT_SCAN_DEADLINE_MS = 240_000; // 4 minutes, within 5m cycle
+export const MAX_RETRY_ATTEMPTS = 2;
 
 export const COLLECTOR_DEFAULTS = Object.freeze({
   spotOrigin: COLLECTOR_SPOT_ORIGIN,
@@ -63,6 +69,7 @@ export const COLLECTOR_DEFAULTS = Object.freeze({
   fastLimit: 96,
   maxParallel: 2,
   maxWeightPerMinute: DEFAULT_MAX_WEIGHT_PER_MINUTE,
+  scanDeadlineMs: DEFAULT_SCAN_DEADLINE_MS,
   minRequestIntervalMs: 120,
   quoteTimeoutMs: 5_000,
   maxQuoteAgeMs: DEFAULT_MAX_QUOTE_AGE_MS,
@@ -70,10 +77,13 @@ export const COLLECTOR_DEFAULTS = Object.freeze({
   maxScanAgeMs: DEFAULT_MAX_SCAN_AGE_MS,
   bookTickerBatchSize: 100,
   cacheMaxEntries: 5000,
+  maxRetries: MAX_RETRY_ATTEMPTS,
+  retryBaseDelayMs: 350,
 });
 
 const PAIR_CODE = /^[\p{Lu}\p{Lo}0-9]{1,30}USDT$/u;
 const KNOWN_EXCLUDED_KEYS = ["testnet", "volume", "spread", "missing", "quality"];
+const RETRYABLE_HTTP_STATUSES = new Set([408, 500, 502, 503, 504]);
 
 function isSafeTime(value) {
   return Number.isSafeInteger(value) && value >= 0;
@@ -125,7 +135,6 @@ export function createPublicSpotCollector({
 } = {}) {
   let exchangeClient = exchange;
   if (!exchangeClient) {
-    // Lazy import of the default exchange client to avoid circular deps.
     throw new Error(
       "exchange istemcisi gerekli. SpotExchange.create() ile oluşturulmuş bir istemci verin."
     );
@@ -149,11 +158,14 @@ export function createPublicSpotCollector({
   let scanCacheHits = 0;
   let scanCandleFetches = 0;
   let scanQuoteFetches = 0;
+  let scanRetries = 0;
   let scanBudgetExhausted = false;
   let scanRateLimited = false;
   let scanRestrictedLocation = false;
 
   // Rolling 60-second weight window for rate-limit safety.
+  // NOTE: clearCaches() intentionally does NOT reset this window — it tracks
+  // actual Binance weight consumption which must persist across cache clears.
   const weightWindow = [];
 
   function clock() {
@@ -173,7 +185,8 @@ export function createPublicSpotCollector({
   }
 
   // Atomic reservation: synchronous check-and-record so concurrent workers
-  // cannot overshoot the rolling-minute budget.
+  // cannot overshoot the rolling-minute budget. Called before EVERY actual
+  // HTTP attempt (including retries).
   function reserveWeight(weight, label) {
     if (blockedUntil > clock()) {
       const err = new Error(`İstek sınırı: ${blockedReason ?? "rate_limited"}`);
@@ -217,7 +230,15 @@ export function createPublicSpotCollector({
     }
   }
 
-  async function throttledRead(url, weight, { timeout = cfg.quoteTimeoutMs } = {}) {
+  function isRetryable(error) {
+    if (error?.name === "NetworkError") return true;
+    const status = Number.isInteger(error?.httpStatus) ? error.httpStatus : null;
+    return status !== null && RETRYABLE_HTTP_STATUSES.has(status);
+  }
+
+  // Single-attempt read with atomic weight reservation. The collector controls
+  // retries so every real HTTP attempt is accounted for.
+  async function singleAttemptRead(url, weight, { timeout = cfg.quoteTimeoutMs } = {}) {
     checkBlock();
     reserveWeight(weight, url.pathname);
     const wait = nextRequestAt - clock();
@@ -226,10 +247,39 @@ export function createPublicSpotCollector({
     const startedAt = clock();
     nextRequestAt = startedAt + cfg.minRequestIntervalMs;
     try {
-      return await exchangeClient.read(url, { timeout, attempts: 2 });
+      // attempts:1 — the collector manages retries explicitly.
+      return await exchangeClient.read(url, { timeout, attempts: 1 });
     } catch (error) {
       markBlocked(error);
       throw error;
+    }
+  }
+
+  // Collector-controlled retry: each attempt reserves weight atomically.
+  async function throttledRead(url, weight, { timeout = cfg.quoteTimeoutMs } = {}) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
+      if (attempt > 0) {
+        scanRetries += 1;
+        const delay = cfg.retryBaseDelayMs * 2 ** (attempt - 1);
+        await sleep(delay);
+      }
+      try {
+        return await singleAttemptRead(url, weight, { timeout });
+      } catch (error) {
+        lastError = error;
+        if (!isRetryable(error) || attempt >= cfg.maxRetries) throw error;
+        // 418/429/451 are not retryable — markBlocked already set the shared block.
+      }
+    }
+    throw lastError;
+  }
+
+  function checkDeadline(scanStartedAt) {
+    if (clock() - scanStartedAt > cfg.scanDeadlineMs) {
+      const err = new Error("Tarama 5 dakikalık döngü süresini aştı.");
+      err.code = "scan_deadline_exceeded";
+      throw err;
     }
   }
 
@@ -385,7 +435,7 @@ export function createPublicSpotCollector({
       endTime: String(boundary - 1),
     });
     scanCandleFetches += 1;
-    const raw = await throttledRead(url, klineWeight(limit), { timeout: 10_000 });
+    const raw = await throttledRead(url, ENDPOINT_WEIGHTS.klines, { timeout: 10_000 });
     if (!Array.isArray(raw) || raw.length !== limit) {
       const err = new Error(`Eksik mum verisi: ${symbol} ${interval}`);
       err.code = "incomplete_candles";
@@ -423,7 +473,7 @@ export function createPublicSpotCollector({
       url.searchParams.set("symbols", JSON.stringify(chunk));
       scanQuoteFetches += 1;
       const before = clock();
-      const rows = await throttledRead(url, bookTickerWeight(chunk.length), { timeout: cfg.quoteTimeoutMs });
+      const rows = await throttledRead(url, ENDPOINT_WEIGHTS.bookTicker, { timeout: cfg.quoteTimeoutMs });
       const receivedAt = clock();
       if (!Array.isArray(rows)) {
         const err = new Error("bookTicker geçersiz.");
@@ -466,25 +516,48 @@ export function createPublicSpotCollector({
     scanCacheHits = 0;
     scanCandleFetches = 0;
     scanQuoteFetches = 0;
+    scanRetries = 0;
     scanBudgetExhausted = false;
     scanRateLimited = false;
     scanRestrictedLocation = false;
   }
 
+  function extractOpenPositionSymbols(portfolio) {
+    const symbols = new Set();
+    const positions = portfolio?.positions;
+    if (positions && typeof positions === "object" && !Array.isArray(positions)) {
+      for (const key of Object.keys(positions)) {
+        if (PAIR_CODE.test(key)) symbols.add(key);
+      }
+    }
+    return [...symbols];
+  }
+
   async function collectScan({
     alwaysInclude = [],
     multiFrame = true,
+    portfolio = null,
   } = {}) {
     resetScanCounters();
+    const scanStartedAt = clock();
+
+    // Include open position symbols from the portfolio as mandatory references.
+    const openPositionSymbols = portfolio ? extractOpenPositionSymbols(portfolio) : [];
+    const combinedAlwaysInclude = [
+      ...new Set([...alwaysInclude, ...openPositionSymbols].filter(s => PAIR_CODE.test(s))),
+    ];
+
     const { serverTime, receivedAt } = await fetchServerTime();
+    checkDeadline(scanStartedAt);
     const capturedAt = serverTime;
     const { active, market, eligible, excluded, breadth, universe } =
       await fetchActiveMarkets(capturedAt);
+    checkDeadline(scanStartedAt);
 
     // Prioritize BTC and explicitly required symbols; no symbol disappears silently.
     const required = new Set([
       "BTCUSDT",
-      ...alwaysInclude.filter(s => PAIR_CODE.test(s)),
+      ...combinedAlwaysInclude,
     ]);
     for (const symbol of required) {
       if (!market.has(symbol)) {
@@ -513,6 +586,7 @@ export function createPublicSpotCollector({
     async function worker() {
       while (cursor < targets.length && !fatalError) {
         checkBlock();
+        checkDeadline(scanStartedAt);
         const index = cursor;
         cursor += 1;
         const symbol = targets[index];
@@ -543,7 +617,7 @@ export function createPublicSpotCollector({
             fastRows,
           });
         } catch (error) {
-          if (error?.code === "budget_exhausted" ||
+          if (error?.code === "budget_exhausted" || error?.code === "scan_deadline_exceeded" ||
               error?.httpStatus === 418 || error?.httpStatus === 429 || error?.httpStatus === 451) {
             fatalError = error;
             return;
@@ -555,9 +629,11 @@ export function createPublicSpotCollector({
 
     await Promise.all(Array.from({ length: parallel }, () => worker()));
     if (fatalError) throw fatalError;
+    checkDeadline(scanStartedAt);
 
     const quoteSymbols = markets.map(m => m.symbol);
     const quotes = await fetchBookTicker(quoteSymbols);
+    checkDeadline(scanStartedAt);
     const quotedAt = clock();
     for (const item of markets) {
       const quote = quotes.get(item.symbol);
@@ -589,10 +665,12 @@ export function createPublicSpotCollector({
         missing: gaps.length,
         btcIncluded: markets.some(m => m.symbol === "BTCUSDT"),
         requiredIncluded: [...required].every(s => markets.some(m => m.symbol === s)),
+        openPositionsIncluded: openPositionSymbols.every(s => markets.some(m => m.symbol === s)),
       },
       meta: {
         requests: scanRequests,
         weight: scanWeight,
+        retries: scanRetries,
         cacheHits: scanCacheHits,
         candleFetches: scanCandleFetches,
         quoteFetches: scanQuoteFetches,
@@ -601,6 +679,7 @@ export function createPublicSpotCollector({
         restrictedLocation: scanRestrictedLocation,
         serverTimeOffsetMs: receivedAt - capturedAt,
         windowWeight: windowWeight(),
+        durationMs: clock() - scanStartedAt,
       },
     };
   }
@@ -612,6 +691,7 @@ export function createPublicSpotCollector({
       scanCacheHits,
       scanCandleFetches,
       scanQuoteFetches,
+      scanRetries,
       scanBudgetExhausted,
       scanRateLimited,
       scanRestrictedLocation,
@@ -623,8 +703,9 @@ export function createPublicSpotCollector({
   }
 
   function clearCaches() {
+    // Only clears the candle cache. The rolling weight window is intentionally
+    // preserved — it tracks actual Binance weight consumption.
     candleCache.clear();
-    weightWindow.length = 0;
   }
 
   return {
@@ -635,6 +716,7 @@ export function createPublicSpotCollector({
     fetchActiveMarkets,
     getStats,
     clearCaches,
+    extractOpenPositionSymbols,
   };
 }
 
@@ -664,11 +746,15 @@ export async function createCollectorInputProvider(collector, {
     // Independent fresh reads in strict order:
     // 1. healthBefore BEFORE portfolio and scan
     // 2. portfolio snapshot
-    // 3. scan collection
+    // 3. scan collection (open positions auto-included from portfolio)
     // 4. healthAfter AFTER scan
     const healthBefore = healthBeforePath ? readJson(healthBeforePath) : null;
     const portfolio = readJson(portfolioSnapshotPath);
-    const scan = await collector.collectScan({ alwaysInclude, multiFrame });
+    const scan = await collector.collectScan({
+      alwaysInclude,
+      multiFrame,
+      portfolio,
+    });
     const healthAfter = healthAfterPath ? readJson(healthAfterPath) : null;
     return { scan, portfolio, healthBefore, healthAfter };
   };
