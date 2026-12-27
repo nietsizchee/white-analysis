@@ -34,6 +34,11 @@ import {
   runPersistentFastPaperEntryShadow,
 } from "../server/paper-fast-entry-shadow.mjs";
 import { openEntryShadowStore, writeJsonAtomic } from "../server/paper-entry-shadow-store.mjs";
+import {
+  createPublicSpotCollector,
+  createCollectorInputProvider,
+  COLLECTOR_DEFAULTS,
+} from "./fast-entry-public-collector.mjs";
 
 export const DEFAULT_ENTRY_LOOP_SAMPLE_INTERVAL_MS = 10_000;
 export const DEFAULT_ENTRY_LOOP_MAX_DURATION_MS = 60_000;
@@ -56,6 +61,9 @@ export const DEFAULT_ENTRY_SHADOW_LOOP_CONFIG = Object.freeze({
   portfolioSnapshotPath: null,
   healthBeforePath: null,
   healthAfterPath: null,
+  useCollector: false,
+  collectorRequestBudget: COLLECTOR_DEFAULTS.requestBudget,
+  collectorMaxParallel: COLLECTOR_DEFAULTS.maxParallel,
   sampleIntervalMs: DEFAULT_ENTRY_LOOP_SAMPLE_INTERVAL_MS,
   maxDurationMs: DEFAULT_ENTRY_LOOP_MAX_DURATION_MS,
   maxSamples: DEFAULT_ENTRY_LOOP_MAX_SAMPLES,
@@ -164,6 +172,21 @@ export function resolveEntryLoopConfig(input = {}) {
   if (cfg.batchSize > 100) throw new Error("Gölge döngü batchSize en fazla 100 olabilir.");
   if (!Number.isFinite(cfg.maxEntryDeviation) || cfg.maxEntryDeviation <= 0) {
     throw new Error("Gölge döngü maxEntryDeviation pozitif olmalıdır.");
+  }
+  if (typeof cfg.useCollector !== "boolean") {
+    throw new Error("Gölge döngü useCollector boolean olmalıdır.");
+  }
+  if (!Number.isSafeInteger(cfg.collectorRequestBudget) || cfg.collectorRequestBudget < 0 || cfg.collectorRequestBudget > 50) {
+    throw new Error("Gölge döngü collectorRequestBudget 0-50 arasında olmalıdır.");
+  }
+  if (!positiveInt(cfg.collectorMaxParallel) || cfg.collectorMaxParallel > 4) {
+    throw new Error("Gölge döngü collectorMaxParallel 1-4 arasında olmalıdır.");
+  }
+  if (cfg.useCollector && !cfg.portfolioSnapshotPath) {
+    throw new Error("Collector modunda portfolioSnapshotPath gereklidir.");
+  }
+  if (!cfg.useCollector && (!cfg.scanPath || !cfg.portfolioSnapshotPath)) {
+    // scanPath is required only in file mode; provider injection bypasses this.
   }
   for (const [field, label] of [
     ["scanPath", "scanPath"],
@@ -318,15 +341,37 @@ export async function runFastPaperEntryShadowLoop(rawConfig = {}, deps = {}) {
 
   let provider = deps.provider ?? deps.inputProvider ?? null;
   if (!provider) {
-    if (!config.scanPath || !config.portfolioSnapshotPath) {
-      throw new Error("Salt okunur giriş sağlayıcı veya scanPath + portfolioSnapshotPath gerekli.");
+    if (config.useCollector) {
+      const collector = deps.collector ?? createPublicSpotCollector({
+        exchange: deps.exchange,
+        now: clock,
+        sleep,
+        defaults: {
+          requestBudget: config.collectorRequestBudget,
+          maxParallel: config.collectorMaxParallel,
+          maxQuoteAgeMs: config.maxQuoteAgeMs,
+          maxFutureMs: config.maxFutureMs,
+          maxScanAgeMs: config.maxScanAgeMs,
+          quoteTimeoutMs: config.timeoutMs,
+        },
+      });
+      provider = createCollectorInputProvider(collector, {
+        portfolioSnapshotPath: config.portfolioSnapshotPath,
+        healthBeforePath: config.healthBeforePath,
+        healthAfterPath: config.healthAfterPath,
+        requestBudget: config.collectorRequestBudget,
+      });
+    } else {
+      if (!config.scanPath || !config.portfolioSnapshotPath) {
+        throw new Error("Salt okunur giriş sağlayıcı veya scanPath + portfolioSnapshotPath gerekli.");
+      }
+      provider = createLocalEntryInputProvider({
+        scanPath: config.scanPath,
+        portfolioSnapshotPath: config.portfolioSnapshotPath,
+        healthBeforePath: config.healthBeforePath,
+        healthAfterPath: config.healthAfterPath,
+      });
     }
-    provider = createLocalEntryInputProvider({
-      scanPath: config.scanPath,
-      portfolioSnapshotPath: config.portfolioSnapshotPath,
-      healthBeforePath: config.healthBeforePath,
-      healthAfterPath: config.healthAfterPath,
-    });
   }
 
   const startedAt = clock();

@@ -1,0 +1,378 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+const now = Date.UTC(2026, 11, 27, 8, 30);
+const HOUR = 3_600_000;
+const MIN5 = 300_000;
+
+let collectorMod;
+async function loadCollector() {
+  if (!collectorMod) {
+    collectorMod = await import(pathToFileURL(path.resolve("scripts/fast-entry-public-collector.mjs")).href);
+  }
+  return collectorMod;
+}
+
+function makeKlineRow(openTime, intervalMs, { open = 100, close = 101, baseVol = 10, quoteVol = 1000 } = {}) {
+  const high = Math.max(open, close) + 1;
+  const low = Math.min(open, close) - 1;
+  return [
+    openTime, String(open), String(high), String(low), String(close),
+    String(baseVol), openTime + intervalMs - 1, String(quoteVol),
+    "0", "0", "0", "0",
+  ];
+}
+
+function makeValidKlines(symbol, interval, count, boundary) {
+  const intervalMs = { "5m": MIN5, "15m": 900_000, "1h": HOUR, "4h": 14_400_000 }[interval];
+  const rows = [];
+  for (let i = 0; i < count; i++) {
+    const t = boundary - (count - i) * intervalMs;
+    rows.push(makeKlineRow(t, intervalMs, { open: 100 + i * 0.1, close: 101 + i * 0.1 }));
+  }
+  return rows;
+}
+
+function makeMockExchange(handlers) {
+  return {
+    read: async (url, options) => {
+      const u = new URL(url);
+      const key = u.pathname + (u.search ? "?" + u.searchParams.toString() : "");
+      for (const [pattern, handler] of Object.entries(handlers)) {
+        if (key.includes(pattern) || u.pathname === pattern) {
+          const result = typeof handler === "function" ? handler(u, options) : handler;
+          if (result instanceof Error) throw result;
+          return result;
+        }
+      }
+      throw new Error(`Unexpected URL: ${key}`);
+    },
+  };
+}
+
+function rateLimitError(status = 429) {
+  const err = new Error(`HTTP ${status}`);
+  err.httpStatus = status;
+  err.retryAt = now + 60_000;
+  return err;
+}
+
+test("collector validates closed 1h candles and rejects malformed rows", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  const validRows = makeValidKlines("BTCUSDT", "1h", 240, boundary);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": validRows,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const candles = await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+  assert.equal(candles.length, 240);
+  assert.equal(candles[0].openTime, boundary - 240 * HOUR);
+  assert.equal(candles.at(-1).openTime, boundary - HOUR);
+});
+
+test("collector rejects incomplete candle response (fail closed)", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  const shortRows = makeValidKlines("BTCUSDT", "1h", 100, boundary);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": shortRows,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(
+    () => collector.fetchCandles("BTCUSDT", "1h", 240, boundary),
+    /Eksik mum verisi/
+  );
+});
+
+test("collector rejects stale candles (last closed candle not ready)", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  // Rows shifted forward: last row lands on boundary (current candle, not closed).
+  // This causes position mismatch -> fail closed.
+  const staleRows = [];
+  for (let i = 0; i < 240; i++) {
+    const t = boundary - (239 - i) * HOUR;
+    staleRows.push(makeKlineRow(t, HOUR));
+  }
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": staleRows,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(
+    () => collector.fetchCandles("BTCUSDT", "1h", 240, boundary),
+    /Geçersiz mum|Son kapanan mum|invalid_candle|stale_candles/
+  );
+});
+
+test("collector caches candles by timeframe boundary", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  const validRows = makeValidKlines("BTCUSDT", "1h", 240, boundary);
+  let fetchCount = 0;
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": (u) => {
+      fetchCount += 1;
+      return validRows;
+    },
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+  await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+  await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+
+  assert.equal(fetchCount, 1, "Candles should be cached after first fetch");
+  const stats = collector.getStats();
+  assert.ok(stats.cacheHits >= 2);
+});
+
+test("collector handles 429 rate limit with backoff", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  let callCount = 0;
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": () => {
+      callCount += 1;
+      if (callCount === 1) throw rateLimitError(429);
+      return { serverTime: now };
+    },
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(
+    () => collector.fetchServerTime(),
+    /İstek sınırı|HTTP 429/
+  );
+  const stats = collector.getStats();
+  assert.equal(stats.rateLimited, true);
+});
+
+test("collector handles 451 restricted location", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": () => { throw rateLimitError(451); },
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(() => collector.fetchServerTime());
+  const stats = collector.getStats();
+  assert.equal(stats.restrictedLocation, true);
+});
+
+test("collector enforces request budget", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary = Math.floor(now / HOUR) * HOUR;
+  const validRows = makeValidKlines("BTCUSDT", "1h", 240, boundary);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/klines": validRows,
+  });
+  const collector = createPublicSpotCollector({
+    exchange,
+    now: () => now,
+    sleep: async () => {},
+    defaults: { requestBudget: 2 },
+  });
+
+  await collector.fetchServerTime();
+  await collector.fetchCandles("BTCUSDT", "1h", 240, boundary);
+  await assert.rejects(
+    () => collector.fetchCandles("ETHUSDT", "1h", 240, boundary),
+    /bütçe/
+  );
+  const stats = collector.getStats();
+  assert.equal(stats.budgetExhausted, true);
+});
+
+test("collector fetches bookTicker with askQty for liquidity", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchange = makeMockExchange({
+    "/api/v3/ticker/bookTicker": [
+      { symbol: "BTCUSDT", bidPrice: "100.0", askPrice: "100.1", bidQty: "5", askQty: "10" },
+      { symbol: "ETHUSDT", bidPrice: "200.0", askPrice: "200.2", bidQty: "3", askQty: "7" },
+    ],
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const quotes = await collector.fetchBookTicker(["BTCUSDT", "ETHUSDT"]);
+  assert.equal(quotes.size, 2);
+  const btc = quotes.get("BTCUSDT");
+  assert.equal(btc.bid, 100);
+  assert.equal(btc.ask, 100.1);
+  assert.equal(btc.askQty, 10);
+  assert.equal(btc.bidQty, 5);
+});
+
+test("collector rejects crossed book (ask < bid)", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchange = makeMockExchange({
+    "/api/v3/ticker/bookTicker": [
+      { symbol: "BTCUSDT", bidPrice: "100.5", askPrice: "100.1", bidQty: "5", askQty: "10" },
+    ],
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const quotes = await collector.fetchBookTicker(["BTCUSDT"]);
+  assert.equal(quotes.size, 0, "Crossed book should be rejected");
+});
+
+test("collector filters markets by volume and spread rules", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchangeInfo = {
+    symbols: [
+      { symbol: "BTCUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      { symbol: "LOWVOLUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      { symbol: "WIDESPREADUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      { symbol: "NOTSPOTUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: false },
+      { symbol: "ETHBTC", quoteAsset: "BTC", status: "TRADING", isSpotTradingAllowed: true },
+    ],
+  };
+  const tickers = [
+    { symbol: "BTCUSDT", bidPrice: "100", askPrice: "100.1", quoteVolume: "5000000", closeTime: now, priceChangePercent: "2.5" },
+    { symbol: "LOWVOLUSDT", bidPrice: "10", askPrice: "10.01", quoteVolume: "500000", closeTime: now, priceChangePercent: "1.0" },
+    { symbol: "WIDESPREADUSDT", bidPrice: "50", askPrice: "51", quoteVolume: "5000000", closeTime: now, priceChangePercent: "-1.0" },
+  ];
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/exchangeInfo": exchangeInfo,
+    "/api/v3/ticker/24hr": tickers,
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const { serverTime } = await collector.fetchServerTime();
+  const result = await collector.fetchActiveMarkets(serverTime);
+
+  assert.ok(result.eligible.has("BTCUSDT"));
+  assert.ok(!result.eligible.has("LOWVOLUSDT"), "Low volume should be excluded");
+  assert.ok(!result.eligible.has("WIDESPREADUSDT"), "Wide spread should be excluded");
+  assert.ok(!result.eligible.has("NOTSPOTUSDT"), "Non-spot should be excluded");
+  assert.ok(!result.eligible.has("ETHBTC"), "Non-USDT quote should be excluded");
+  assert.equal(result.excluded.volume, 1);
+  assert.equal(result.excluded.spread, 1);
+});
+
+test("collector produces scan with correct structure", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+  const boundary1h = Math.floor(now / HOUR) * HOUR;
+  const boundary5m = Math.floor(now / MIN5) * MIN5;
+  const boundary15m = Math.floor(now / 900_000) * 900_000;
+  const boundary4h = Math.floor(now / 14_400_000) * 14_400_000;
+
+  const hourlyRows = makeValidKlines("BTCUSDT", "1h", 240, boundary1h);
+  const fastRows = makeValidKlines("BTCUSDT", "5m", 96, boundary5m);
+  const fifteenRows = makeValidKlines("BTCUSDT", "15m", 96, boundary15m);
+  const fourHourRows = makeValidKlines("BTCUSDT", "4h", 96, boundary4h);
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/exchangeInfo": {
+      symbols: [
+        { symbol: "BTCUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      ],
+    },
+    "/api/v3/ticker/24hr": [
+      { symbol: "BTCUSDT", bidPrice: "100", askPrice: "100.1", quoteVolume: "5000000", closeTime: now, priceChangePercent: "2.5" },
+    ],
+    "/api/v3/klines": (u) => {
+      const interval = u.searchParams.get("interval");
+      if (interval === "1h") return hourlyRows;
+      if (interval === "5m") return fastRows;
+      if (interval === "15m") return fifteenRows;
+      if (interval === "4h") return fourHourRows;
+      throw new Error(`Unexpected interval: ${interval}`);
+    },
+    "/api/v3/ticker/bookTicker": [
+      { symbol: "BTCUSDT", bidPrice: "100", askPrice: "100.1", bidQty: "5", askQty: "10" },
+    ],
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  const scan = await collector.collectScan({ alwaysInclude: ["BTCUSDT"], multiFrame: true });
+
+  assert.equal(scan.capturedAt, now);
+  assert.equal(scan.multiFrame, true);
+  assert.equal(scan.universe, 1);
+  assert.equal(scan.eligible, 1);
+  assert.equal(scan.complete, true);
+  assert.equal(scan.markets.length, 1);
+  assert.equal(scan.markets[0].symbol, "BTCUSDT");
+  assert.equal(scan.markets[0].rows.length, 240);
+  assert.equal(scan.markets[0].fastRows.length, 96);
+  assert.equal(scan.markets[0].askQty, 10);
+  assert.ok(scan.meta.requests > 0);
+});
+
+test("collector fails closed when BTCUSDT is missing from active markets", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now },
+    "/api/v3/exchangeInfo": {
+      symbols: [
+        { symbol: "ETHUSDT", quoteAsset: "USDT", status: "TRADING", isSpotTradingAllowed: true },
+      ],
+    },
+    "/api/v3/ticker/24hr": [
+      { symbol: "ETHUSDT", bidPrice: "200", askPrice: "200.1", quoteVolume: "5000000", closeTime: now, priceChangePercent: "1.0" },
+    ],
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(
+    () => collector.collectScan({ alwaysInclude: ["BTCUSDT"] }),
+    /Zorunlu piyasa eksik/
+  );
+});
+
+test("collector rejects invalid server time offset", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  const exchange = makeMockExchange({
+    "/api/v3/time": { serverTime: now + 60_000 },
+  });
+  const collector = createPublicSpotCollector({ exchange, now: () => now, sleep: async () => {} });
+
+  await assert.rejects(
+    () => collector.fetchServerTime(),
+    /saat|doğrulanamadı/
+  );
+});
+
+test("collector rejects non-official origin", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  assert.throws(() => {
+    createPublicSpotCollector({
+      exchange: makeMockExchange({}),
+      defaults: { spotOrigin: "https://evil.example.com" },
+    });
+  }, /resmi Binance/);
+});
+
+test("collector rejects missing exchange client", async () => {
+  const { createPublicSpotCollector } = await loadCollector();
+
+  assert.throws(() => {
+    createPublicSpotCollector({});
+  }, /exchange/);
+});
