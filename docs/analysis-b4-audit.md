@@ -25,7 +25,7 @@ Manifestte schemaVersion, sourceVersions, experiment/period, motor/engine branch
 
 `snapshotId` / `canonicalContentSha256`, canonical payload’ın SHA-256 değeridir. Object key sıralaması ve analiz tablolarının satır sıralaması kimliği değiştirmez; exact duplicate tek satır sayılır. İçerik, cutoff, scope, target-rule, provenance veya feature içeriği değişirse yeni ID üretir. Eski girdi nesnesi değiştirilmez.
 
-`rawHash` yalnız açıkça supplied ham bayt (`Uint8Array`, byte dizisi veya encoding’li string) varsa hesaplanır. JSON’un stringleştirilmesiyle raw hash uydurulmaz. Manifest raw hash’i ile bayt hash’i çelişirse `BLOCKED` olur; baysız manifest raw hash’i yalnız `ABSTAIN` sebebidir.
+`rawHash` yalnız açıkça supplied ham bayt (`Uint8Array`, byte dizisi veya encoding’li string) varsa hesaplanır. JSON’un stringleştirilmesiyle raw hash uydurulmaz. Ham bayt hash’i yalnız canonical dataset/manifest ile doğrulanmış bir `rawContentBinding` (veya eşdeğer raw dataset binding) varsa `rawHashVerified=true` yapar; bağlantı kanıtsızsa hash hesaplansa bile kaynak doğrulaması iddia edilmez ve `ABSTAIN` üretilir. Manifest raw hash’i ile bayt hash’i çelişirse `BLOCKED` olur; baysız manifest raw hash’i yalnız `ABSTAIN` sebebidir.
 
 ## K/C kimliği ve uzlaştırma
 
@@ -38,15 +38,15 @@ Manifestte schemaVersion, sourceVersions, experiment/period, motor/engine branch
 
 ## Profil, skor ve özet
 
-`1000/50/20` aktif profili yalnız açık active + verified provenance ile `economicComparisonEligible = true` yapar. Legacy ve unknown profiller ayrıdır. Quant ve multi-strategy score kökeni kanıtlanmadan birleştirilmez; çatışmalı köken `BLOCKED`, kanıtsız köken `ABSTAIN` ve `combinedScore = null` olur.
+`1000/50/20` aktif profili yalnız açık active + verified provenance ile yetinmez; capital/risk/capacity alanlarında veya üçlü sayısal dizide gerçek `1000/50/20` eşliği ve doğrulanmış sayısal kanıt da gerekir. Kimlik veya verified bayrağı tek başına yeterli değildir. Legacy ve unknown profiller ayrıdır. Quant ve multi-strategy score kökeni kanıtlanmadan birleştirilmez; çatışmalı köken `BLOCKED`, kanıtsız köken `ABSTAIN` ve `combinedScore = null` olur.
 
 Aday özeti varsayılan olarak 20 satırdır. Bu kesim pozisyon limiti değildir; `positionLimit` ve eksik evren kapsamı `unknown` kalır. Follow-up satırlarından eksik aday evreni uydurulmaz.
 
 ## Feature ve veto denetimi
 
-Feature olayları için `eventAt <= availableAt < decisionTime` gerekir. `eventAt = availableAt` yalnız immutable/sequence kanıtı ve tutarlı sıra ile kabul edilir. Future, açık mum, orphan candidate, decision-time uyumsuzluğu, kanıtsız, sırasız veya eşzamanlı kanıtsız olaylar `features.excludedIds` içine alınır. Bu reddler B1 gross ölçümünü silmez; `reconciliation.gross` korunan gross sayımını ve örneğini taşır.
+Dış/bundle feature event’inin decisionTime’ı event metninden değil, active candidate Map’indeki adayın scan ile eşleşen ve doğrulanmış gerçek decisionTime’ından alınır; scan kanıtı eksikse event öğrenilebilir olmaz. CandidateId eksik/çelişkili veya event’in karar zamanı adayla uyuşmuyorsa event öğrenilebilir olmaz. `eventAt <= availableAt < decisionTime` temel kuraldır; `availableAt = decisionTime` yalnız karar sırasıyla karşılaştırılabilir doğrulanmış immutable sequence ile event’in decision sınırından önce olduğu kanıtlanınca kabul edilir. `eventAt = availableAt < decisionTime` tek başına sıra eksikliği hatası değildir. Future, açık/kapalılık kanıtı olmayan mum türevi, orphan candidate, decision-time uyumsuzluğu, kanıtsız, sırasız veya eşzamanlı kanıtsız olaylar `features.excludedIds` içine alınır. Feature value/unit/version/origin ve provenance kanıtı da zorunludur. Bu reddler B1 gross ölçümünü silmez; `reconciliation.gross` korunan gross sayımını ve örneğini taşır.
 
-İlk veto `marketRisk` ise ve sonraki filtreler, kapasite veya ranking için açık kanıt yoksa `wouldBuy = "unknown"` olur. Kapasite, ranking veya 20 satırlık özet başka bir limiti kanıtlamaz.
+İlk veto `marketRisk` ise ve sonraki filtreler, kapasite veya ranking için açık kanıt yoksa `wouldBuy = "unknown"` olur. `wouldBuy=true` yalnız doğrulanmış sıralı risk/filtre, nakit, açık risk, kapasite, ranking ve icra kanıtlarının tamamıyla verilebilir; tek `subsequentFiltersPassed`, kapasite veya rank kanıtı yeterli değildir. Kapasite, ranking veya 20 satırlık özet başka bir limiti kanıtlamaz.
 
 ## Ölçüm kapsamı ve sınırlamalar
 

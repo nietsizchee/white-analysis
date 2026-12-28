@@ -61,6 +61,7 @@ function withoutRawPages(value) {
 function withoutHashes(value) {
   delete value.manifest.canonicalContentSha256;
   delete value.manifest.rawSha256;
+  delete value.manifest.rawContentBinding;
   return value;
 }
 
@@ -69,6 +70,7 @@ async function reseal(value) {
   const report = await run(result);
   result.manifest.canonicalContentSha256 = report.snapshotId;
   result.manifest.rawSha256 = report.rawHash;
+  result.manifest.rawContentBinding = { verified: true, canonicalContentSha256: report.snapshotId, rawSha256: report.rawHash };
   return result;
 }
 
@@ -81,6 +83,24 @@ function replaceDeep(value, replacements) {
   if (Array.isArray(value)) return value.map(item => replaceDeep(item, replacements));
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replaceDeep(item, replacements)]));
   return value;
+}
+
+function featureCase(event) {
+  const value = withoutRawPages(clone(fixture));
+  value.featureEvents = [clone(event)];
+  value.manifest.featureEvents = [clone(event)];
+  value.manifest.featureSequenceVerified = false;
+  withoutHashes(value);
+  return value;
+}
+
+function validFeatureEvent(overrides = {}) {
+  return {
+    id: "feature-case", candidateId: "c-a-mom", name: "rsi",
+    eventAt: D0 - 10_000, availableAt: D0 - 5_000, decisionTime: D0,
+    closed: true, verified: true, value: 55, unit: "index", version: "rsi-14-v1",
+    origin: "synthetic-test", provenanceVerified: true, ...overrides,
+  };
 }
 
 function scaleBundle(count = 3000) {
@@ -386,6 +406,72 @@ test("B4 UTC/as-of, after-cutoff ve feature reddi gross ölçümünü silmez", a
   assert.ok(featureReport.reconciliation.b1);
   assert.ok(featureReport.coverage.measurements.b1[1].valid > 0);
   assert.equal(featureReport.canTrade, false);
+});
+
+test("B4.1 dış feature as-of, kanıt ve aynı ms sınırları fail-closed", async () => {
+  const fakeDecision = await run(featureCase(validFeatureEvent({ decisionTime: fixture.merged.now + FIVE_MIN })));
+  const fakeEvent = fakeDecision.features.events.find(event => event.id === "feature-case");
+  assert.ok(fakeEvent.reasons.includes("feature_decision_mismatch"));
+  assert.equal(fakeEvent.decisionTime, D0);
+  assert.ok(!fakeDecision.features.learnable.includes("feature-case"));
+
+  const unverifiedDecision = featureCase(validFeatureEvent());
+  unverifiedDecision.merged.analysis_scans[0].decision_time = null;
+  const unverifiedDecisionReport = await run(unverifiedDecision);
+  assert.ok(unverifiedDecisionReport.features.events[0].reasons.includes("feature_decision_unverified"));
+  assert.ok(!unverifiedDecisionReport.features.learnable.includes("feature-case"));
+
+  const missingId = await run(featureCase(validFeatureEvent({ candidateId: undefined })));
+  assert.ok(missingId.features.events[0].reasons.includes("feature_candidate_missing"));
+  const unverified = await run(featureCase(validFeatureEvent({ verified: undefined })));
+  assert.ok(unverified.features.events[0].reasons.includes("feature_unverified"));
+  const open = await run(featureCase(validFeatureEvent({ closed: undefined })));
+  assert.ok(open.features.events[0].reasons.includes("feature_closed_candle_missing"));
+  const metadata = await run(featureCase(validFeatureEvent({ value: undefined, unit: undefined, version: undefined, origin: undefined, provenanceVerified: undefined })));
+  for (const reason of ["feature_value_missing", "feature_unit_missing", "feature_version_missing", "feature_origin_missing", "feature_provenance_unproven"]) assert.ok(metadata.features.events[0].reasons.includes(reason));
+
+  const sameMs = await run(featureCase(validFeatureEvent({ eventAt: D0 - 5_000, availableAt: D0 - 5_000 })));
+  assert.ok(sameMs.features.learnable.includes("feature-case"));
+  assert.ok(!sameMs.features.events[0].reasons.includes("feature_sequence_missing"));
+  assert.ok(!sameMs.features.events[0].reasons.includes("feature_simultaneous_unproven"));
+
+  const boundary = await run(featureCase(validFeatureEvent({ eventAt: D0 - 5_000, availableAt: D0, sequence: 1, decisionSequence: 2, immutableSequence: true })));
+  assert.ok(boundary.features.learnable.includes("feature-case"));
+  const sameDecisionMs = await run(featureCase(validFeatureEvent({ eventAt: D0, availableAt: D0, sequence: 1, decisionSequence: 2, immutableSequence: true })));
+  assert.ok(sameDecisionMs.features.learnable.includes("feature-case"));
+  const unprovenBoundary = await run(featureCase(validFeatureEvent({ eventAt: D0 - 5_000, availableAt: D0 })));
+  assert.ok(unprovenBoundary.features.events[0].reasons.includes("feature_not_before_decision"));
+  assert.ok(unprovenBoundary.features.events[0].reasons.includes("feature_sequence_missing"));
+});
+
+test("B4.1 profil/raw/wouldBuy kanıtı kimlik veya bayraklarla kanıtlanmaz", async () => {
+  const profile = withoutHashes(clone(fixture));
+  profile.manifest.profile = { id: "1000/50/20", active: true, verified: true };
+  profile.manifest.risk.profile = { id: "1000/50/20", active: true, verified: true };
+  const profileReport = await run(profile);
+  assert.equal(profileReport.provenance.profile.status, "unknown");
+  assert.equal(profileReport.provenance.profile.numericProven, false);
+  assert.ok(profileReport.issues.includes("profile_not_proven"));
+
+  const raw = withoutHashes(clone(fixture));
+  const rawReport = await run(raw);
+  assert.match(rawReport.rawHash, /^[a-f0-9]{64}$/);
+  assert.equal(rawReport.rawHashVerified, false);
+  assert.ok(rawReport.issues.includes("raw_source_relationship_unproven"));
+
+  const incomplete = withoutRawPages(withoutHashes(clone(fixture)));
+  const row = incomplete.merged.analysis_candidates.find(item => item.candidate_id === "c-a-mom");
+  Object.assign(row, { wouldBuy: true, wouldBuyVerified: true, subsequentFiltersPassed: true, capacityAvailable: true, rank: 1 });
+  const incompleteReport = await run(incomplete);
+  const incompleteVeto = incompleteReport.vetoes.find(item => item.candidateId === "c-a-mom");
+  assert.equal(incompleteVeto.wouldBuy, "unknown");
+  assert.ok(incompleteReport.issues.includes("wouldBuy_evidence_incomplete"));
+
+  const complete = withoutRawPages(withoutHashes(clone(fixture)));
+  const completeRow = complete.merged.analysis_candidates.find(item => item.candidate_id === "c-a-mom");
+  Object.assign(completeRow, { wouldBuy: true, wouldBuyVerified: true, subsequentFiltersPassed: true, capacityAvailable: true, rank: 1, rankingVerified: true, cashAvailable: true, openRiskWithinLimit: true, orderedRiskFiltersVerified: true, executionVerified: true });
+  const completeReport = await run(complete);
+  assert.equal(completeReport.vetoes.find(item => item.candidateId === "c-a-mom").wouldBuy, true);
 });
 
 test("B4 3000 aday ve 9000 takip Map indeksli deterministik audit", async () => {

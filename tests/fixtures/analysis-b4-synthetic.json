@@ -861,7 +861,10 @@
       "profile": {
         "id": "1000/50/20",
         "active": true,
-        "verified": true
+        "verified": true,
+        "capital": 1000,
+        "riskPct": 50,
+        "maxPositions": 20
       },
       "policy": "paper-only",
       "policyVerified": true,
@@ -870,7 +873,10 @@
     "profile": {
       "id": "1000/50/20",
       "active": true,
-      "verified": true
+      "verified": true,
+      "capital": 1000,
+      "riskPct": 50,
+      "maxPositions": 20
     },
     "policy": {
       "id": "paper-only",
@@ -1725,7 +1731,12 @@
         "sequence": 1,
         "sequenceVerified": true,
         "closed": true,
-        "verified": true
+        "verified": true,
+        "value": 55,
+        "unit": "index",
+        "version": "rsi-14-v1",
+        "origin": "synthetic-closed-5m-candle-fixture",
+        "provenanceVerified": true
       },
       {
         "id": "feature-adx-1",
@@ -1737,15 +1748,25 @@
         "sequence": 2,
         "sequenceVerified": true,
         "closed": true,
-        "verified": true
+        "verified": true,
+        "value": 25,
+        "unit": "index",
+        "version": "adx-14-v1",
+        "origin": "synthetic-closed-5m-candle-fixture",
+        "provenanceVerified": true
       }
     ],
     "rawBytes": {
       "bytes": "b4-synthetic-raw-v1",
       "encoding": "utf8"
     },
-    "canonicalContentSha256": "f692051f3f7ff6a5be114ef213393425728b2e2fc898f5c2effcca46094c6e8e",
-    "rawSha256": "2d9a0ce3e3281773c823b024720b9b66fcfb4d565542d65e3c3deb2b38cbed7b"
+    "rawSha256": "2d9a0ce3e3281773c823b024720b9b66fcfb4d565542d65e3c3deb2b38cbed7b",
+    "canonicalContentSha256": "5edfeafca1375cf81e98cb70c778a1a9c99e24b3f0590714bd53a2966c8434c6",
+    "rawContentBinding": {
+      "verified": true,
+      "canonicalContentSha256": "5edfeafca1375cf81e98cb70c778a1a9c99e24b3f0590714bd53a2966c8434c6",
+      "rawSha256": "2d9a0ce3e3281773c823b024720b9b66fcfb4d565542d65e3c3deb2b38cbed7b"
+    }
   },
   "rawPages": [
     {
@@ -2580,7 +2601,12 @@
       "sequence": 1,
       "sequenceVerified": true,
       "closed": true,
-      "verified": true
+      "verified": true,
+      "value": 55,
+      "unit": "index",
+      "version": "rsi-14-v1",
+      "origin": "synthetic-closed-5m-candle-fixture",
+      "provenanceVerified": true
     },
     {
       "id": "feature-adx-1",
@@ -2592,7 +2618,12 @@
       "sequence": 2,
       "sequenceVerified": true,
       "closed": true,
-      "verified": true
+      "verified": true,
+      "value": 25,
+      "unit": "index",
+      "version": "adx-14-v1",
+      "origin": "synthetic-closed-5m-candle-fixture",
+      "provenanceVerified": true
     }
   ],
   "rawBytes": {

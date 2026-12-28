@@ -252,6 +252,29 @@ function hashRawBytes(value) {
     return { hash: null, error: "raw_bytes_invalid" };
   }
 }
+function profileNumericEvidence(value) {
+  if (!isObject(value)) return { exact: false, verified: false, values: null };
+  const evidence = isObject(value.evidence) ? value.evidence : {};
+  const containers = [value, value.values, value.parameters, value.numeric, evidence].filter(isObject);
+  const arrays = [value.values, value.numbers, value.numeric, value.parameters?.values, evidence.values].filter(Array.isArray);
+  let values = null;
+  for (const array of arrays) {
+    if (array.length === 3 && array.every(item => finite(item) !== null)) values = array.map(finite);
+  }
+  if (!values) {
+    const pick = keys => {
+      for (const container of containers) for (const key of keys) if (finite(container[key]) !== null) return finite(container[key]);
+      return null;
+    };
+    const capital = pick(["capital", "cash", "balance", "notional", "budget", "accountSize", "portfolioSize", "initialCapital"]);
+    const risk = pick(["risk", "riskPct", "riskPercent", "riskRate", "maxRisk", "maxRiskPct", "dailyLossLimit", "lossLimit"]);
+    const capacity = pick(["capacity", "maxPositions", "positionLimit", "positions", "slots", "maxConcurrentPositions", "maxOpenPositions"]);
+    if (capital !== null && risk !== null && capacity !== null) values = [capital, risk, capacity];
+  }
+  const exact = values?.[0] === 1000 && values?.[1] === 50 && values?.[2] === 20;
+  const verified = exact && (value.numericVerified === true || value.valuesVerified === true || value.verified === true || value.provenanceVerified === true || evidence.numericVerified === true || evidence.valuesVerified === true || evidence.verified === true);
+  return { exact, verified, values };
+}
 function profileAudit(manifest) {
   const risk = isObject(manifest.risk) ? manifest.risk : {};
   const policy = isObject(manifest.policy) ? manifest.policy : {};
@@ -261,8 +284,11 @@ function profileAudit(manifest) {
   const active = candidates.some(value => value === true || isObject(value) && value.active === true) || manifest.profileActive === true || risk.profileActive === true;
   const verified = candidates.some(value => isObject(value) && (value.verified === true || value.provenanceVerified === true || isObject(value.evidence) && value.evidence.verified === true)) || manifest.profileVerified === true || risk.profileVerified === true;
   const knownActive = ["1000/50/20", "1000_50_20", "1000-50-20"].includes(id);
-  const status = ids.length > 1 ? "conflict" : id === "legacy" ? "legacy" : knownActive && active && verified ? "active_1000_50_20" : "unknown";
-  return { id, status, active: status === "active_1000_50_20", verified, economicComparisonEligible: status === "active_1000_50_20", knownActiveProfile: knownActive };
+  const knownCandidates = candidates.filter(value => knownActive && text(isObject(value) ? field(value, "id", "name", "profile") : value) === id);
+  const numericEvidence = knownCandidates.map(profileNumericEvidence);
+  const numericProven = knownActive && knownCandidates.length > 0 && numericEvidence.every(item => item.exact && item.verified);
+  const status = ids.length > 1 ? "conflict" : id === "legacy" ? "legacy" : knownActive && active && verified && numericProven ? "active_1000_50_20" : "unknown";
+  return { id, status, active: status === "active_1000_50_20", verified, numericEquality: numericEvidence.find(item => item.values)?.values ?? null, numericProven, economicComparisonEligible: status === "active_1000_50_20", knownActiveProfile: knownActive };
 }
 function scoreOriginAudit(manifest, candidates) {
   const raw = field(manifest, "scoreOrigin", "score_origin", "scoreSource", "score_source");
@@ -300,37 +326,99 @@ function featureEventsFrom(data, manifest, bundleEvents) {
     return true;
   });
 }
+const CANDLE_FEATURE_NAMES = new Set(["rsi", "rsi14", "adx", "macd", "macdhistogram", "ema", "ema21", "vwap", "rvol", "rvol5m", "rvol15m", "atr", "atrentrypricepct", "btc", "eth", "btc15mchangepct", "eth15mchangepct", "candle", "candleclose", "close", "high", "low", "open"]);
+
+function metadataPresent(value) {
+  if (value === undefined || value === null || value === "") return false;
+  if (isObject(value) && !Object.keys(value).length) return false;
+  return true;
+}
+function featureMetadataReasons(event, manifest) {
+  const reasons = [];
+  const value = field(event, "value", "featureValue", "metricValue");
+  const unit = field(event, "unit", "valueUnit", "unitCode");
+  const version = field(event, "version", "featureVersion", "metricVersion");
+  const origin = field(event, "origin", "sourceOrigin", "provenanceOrigin", "dataOrigin");
+  if (!metadataPresent(value)) reasons.push("feature_value_missing");
+  if (!metadataPresent(unit)) reasons.push("feature_unit_missing");
+  if (!metadataPresent(version)) reasons.push("feature_version_missing");
+  if (!metadataPresent(origin)) reasons.push("feature_origin_missing");
+  const evidence = isObject(event.evidence) ? event.evidence : {};
+  const individualProof = ["value", "unit", "version", "origin"].every(key => event[`${key}Verified`] === true || evidence[`${key}Verified`] === true || evidence[key] === true);
+  const provenanceProof = event.provenanceVerified === true || event.evidenceVerified === true || evidence.provenanceVerified === true || manifest.featureProvenanceVerified === true || individualProof;
+  if (!provenanceProof) reasons.push("feature_provenance_unproven");
+  return reasons;
+}
+
 function normalizeFeatures(events, manifest, cutoff, activeCandidates = []) {
   const output = [];
   const groups = new Map();
-  const activeCandidateIds = new Set(activeCandidates.map(candidate => candidate.id).filter(Boolean));
+  const activeById = new Map();
+  for (const candidate of activeCandidates) {
+    if (!candidate.id) continue;
+    if (activeById.has(candidate.id)) activeById.set(candidate.id, null);
+    else activeById.set(candidate.id, candidate);
+  }
   for (const [index, item] of events.entries()) {
     const event = item.event;
-    const candidate = item.candidate;
-    const candidateId = candidate ? rowCandidateId(candidate) : text(field(event, "candidateId", "candidate_id"));
+    const embeddedCandidate = item.candidate ?? null;
+    const embeddedId = embeddedCandidate ? rowCandidateId(embeddedCandidate) : null;
+    const explicitCandidateId = text(field(event, "candidateId", "candidate_id"));
+    const candidateId = explicitCandidateId ?? embeddedId;
     const name = text(field(event, "name", "metric", "feature", "id")) ?? `event-${index}`;
     const id = text(field(event, "id", "eventId", "featureId")) ?? `${candidateId ?? "global"}:${name}:${index}`;
     const eventAt = timeValue(field(event, "eventAt", "event_time", "eventTime", "timestamp", "time"));
     const availableAt = timeValue(field(event, "availableAt", "available_time", "availableTime", "available"));
-    const decisionTime = timeValue(field(event, "decisionTime", "decision_time") ?? (candidate ? rowDecisionTime(candidate) : null));
+    const reasons = [];
+    let candidate = null;
+    if (!candidateId) reasons.push("feature_candidate_missing");
+    else if (embeddedId && explicitCandidateId && embeddedId !== explicitCandidateId) reasons.push("feature_candidate_conflict");
+    else {
+      const resolved = activeById.get(candidateId);
+      if (!resolved) reasons.push(activeById.has(candidateId) ? "feature_candidate_conflict" : "feature_orphan_candidate");
+      else candidate = resolved;
+    }
+    if (candidate && embeddedId && embeddedId !== candidate.id) reasons.push("feature_candidate_conflict");
+    const eventC = {
+      experimentId: text(field(event, "experimentId", "experiment_id")),
+      scanTime: timeValue(field(event, "scanTime", "scan_time")),
+      symbol: text(field(event, "symbol")),
+      strategy: text(field(event, "strategy")),
+    };
+    if (candidate) {
+      for (const [key, actual, expected] of [["experimentId", eventC.experimentId, candidate.experimentId], ["scanTime", eventC.scanTime, candidate.scanTime], ["symbol", eventC.symbol, candidate.symbol], ["strategy", eventC.strategy, candidate.strategy]]) {
+        if (actual !== null && actual !== expected) reasons.push(`feature_candidate_${key}_mismatch`);
+      }
+    }
+    const decisionTime = candidate?.decisionTimeVerified === true ? candidate.decisionTime : null;
+    if (candidate && candidate.decisionTime !== null && candidate.decisionTimeVerified !== true) reasons.push("feature_decision_unverified");
+    const rawEventDecisionTime = field(event, "decisionTime", "decision_time");
+    const eventDecisionTime = timeValue(rawEventDecisionTime);
+    if (rawEventDecisionTime !== undefined && rawEventDecisionTime !== null && (eventDecisionTime === null || candidate && eventDecisionTime !== candidate.decisionTime)) reasons.push("feature_decision_mismatch");
     const sequence = safeInteger(field(event, "sequence", "seq", "order", "sequenceNumber"));
+    const decisionSequence = safeInteger(field(event, "decisionSequence", "decisionSeq", "decisionOrder", "decisionSequenceNumber"));
     const sequenceVerified = event.immutableSequence === true || event.sequenceVerified === true || event.orderVerified === true || manifest.featureSequenceVerified === true;
-    const verified = event.verified !== false && (item.source !== "manifest" || manifest.featureEvidenceVerified === true || event.verified === true);
+    const verified = (event.verified === true || event.evidenceVerified === true) && (item.source !== "manifest" || manifest.featureEvidenceVerified === true);
     const candle = isObject(event.candle) ? event.candle : {};
     const openCandle = event.candleOpen === true || event.isOpen === true || event.closed === false || event.isClosed === false || event.status === "open" || candle.closed === false || candle.isClosed === false || candle.status === "open" || candle.open === true;
-    const reasons = [];
-    if (candidateId && !activeCandidateIds.has(candidateId)) reasons.push("feature_orphan_candidate");
-    const eventDecisionTime = timeValue(field(event, "decisionTime", "decision_time"));
-    if (candidate && eventDecisionTime !== null && rowDecisionTime(candidate) !== null && eventDecisionTime !== rowDecisionTime(candidate)) reasons.push("feature_decision_mismatch");
+    const closedCandle = event.closed === true || event.isClosed === true || event.candleClosed === true || event.status === "closed" || candle.closed === true || candle.isClosed === true || candle.status === "closed";
+    const candleDerived = event.candleDerived === true || CANDLE_FEATURE_NAMES.has(name.toLowerCase().replace(/[^a-z0-9]/g, "")) || ["candle", "bar", "kline", "candleOpen", "candleCloseTime"].some(key => has(event, key));
+    const nonCandle = event.candleDerived === false || event.derivation === "non_candle" || event.kind === "non_candle";
+    if (candleDerived && !nonCandle && !closedCandle) reasons.push("feature_closed_candle_missing");
+    if (openCandle) reasons.push("feature_open_candle");
+    reasons.push(...featureMetadataReasons(event, manifest));
     if (!verified) reasons.push("feature_unverified");
     if (eventAt === null || availableAt === null || decisionTime === null) reasons.push("feature_asof_incomplete");
     if (eventAt !== null && availableAt !== null && eventAt > availableAt) reasons.push("feature_event_after_available");
-    if (availableAt !== null && decisionTime !== null && availableAt >= decisionTime) reasons.push("feature_not_before_decision");
+    const decisionSequenceProof = sequenceVerified && ((sequence !== null && decisionSequence !== null && sequence < decisionSequence) || event.sequenceBeforeDecision === true && event.decisionOrderVerified === true);
+    const boundarySequenceProof = availableAt !== null && decisionTime !== null && availableAt === decisionTime && eventAt !== null && eventAt <= decisionTime && decisionSequenceProof;
+    if (availableAt !== null && decisionTime !== null && availableAt > decisionTime) reasons.push("feature_not_before_decision");
+    if (availableAt !== null && decisionTime !== null && availableAt === decisionTime && !boundarySequenceProof) {
+      reasons.push("feature_not_before_decision", "feature_sequence_missing");
+    }
     if (eventAt !== null && decisionTime !== null && eventAt > decisionTime) reasons.push("feature_future_event");
     if (decisionTime !== null && cutoff !== null && decisionTime > cutoff) reasons.push("feature_after_cutoff");
-    if (openCandle) reasons.push("feature_open_candle");
-    if (eventAt !== null && availableAt !== null && eventAt === availableAt && !sequenceVerified) reasons.push("feature_simultaneous_unproven");
-    if (eventAt !== null && availableAt !== null && eventAt === availableAt && sequenceVerified && sequence === null) reasons.push("feature_sequence_missing");
+    if (eventAt !== null && availableAt !== null && eventAt === availableAt && availableAt !== null && decisionTime !== null && availableAt >= decisionTime && !boundarySequenceProof) reasons.push("feature_simultaneous_unproven");
     const normalized = { id, name, candidateId, eventAt, availableAt, decisionTime, sequence, sequenceVerified, openCandle, source: item.source, reasons: unique(reasons), status: reasons.length ? "excluded" : "accepted" };
     output.push(normalized);
     const groupKey = identityKey([candidateId, name]);
@@ -347,16 +435,13 @@ function normalizeFeatures(events, manifest, cutoff, activeCandidates = []) {
         previous.reasons.push("feature_order_unproven");
         current.reasons.push("feature_order_unproven");
       }
-      if (immutableSequence && current.eventAt === previous.eventAt && current.availableAt === previous.availableAt && (current.sequence === null || previous.sequence === null || current.sequence <= previous.sequence)) {
-        previous.reasons.push("feature_sequence_conflict");
-        current.reasons.push("feature_sequence_conflict");
-      }
     }
     const ordered = [...group].sort((left, right) => (left.normalized.eventAt ?? Infinity) - (right.normalized.eventAt ?? Infinity) || (left.normalized.availableAt ?? Infinity) - (right.normalized.availableAt ?? Infinity) || (left.normalized.sequence ?? Infinity) - (right.normalized.sequence ?? Infinity) || left.index - right.index);
     for (let index = 1; index < ordered.length; index += 1) {
       const previous = ordered[index - 1].normalized;
       const current = ordered[index].normalized;
-      if (current.eventAt < previous.eventAt || current.availableAt < previous.availableAt || current.eventAt === previous.eventAt && current.availableAt === previous.availableAt && (current.sequence === null || previous.sequence === null || current.sequence <= previous.sequence)) {
+      const decisionBoundary = current.availableAt !== null && current.decisionTime !== null && current.availableAt >= current.decisionTime || previous.availableAt !== null && previous.decisionTime !== null && previous.availableAt >= previous.decisionTime;
+      if (decisionBoundary && current.eventAt === previous.eventAt && current.availableAt === previous.availableAt && (current.sequence === null || previous.sequence === null || current.sequence <= previous.sequence)) {
         previous.reasons.push("feature_sequence_conflict");
         current.reasons.push("feature_sequence_conflict");
       }
@@ -635,7 +720,7 @@ export function auditSnapshot(merged, manifest) {
     const C = [...K, strategy];
     const kKey = identityKey(K);
     const cKey = identityKey(C);
-    const normalized = { entry, row, id, experimentId, scanTime, symbol, strategy, K, C, kKey, cKey, period: rowPeriod(row), decisionTime: rowDecisionTime(row), dataTime: rowDataTime(row), engine: rowEngine(row) ?? manifestEngineBranch ?? manifestMotor, engineSource: rowEngine(row) ? "row" : manifestEngineBranch || manifestMotor ? "manifest" : "unknown", sourceVersion: rowSourceVersion(row) };
+    const normalized = { entry, row, id, experimentId, scanTime, symbol, strategy, K, C, kKey, cKey, period: rowPeriod(row), decisionTime: rowDecisionTime(row), decisionTimeVerified: false, dataTime: rowDataTime(row), engine: rowEngine(row) ?? manifestEngineBranch ?? manifestMotor, engineSource: rowEngine(row) ? "row" : manifestEngineBranch || manifestMotor ? "manifest" : "unknown", sourceVersion: rowSourceVersion(row) };
     if (id) {
       if (candidateById.has(id)) {
         collector.add("conflicting_candidate_id", "blocked", "Aynı candidate_id altında farklı C kimliği.", [id]);
@@ -697,6 +782,7 @@ export function auditSnapshot(merged, manifest) {
       continue;
     }
     if (scanDecisionTime === null && candidate.decisionTime !== null) collector.add("scan_decision_time_missing", "abstain", "Scan decision_time kanıtı eksik.", [id]);
+    candidate.decisionTimeVerified = candidate.decisionTime !== null && scanDecisionTime !== null && scanDecisionTime === candidate.decisionTime;
     if (candidate.decisionTime === null) collector.add("decision_time_missing", "abstain", "Aday decision_time bilinmiyor; as-of kanıtı yok.", [id]);
     if (candidate.decisionTime !== null && context.cutoff !== null && candidate.decisionTime > context.cutoff) {
       collector.add("after_cutoff", "abstain", "Aday kesim zamanından sonra; karantinaya alındı.", [id]);
@@ -794,7 +880,8 @@ export function auditSnapshot(merged, manifest) {
   const features = normalizeFeatures(featureEventsFrom(data, manifestObject, input.featureEvents), manifestObject, context.cutoff, activeCandidates);
   for (const event of features.events.filter(item => item.status === "excluded")) exclusions.add(event.id, "feature", event.reasons);
   if (!features.counts.total) collector.add("feature_events_missing", "abstain", "Feature event kanıtı yok; öğrenmeye feature girmedi, B1 gross ölçümü korunuyor.");
-  for (const reason of ["feature_unverified", "feature_asof_incomplete", "feature_event_after_available", "feature_not_before_decision", "feature_future_event", "feature_after_cutoff", "feature_open_candle", "feature_simultaneous_unproven", "feature_sequence_missing", "feature_sequence_conflict", "feature_order_unproven", "feature_decision_mismatch", "feature_orphan_candidate"]) {
+  const featureReasons = [...new Set(features.events.flatMap(event => event.reasons))].sort(compareText);
+  for (const reason of featureReasons) {
     const count = features.events.filter(event => event.reasons.includes(reason)).length;
     if (count) collector.add(reason, "abstain", `Feature kanıtı reddedildi: ${reason}`, features.events.filter(event => event.reasons.includes(reason)).map(event => event.id));
   }
@@ -811,14 +898,23 @@ export function auditSnapshot(merged, manifest) {
     const classification = decisionClass(candidate.row);
     const row = candidate.row;
     const subsequentFilters = row.subsequent_filters_passed === true || row.subsequentFiltersPassed === true || row.all_subsequent_filters_passed === true || row.allSubsequentFiltersPassed === true ? "passed_with_explicit_evidence" : "unknown";
-    const capacity = row.capacityAvailable === true || row.capacity === true || finite(row.capacity) > 0 || finite(row.positionCapacity) > 0 ? "known" : "unknown";
+    const capacity = row.capacityAvailable === true || row.capacityVerified === true || row.capacity === true || finite(row.capacity) > 0 || finite(row.positionCapacity) > 0 ? "known" : "unknown";
     const ranking = finite(row.rank) !== null || finite(row.signalRank) !== null || row.ranking === true ? "known" : "unknown";
-    const explicitWouldBuy = typeof row.wouldBuy === "boolean" && row.wouldBuyVerified === true ? row.wouldBuy : "unknown";
+    const cash = row.cashAvailable === true || row.hasCash === true || finite(row.cash) > 0 || finite(row.availableCash) > 0 || finite(row.freeCash) > 0 ? "known" : "unknown";
+    const openRisk = row.openRiskWithinLimit === true || row.openRiskVerified === true || row.riskWithinLimit === true ? "known" : "unknown";
+    const orderedRiskFilters = row.orderedRiskFiltersVerified === true || row.riskFiltersVerified === true || row.fullRiskFilterProof === true ? "known" : "unknown";
+    const execution = row.executionVerified === true || row.executionProofVerified === true || row.orderExecutionVerified === true ? "known" : "unknown";
+    const capacityProof = row.capacityAvailable === true || row.capacityVerified === true;
+    const rankingProof = row.ranking === true || row.rankingVerified === true || row.rankVerified === true;
+    const fullWouldBuyEvidence = subsequentFilters === "passed_with_explicit_evidence" && capacity === "known" && capacityProof && ranking === "known" && rankingProof && cash === "known" && openRisk === "known" && orderedRiskFilters === "known" && execution === "known" && row.wouldBuyVerified === true;
     const firstVeto = classification.group === "marketRisk" ? "marketRisk" : classification.group === "other_rejected" ? classification.reason : null;
+    const wouldBuy = fullWouldBuyEvidence && firstVeto === null && typeof row.wouldBuy === "boolean" ? row.wouldBuy : "unknown";
+    if (row.wouldBuy === true && !fullWouldBuyEvidence) collector.add("wouldBuy_evidence_incomplete", "abstain", "wouldBuy=true için tam sıralı risk/filtre, nakit, açık risk, kapasite ve icra kanıtı gerekir.", [candidate.id]);
     return {
       candidateId: candidate.id, C: candidate.C, firstVeto, decisionGroup: classification.group, reason: classification.reason,
-      subsequentFilters, capacity, ranking,
-      wouldBuy: firstVeto === "marketRisk" && (subsequentFilters !== "passed_with_explicit_evidence" || capacity !== "known" || ranking !== "known") ? "unknown" : explicitWouldBuy,
+      subsequentFilters, capacity, ranking, cash, openRisk, orderedRiskFilters, execution,
+      wouldBuyEvidence: fullWouldBuyEvidence ? "complete" : "incomplete",
+      wouldBuy,
     };
   }).sort((left, right) => compareText(identityKey(left.C), identityKey(right.C)));
   const marketRiskWithoutProof = vetoes.filter(item => item.firstVeto === "marketRisk" && item.wouldBuy === "unknown");
@@ -921,7 +1017,7 @@ export function auditSnapshot(merged, manifest) {
   const rawHashResult = hashRawBytes(rawHashInput);
   if (rawHashResult.error === "raw_bytes_encoding_unknown" || rawHashResult.error === "raw_bytes_invalid") collector.add(rawHashResult.error, "abstain", "Raw hash için gerçek ham bayt/encoding kanıtı yok.");
   context.rawHash = rawHashResult.hash;
-  context.rawHashVerified = Boolean(context.rawHash);
+  context.rawHashVerified = false;
   const manifestRawHash = text(field(manifestObject, "rawSha256", "rawHash"));
   if (!rawHashInput && !manifestRawHash) collector.add("raw_hash_not_supplied", "abstain", "Raw hash için ham bayt kanıtı sağlanmadı; rawHash unknown.");
   if (manifestRawHash && !context.rawHash) collector.add("raw_hash_unverifiable", "abstain", "Manifest raw hash var ama gerçek ham bayt kanıtı yok; raw hash doğrulanmadı.");
@@ -954,6 +1050,19 @@ export function auditSnapshot(merged, manifest) {
     if (!/^[a-f0-9]{64}$/i.test(manifestCanonicalHash)) collector.add("canonical_hash_invalid", "blocked", "Canonical SHA-256 alanı 64 hex karakter olmalı.");
     else if (context.snapshotId && manifestCanonicalHash !== context.snapshotId) collector.add("canonical_hash_mismatch", "blocked", "Manifest canonical content hash hesaplanan snapshotId ile çelişiyor.");
   } else collector.add("manifest_canonical_hash_missing", "abstain", "Manifest canonical content SHA-256 eksik; snapshotId hesaplandı ama manifest ile doğrulanmadı.");
+
+  const rawBindings = [manifestObject.rawContentBinding, manifestObject.rawDatasetBinding, manifestObject.rawEvidence].filter(isObject);
+  let rawBindingVerified = false;
+  for (const binding of rawBindings) {
+    const bindingCanonical = text(field(binding, "canonicalContentSha256", "canonicalHash", "datasetSha256", "snapshotId"));
+    const bindingRaw = text(field(binding, "rawSha256", "rawHash"));
+    const canonicalMatches = bindingCanonical && (bindingCanonical === context.snapshotId || manifestCanonicalHash && bindingCanonical === manifestCanonicalHash);
+    const rawMatches = !bindingRaw || bindingRaw === context.rawHash;
+    if (binding.verified === true && canonicalMatches && rawMatches && context.rawHash) rawBindingVerified = true;
+    if (binding.verified === true && bindingCanonical && !canonicalMatches) collector.add("raw_source_relationship_mismatch", "blocked", "Raw byte binding'i canonical dataset/manifest ile çelişiyor.");
+  }
+  context.rawHashVerified = rawBindingVerified;
+  if (rawHashInput && context.rawHash && !rawBindingVerified) collector.add("raw_source_relationship_unproven", "abstain", "Raw byte hash'i canonical dataset/manifest bağlantısıyla doğrulanmadı; kaynak doğrulaması iddia edilmedi.");
 
   const dimension = (keyFor, unknown = "unknown") => {
     const output = {};
