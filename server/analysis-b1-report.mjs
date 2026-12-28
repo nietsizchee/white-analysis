@@ -5,7 +5,7 @@ export const REPORT_VERSION = "analysis-b1-report-v1";
 export const TARGET_RULE_STRICT_AFTER = "strict_after";
 export const TARGET_RULE_CORE = "core_at_or_after";
 
-const CATEGORY_ORDER = ["valid", "pending_not_due", "pending_overdue", "missing", "invalid", "conflict", "mixed"];
+const CATEGORY_ORDER = ["valid", "pending_not_due", "pending_overdue", "missing", "missing_immature", "invalid", "conflict", "mixed"];
 const SCORE_RANGES = Object.freeze([
   { id: "0-39", min: 0, max: 40 },
   { id: "40-59", min: 40, max: 60 },
@@ -20,7 +20,7 @@ const LIMITATIONS = Object.freeze([
   "Varsayımsal sinyal gerçek işlem veya kaçırılmış kesin kâr sayılmaz.",
   "Skor aralıkları deskriptiftir, başarı olasılığı değildir.",
   "Girdi sentetik veya dışa aktarılmış olabilir; gerçeklik doğrulaması yapmaz.",
-  "Varsayılan hedef kuralı strict_after; core_at_or_after yalnızca açıkça seçilir.",
+  "Varsayılan hedef kuralı core_at_or_after; strict_after yalnızca açıkça seçilir.",
 ]);
 
 function isObject(value) {
@@ -359,6 +359,8 @@ function buildEntries(candidates) {
     const invalid = fatalIssues.some(issue => issue !== "conflicting_decision_outcome") || reusedIds.size > 0 && rows.some(row => reusedIds.has(row.key));
     const classification = first.classification;
     const decisionGroup = conflict ? "conflict" : invalid ? "invalid" : classification.group;
+    const decisionTimes = unique(rows.map(row => row.decisionTime));
+    const decisionTime = decisionTimes.length === 1 ? rows[0].decisionTime : null;
     entries.push({
       key,
       computedKey: first.computedKey,
@@ -379,7 +381,7 @@ function buildEntries(candidates) {
       stop: conflict || invalid ? null : first.stop,
       target: conflict || invalid ? null : first.target,
       plan: first.plan,
-      decisionTime: conflict || invalid ? null : first.decisionTime,
+      decisionTime,
       dataTime: first.dataTime,
       subsequentFiltersPassed: first.subsequentFiltersPassed,
       journalSnapshot: first.journalSnapshot,
@@ -435,7 +437,7 @@ function buildOverallEntries(entries) {
 export function resolveTargetCandle(decisionTime, horizonHours, options = {}) {
   const anchor = timeValue(decisionTime);
   if (anchor === null || !HORIZONS.includes(horizonHours)) throw new Error("Geçerli UTC decisionTime ve 1/4/24h ufku gerekli.");
-  const targetRule = typeof options === "string" ? options : options.targetRule ?? TARGET_RULE_STRICT_AFTER;
+  const targetRule = typeof options === "string" ? options : options.targetRule ?? TARGET_RULE_CORE;
   if (![TARGET_RULE_STRICT_AFTER, TARGET_RULE_CORE].includes(targetRule)) throw new Error("Bilinmeyen hedef mum kuralı.");
   const targetTime = anchor + horizonHours * HOUR_MS;
   if (!Number.isSafeInteger(targetTime)) throw new Error("Hedef UTC timestamp güvenli milisaniye aralığında değil.");
@@ -652,23 +654,61 @@ function extractStopTarget(entry) {
 function normalizeTrade(raw, index) {
   const entry = isObject(field(raw, "entry", "journalSnapshot", "signal")) ? field(raw, "entry", "journalSnapshot", "signal") : {};
   const exits = Array.isArray(field(raw, "exits")) ? field(raw, "exits") : [];
+  const exitRows = exits.map((exit, exitIndex) => ({
+    rowIndex: exitIndex,
+    id: text(field(exit, "id")) ?? null,
+    time: timeValue(field(exit, "time", "executedAt")),
+    quantity: finite(field(exit, "quantity", "amount", "size")),
+    realized: finite(field(exit, "realized", "netPnl", "net_pnl")),
+    partial: field(exit, "partial") === true,
+  }));
   const strategies = unique([
     ...(Array.isArray(field(entry, "strategies")) ? field(entry, "strategies") : []),
     ...(Array.isArray(field(raw, "strategies")) ? field(raw, "strategies") : []),
     ...(text(field(raw, "strategy")) ? [text(field(raw, "strategy"))] : []),
   ]).filter(value => typeof value === "string");
+  const quantity = finite(field(raw, "qty", "quantity", "amount", "size")) ?? (exitRows.length ? exitRows.reduce((sum, exit) => sum + (exit.quantity ?? 0), 0) : null);
   const remaining = finite(field(raw, "remaining"));
-  const coverage = text(field(raw, "coverage"));
+  const coverage = text(field(raw, "coverage"))?.toLowerCase() ?? null;
   const realized = finite(field(raw, "realized", "netPnl", "net_pnl"));
-  const closedAt = timeValue(field(raw, "closedAt", "closed_at", "exitTime", "exit_time")) ?? (exits.length ? timeValue(field(exits[exits.length - 1], "time", "executedAt")) : null);
+  const rawClosedAt = field(raw, "closedAt", "closed_at", "exitTime", "exit_time");
+  const closedAt = rawClosedAt !== undefined && rawClosedAt !== null
+    ? timeValue(rawClosedAt)
+    : exitRows.length ? exitRows[exitRows.length - 1].time : null;
   const entryTime = timeValue(field(entry, "at", "time") ?? field(raw, "entryTime", "entry_time") ?? field(raw, "time"));
-  const partial = field(raw, "partial") === true || coverage === "incomplete" || remaining !== null && remaining > 0 || exits.some(exit => field(exit, "partial") === true);
-  const complete = closedAt !== null && realized !== null && !partial && coverage !== "incomplete" && (remaining === null || remaining <= 1e-8);
+  const idValue = text(field(raw, "id", "tradeId", "trade_id"));
+  const issues = [];
+  if (!idValue) issues.push("missing_trade_id");
+  if (closedAt === null) issues.push("invalid_closed_at");
+  if (entryTime === null) issues.push("missing_entry_time");
+  if (closedAt !== null && entryTime !== null && closedAt < entryTime) issues.push("closed_before_entry");
+  if (realized === null) issues.push("missing_realized");
+  if (exitRows.some(exit => exit.realized === null)) issues.push("missing_exit_realized");
+  if (coverage === "incomplete") issues.push("incomplete_coverage");
+  if (remaining === null) issues.push("missing_remaining");
+  const remainingTolerance = 1e-8 * Math.max(1, Math.abs(quantity ?? 0));
+  const remainingZero = remaining !== null && Math.abs(remaining) <= remainingTolerance;
+  if (remaining !== null && !remainingZero) issues.push("remaining_not_zero");
+  if (exitRows.length && realized !== null && exitRows.every(exit => exit.realized !== null)) {
+    const exitTotal = exitRows.reduce((sum, exit) => sum + exit.realized, 0);
+    if (!closeEnough(realized, exitTotal)) issues.push("realized_total_mismatch");
+  }
+  const rawReturnValue = field(raw, "returnPct", "return_pct");
+  const rawReturn = finite(rawReturnValue);
+  if (rawReturnValue !== undefined && rawReturnValue !== null && rawReturn === null) issues.push("invalid_return_pct");
+  let complete = issues.length === 0;
   const cost = positive(field(raw, "cost"));
-  const returnPct = finite(field(raw, "returnPct", "return_pct")) ?? (complete && cost !== null ? (realized / cost) * 100 : null);
+  const calculatedReturn = complete && cost !== null ? (realized / cost) * 100 : null;
+  if (rawReturn !== null && calculatedReturn !== null && !closeEnough(rawReturn, calculatedReturn)) {
+    issues.push("return_pct_mismatch");
+    complete = false;
+  }
+  const returnPct = rawReturn ?? calculatedReturn;
+  const partial = field(raw, "partial") === true || coverage === "incomplete" || remaining !== null && !remainingZero || exitRows.some(exit => exit.partial);
   return {
     rowIndex: index,
-    id: text(field(raw, "id", "tradeId", "trade_id")) ?? `closed-row:${index}`,
+    id: idValue ?? `closed-row:${index}`,
+    idExplicit: Boolean(idValue),
     candidateId: text(field(raw, "candidateId", "candidate_id", "signalId", "signal_id")) ?? text(field(entry, "candidateId", "candidate_id")),
     experimentId: text(field(raw, "experimentId", "experiment_id")) ?? text(field(entry, "experimentId", "experiment_id")),
     scanTime: timeValue(field(raw, "scanTime", "scan_time")) ?? timeValue(field(entry, "scanTime", "scan_time")),
@@ -679,81 +719,258 @@ function normalizeTrade(raw, index) {
     realized,
     returnPct,
     cost,
+    quantity,
     remaining,
+    remainingZero,
     coverage,
     partial,
     complete,
+    issues: unique(issues),
+    exitRows,
     raw,
   };
+}
+
+function openTradeRows(value) {
+  if (Array.isArray(value)) return value;
+  if (!isObject(value)) return [];
+  if (Array.isArray(value.rows)) return value.rows;
+  if (has(value, "symbol") && (has(value, "id") || has(value, "qty") || has(value, "entry"))) return [value];
+  return Object.entries(value)
+    .filter(([, row]) => isObject(row))
+    .map(([symbol, row]) => ({ ...row, symbol: text(field(row, "symbol")) ?? symbol }));
 }
 
 function normalizeTrades(input) {
   const journal = field(input, "journal", "virtualJournal", "virtual_journal") ?? field(input, "paper", "paperState")?.journal ?? null;
   const closed = rowsFrom(field(journal, "closed")).map(normalizeTrade);
-  const open = rowsFrom(field(journal, "open")).map((raw, index) => ({ ...normalizeTrade(raw, index), complete: false, partial: true }));
+  const open = openTradeRows(field(journal, "open")).map((raw, index) => ({
+    ...normalizeTrade(raw, index),
+    complete: false,
+    partial: true,
+    open: true,
+    issues: [],
+  }));
   return { journal, closed, open };
 }
 
+function tradeSignature(trade) {
+  return JSON.stringify(stableValue(trade.raw));
+}
+
+function buildTradeRegistry(trades) {
+  const closedGroups = new Map();
+  const openGroups = new Map();
+  for (const trade of trades.closed) {
+    if (!closedGroups.has(trade.id)) closedGroups.set(trade.id, []);
+    closedGroups.get(trade.id).push(trade);
+  }
+  for (const trade of trades.open) {
+    if (!openGroups.has(trade.id)) openGroups.set(trade.id, []);
+    openGroups.get(trade.id).push(trade);
+  }
+  const conflicts = [];
+  const duplicateIds = [];
+  const closed = [];
+  for (const [id, rows] of closedGroups) {
+    const openRows = openGroups.get(id) ?? [];
+    const signatures = unique(rows.map(tradeSignature));
+    const reasons = [];
+    if (signatures.length > 1) reasons.push("conflicting_duplicate_trade_id");
+    if (openRows.length) reasons.push("open_closed_trade_id_conflict");
+    if (reasons.length) {
+      conflicts.push({
+        tradeId: id,
+        reasons,
+        rowIndexes: rows.map(row => row.rowIndex),
+        openRowIndexes: openRows.map(row => row.rowIndex),
+      });
+      continue;
+    }
+    closed.push(rows[0]);
+    if (rows.length > 1) duplicateIds.push(id);
+  }
+  for (const [id, rows] of openGroups) {
+    if (rows.length > 1) conflicts.push({ tradeId: id, reasons: ["conflicting_open_trade_id"], rowIndexes: rows.map(row => row.rowIndex) });
+  }
+  return { closed, conflicts, duplicateIds };
+}
+
 function tradeMatchesCandidate(trade, entry) {
-  if (trade.candidateId && entry.id && trade.candidateId !== entry.id && trade.candidateId !== entry.computedKey && trade.candidateId !== entry.canonicalId) return false;
-  if (trade.candidateId && !entry.id && trade.candidateId !== entry.computedKey && trade.candidateId !== entry.canonicalId) return false;
-  if (trade.experimentId && entry.experimentId && trade.experimentId !== entry.experimentId) return false;
-  if (trade.scanTime !== null && entry.scanTime !== null && trade.scanTime !== entry.scanTime) return false;
-  if (trade.symbol && entry.symbol && trade.symbol !== entry.symbol) return false;
-  if (!trade.candidateId) {
+  if (trade.entryTime !== null && entry.decisionTime !== null && trade.entryTime !== entry.decisionTime) return false;
+  if (trade.candidateId) {
+    if (entry.id && trade.candidateId !== entry.id && trade.candidateId !== entry.computedKey && trade.candidateId !== entry.canonicalId) return false;
+    if (!entry.id && trade.candidateId !== entry.computedKey && trade.candidateId !== entry.canonicalId) return false;
+    if (trade.strategies.length && !trade.strategies.includes(entry.strategy)) return false;
+  } else {
     if (!trade.symbol || trade.symbol !== entry.symbol) return false;
     if (!trade.strategies.includes(entry.strategy)) return false;
     if (trade.entryTime === null || entry.decisionTime === null || trade.entryTime !== entry.decisionTime) return false;
   }
+  if (trade.experimentId && entry.experimentId && trade.experimentId !== entry.experimentId) return false;
+  if (trade.scanTime !== null && entry.scanTime !== null && trade.scanTime !== entry.scanTime) return false;
+  if (trade.symbol && entry.symbol && trade.symbol !== entry.symbol) return false;
   return true;
 }
 
-function linkTrades(entries, trades) {
+function openPositionMatchesCandidate(position, entry) {
+  if (position.candidateId) return tradeMatchesCandidate(position, entry);
+  if (position.symbol !== entry.symbol) return false;
+  if (position.strategies.length && !position.strategies.includes(entry.strategy)) return false;
+  if (position.entryTime !== null && entry.decisionTime !== null && position.entryTime !== entry.decisionTime) return false;
+  return true;
+}
+
+function linkTrades(entries, trades, registry) {
   const links = new Map();
   const ambiguous = [];
   for (const entry of entries) {
-    const identityMatches = trades.closed.filter(trade => tradeMatchesCandidate(trade, entry));
-    const explicitMatches = identityMatches.filter(trade => trade.candidateId && (trade.candidateId === entry.id || trade.candidateId === entry.computedKey || trade.candidateId === entry.canonicalId));
-    const matches = explicitMatches.length ? explicitMatches : identityMatches;
+    const matches = registry.closed.filter(trade => tradeMatchesCandidate(trade, entry));
     const complete = matches.filter(trade => trade.complete);
     const incomplete = matches.filter(trade => !trade.complete);
-    links.set(entry.key, { matches, complete, incomplete });
-    if (complete.length > 1) ambiguous.push({ candidateKey: entry.key, tradeIds: complete.map(trade => trade.id) });
+    const openMatches = trades.open.filter(position => openPositionMatchesCandidate(position, entry));
+    links.set(entry.key, { matches, complete, incomplete, openMatches });
+    const reasons = [];
+    if (complete.length > 1) reasons.push("multiple_complete_trades");
+    if (complete.length && incomplete.length) reasons.push("complete_and_incomplete_positions");
+    if (complete.length && openMatches.length) reasons.push("open_position_conflict");
+    if (reasons.length) ambiguous.push({ candidateKey: entry.key, tradeIds: complete.map(trade => trade.id), openTradeIds: openMatches.map(trade => trade.id), reasons });
   }
   return { links, ambiguous };
 }
 
+function makeTradeSummary(trade, entry) {
+  return {
+    tradeId: trade.id,
+    netPnl: trade.realized,
+    netReturnPct: trade.returnPct,
+    closedAt: trade.closedAt,
+    entryTime: trade.entryTime,
+    candidateIds: unique([entry.id ?? entry.computedKey]),
+    symbols: unique([entry.symbol]),
+  };
+}
+
+function resetTradeResult(result) {
+  result.netPnl = null;
+  result.netReturnPct = null;
+  result.netTrades = [];
+  result.netTradeIds = [];
+  result.tradeId = null;
+  result.relatedTradeId = null;
+  result.tradeClosedAt = null;
+}
+
 function attachTradeResults(entries, resultsByEntryHorizon, trades, tradeLinks, now) {
+  const ambiguousTradeIds = new Set();
+  const unacceptedTradeIds = new Set();
   for (const entry of entries) {
-    const link = tradeLinks.links.get(entry.key) ?? { matches: [], complete: [], incomplete: [] };
+    const link = tradeLinks.links.get(entry.key) ?? { complete: [], incomplete: [], openMatches: [] };
+    if (entry.decisionGroup !== "accepted") {
+      for (const trade of link.complete) unacceptedTradeIds.add(trade.id);
+    }
+    if (link.complete.length > 1 || link.complete.length && link.incomplete.length || link.complete.length && link.openMatches.length) {
+      for (const trade of link.complete) ambiguousTradeIds.add(trade.id);
+    }
+  }
+  const acceptedTradeEntries = new Map();
+  for (const entry of entries) {
+    if (entry.decisionGroup !== "accepted" || entry.decisionTime === null) continue;
+    const link = tradeLinks.links.get(entry.key) ?? { complete: [], incomplete: [], openMatches: [] };
+    if (link.complete.length !== 1 || link.incomplete.length || link.openMatches.length) continue;
+    const trade = link.complete[0];
+    if (ambiguousTradeIds.has(trade.id) || unacceptedTradeIds.has(trade.id)) continue;
+    if (!acceptedTradeEntries.has(trade.id)) acceptedTradeEntries.set(trade.id, []);
+    acceptedTradeEntries.get(trade.id).push(entry);
+  }
+  const sharedTradeCanonical = new Map();
+  for (const [tradeId, matchingEntries] of acceptedTradeEntries) {
+    if (matchingEntries.length < 2) continue;
+    matchingEntries.sort((left, right) => left.key.localeCompare(right.key));
+    sharedTradeCanonical.set(tradeId, matchingEntries[0].key);
+  }
+  for (const entry of entries) {
+    const link = tradeLinks.links.get(entry.key) ?? { complete: [], incomplete: [], openMatches: [] };
     for (const horizon of HORIZONS) {
       const result = resultsByEntryHorizon.get(compositeKey(entry.key, horizon));
       if (!result) continue;
-      const targetClose = result.targetCandleCloseTime;
-      const eligible = link.complete.filter(trade => targetClose !== null && trade.closedAt !== null && trade.closedAt >= targetClose && (now === null || trade.closedAt <= now));
-      if (eligible.length > 1) {
+      resetTradeResult(result);
+      if (entry.decisionGroup !== "accepted") {
+        result.tradeStatus = "not_accepted_candidate";
+        continue;
+      }
+      const complete = link.complete;
+      if (complete.length === 1) result.relatedTradeId = complete[0].id;
+      if (complete.length > 1 || complete.length && link.incomplete.length || complete.length && link.openMatches.length || complete.some(trade => ambiguousTradeIds.has(trade.id))) {
         result.tradeStatus = "ambiguous_closed_trades";
-        result.netPnl = null;
-        result.netReturnPct = null;
         result.issues.push("ambiguous_closed_trades");
         continue;
       }
-      if (eligible.length === 1) {
-        const trade = eligible[0];
-        result.tradeStatus = "matched_closed";
-        result.netPnl = trade.realized;
-        result.netReturnPct = trade.returnPct;
-        result.tradeId = trade.id;
-        result.tradeClosedAt = trade.closedAt;
+      if (complete.length === 1 && unacceptedTradeIds.has(complete[0].id)) {
+        result.tradeStatus = "ambiguous_unaccepted_match";
+        result.issues.push("ambiguous_unaccepted_match");
         continue;
       }
-      if (link.complete.length) result.tradeStatus = "closed_before_horizon_or_after_report_time";
-      else if (link.incomplete.length) result.tradeStatus = "open_partial_or_incomplete";
-      else result.tradeStatus = "no_matching_closed_trade";
-      result.netPnl = null;
-      result.netReturnPct = null;
+      if (!complete.length) {
+        result.tradeStatus = link.incomplete.length || link.openMatches.length ? "open_partial_or_incomplete" : "no_matching_closed_trade";
+        continue;
+      }
+      const trade = complete[0];
+      result.relatedTradeId = trade.id;
+      result.tradeClosedAt = trade.closedAt;
+      const canonicalEntryKey = sharedTradeCanonical.get(trade.id);
+      if (canonicalEntryKey && canonicalEntryKey !== entry.key) {
+        result.tradeStatus = "shared_closed_trade_no_double_count";
+        result.issues.push("shared_closed_trade_no_double_count");
+        continue;
+      }
+      if (entry.decisionTime === null || result.targetCandleCloseTime === null || result.due !== true) {
+        result.tradeStatus = result.due === false ? "horizon_not_matured" : "invalid_horizon";
+        continue;
+      }
+      if (trade.closedAt > now) {
+        result.tradeStatus = "closed_after_report_time";
+        continue;
+      }
+      if (trade.closedAt <= entry.decisionTime) {
+        result.tradeStatus = "closed_before_or_at_entry";
+        result.issues.push("closed_before_or_at_entry");
+        continue;
+      }
+      if (trade.closedAt <= result.targetCandleCloseTime) {
+        const summary = makeTradeSummary(trade, entry);
+        result.tradeStatus = sharedTradeCanonical.has(trade.id) ? "matched_closed_shared" : "matched_closed";
+        result.netPnl = trade.realized;
+        result.netReturnPct = trade.returnPct;
+        result.netTrades = [summary];
+        result.netTradeIds = [trade.id];
+        result.tradeId = trade.id;
+      } else {
+        result.tradeStatus = "closed_after_horizon";
+      }
     }
   }
+  const totalTrades = new Map();
+  for (const entry of entries) {
+    if (entry.decisionGroup !== "accepted" || entry.decisionTime === null) continue;
+    const link = tradeLinks.links.get(entry.key) ?? { complete: [], incomplete: [], openMatches: [] };
+    if (link.complete.length !== 1 || link.incomplete.length || link.openMatches.length) continue;
+    const trade = link.complete[0];
+    if (ambiguousTradeIds.has(trade.id) || unacceptedTradeIds.has(trade.id) || trade.closedAt > now || trade.closedAt <= entry.decisionTime) continue;
+    const summary = makeTradeSummary(trade, entry);
+    const existing = totalTrades.get(trade.id);
+    if (existing) {
+      existing.candidateIds = unique([...existing.candidateIds, ...summary.candidateIds]);
+      existing.symbols = unique([...existing.symbols, ...summary.symbols]);
+    } else {
+      totalTrades.set(trade.id, summary);
+    }
+  }
+  return {
+    totalTrades: [...totalTrades.values()],
+    ambiguousTradeIds: [...ambiguousTradeIds],
+    unacceptedTradeIds: [...unacceptedTradeIds],
+  };
 }
 
 function emptyCounts() {
@@ -765,7 +982,7 @@ function incrementCount(counts, category) {
   counts.total = (counts.total ?? 0) + 1;
 }
 
-function baseResult(entry, horizon, targetRule) {
+function baseResult(entry, horizon, targetRule, now) {
   let target = null;
   if (entry.decisionTime !== null) {
     try {
@@ -786,7 +1003,7 @@ function baseResult(entry, horizon, targetRule) {
     category: "invalid",
     measurementType: "gross_hypothetical_price_move_not_net_pnl",
     status: null,
-    due: null,
+    due: target?.targetCandleCloseTime !== null && target?.targetCandleCloseTime !== undefined ? now >= target.targetCandleCloseTime : null,
     targetTime: target?.targetTime ?? null,
     targetCandleOpenTime: target?.targetCandleOpenTime ?? null,
     targetCandleCloseTime: target?.targetCandleCloseTime ?? null,
@@ -798,8 +1015,11 @@ function baseResult(entry, horizon, targetRule) {
     returnPct: null,
     netPnl: null,
     netReturnPct: null,
+    netTrades: [],
+    netTradeIds: [],
     tradeStatus: "not_evaluated",
     tradeId: null,
+    relatedTradeId: null,
     tradeClosedAt: null,
     missingReason: null,
     candleVerification: "not_supplied",
@@ -846,16 +1066,21 @@ function verifyCandleClose(series, result, followup) {
 }
 
 function makeFollowupResult(entry, horizon, group, now, candleData, targetRule) {
-  const result = baseResult(entry, horizon, targetRule);
+  const result = baseResult(entry, horizon, targetRule, now);
   if (!entry.usable || !entry.measurementEligible) {
     result.category = entry.conflict ? "conflict" : "invalid";
     result.issues.push(...entry.issues);
     return result;
   }
   if (!group || !group.rows.length) {
-    result.category = "missing";
+    if (result.due === null) {
+      result.category = "invalid";
+      result.issues.push("invalid_target_timestamp");
+      return result;
+    }
+    result.category = result.due ? "missing" : "missing_immature";
     result.status = "missing";
-    result.missingReason = "followup_row_missing";
+    result.missingReason = result.due ? "followup_row_missing" : "followup_row_missing_immature";
     return result;
   }
   if (group.conflict) {
@@ -909,8 +1134,8 @@ function makeFollowupResult(entry, horizon, group, now, candleData, targetRule) 
       result.issues.push("missing_row_contains_measurement");
       return result;
     }
-    result.category = "missing";
-    result.missingReason = followup.missingReason ?? "unspecified_missing_observation";
+    result.category = result.due ? "missing" : "missing_immature";
+    result.missingReason = followup.missingReason ?? (result.due ? "unspecified_missing_observation" : "missing_observation_immature");
     return result;
   }
   if (followup.status !== "recorded") {
@@ -997,9 +1222,24 @@ function buildOverallResults(overallEntries, resultsByEntryHorizon) {
       const grossConsistent = validResults.length === results.length && results.length > 0 && validResults.every(result => closeEnough(result.grossPriceMovePct, validResults[0].grossPriceMovePct));
       if (category === "valid" && !grossConsistent) category = "conflict";
       const gross = category === "valid" && grossConsistent ? validResults[0].grossPriceMovePct : null;
-      const tradeIds = unique(results.map(result => result.tradeId).filter(Boolean));
-      const allSameTrade = tradeIds.length === 1 && results.every(result => result.tradeId === tradeIds[0] && result.tradeStatus === "matched_closed");
-      const firstTrade = allSameTrade ? results.find(result => result.tradeId === tradeIds[0]) : null;
+      const dueValues = unique(results.map(result => result.due));
+      const due = results.length === 0 ? null : dueValues.length === 1 ? dueValues[0] : "mixed";
+      const netTrades = new Map();
+      for (const result of results) {
+        for (const summary of result.netTrades ?? []) {
+          const existing = netTrades.get(summary.tradeId);
+          if (existing) {
+            existing.candidateIds = unique([...existing.candidateIds, ...summary.candidateIds]);
+            existing.symbols = unique([...existing.symbols, ...summary.symbols]);
+          } else {
+            netTrades.set(summary.tradeId, { ...summary, candidateIds: [...summary.candidateIds], symbols: [...summary.symbols] });
+          }
+        }
+      }
+      const netList = [...netTrades.values()];
+      const tradeIds = netList.map(trade => trade.tradeId);
+      const netPnl = netList.length ? netList.reduce((sum, trade) => sum + trade.netPnl, 0) : null;
+      const netReturnPct = netList.length === 1 ? netList[0].netReturnPct : null;
       perHorizon.set(horizon, {
         key: overall.key,
         experimentId: overall.experimentId,
@@ -1008,6 +1248,7 @@ function buildOverallResults(overallEntries, resultsByEntryHorizon) {
         strategy: null,
         horizonHours: horizon,
         targetRule: results[0]?.targetRule ?? null,
+        due,
         category,
         measurementType: "deduplicated_gross_hypothetical_price_move_not_net_pnl",
         decisionGroup: overall.decisionGroup,
@@ -1019,10 +1260,13 @@ function buildOverallResults(overallEntries, resultsByEntryHorizon) {
         grossPriceMovePct: gross,
         grossReturnPct: gross,
         returnPct: gross,
-        netPnl: firstTrade?.netPnl ?? null,
-        netReturnPct: firstTrade?.netReturnPct ?? null,
-        tradeId: firstTrade?.tradeId ?? null,
-        tradeStatus: firstTrade ? "matched_closed_deduplicated" : "not_deduplicated",
+        netPnl,
+        netReturnPct,
+        netTrades: netList,
+        netTradeIds: tradeIds,
+        tradeId: tradeIds.length === 1 ? tradeIds[0] : null,
+        tradeClosedAt: netList.length === 1 ? netList[0].closedAt : null,
+        tradeStatus: netList.length ? "matched_closed_deduplicated" : "not_deduplicated",
         measurementStatus: category === "valid" ? "consistent_across_strategies" : "conflicting_incomplete_or_mixed",
         missingData: unique(results.flatMap(result => result.missingData ?? [])),
         conflicts: overall.conflict || category === "conflict" ? ["overall_strategy_measurement_conflict"] : [],
@@ -1053,6 +1297,22 @@ export function calculateStats(values) {
   };
 }
 
+function dueCoverage(units) {
+  const dueUnits = units.filter(unit => unit.result.due === true);
+  const dueValid = dueUnits.filter(unit => unit.result.category === "valid").length;
+  const dueTotal = dueUnits.length;
+  const coveragePct = percentage(dueValid, dueTotal);
+  return {
+    dueValid,
+    dueTotal,
+    dueCoveragePct: coveragePct,
+    dueCoverage: { valid: dueValid, total: dueTotal, pct: coveragePct },
+    dueUnknown: units.filter(unit => unit.result.due === null).length,
+    dueMixed: units.filter(unit => unit.result.due === "mixed").length,
+    immature: units.filter(unit => unit.result.due === false).length,
+  };
+}
+
 function scoreRangeFor(score) {
   if (!Number.isFinite(score)) return "unknown";
   return SCORE_RANGES.find(range => score >= range.min && score < range.max)?.id ?? "out_of_range";
@@ -1069,6 +1329,7 @@ function makeScoreRanges(units) {
       sample: selected.length,
       validMeasurements: gross.sample,
       measurementCoveragePct: percentage(gross.sample, selected.length),
+      ...dueCoverage(selected),
       mean: gross.mean,
       median: gross.median,
       positiveRatePct: gross.positiveRatePct,
@@ -1082,14 +1343,23 @@ function makeScoreRanges(units) {
 function makeGroup(units, horizon, scope, key) {
   const valid = units.filter(unit => unit.result.category === "valid" && Number.isFinite(unit.result.grossPriceMovePct));
   const gross = calculateStats(valid.map(unit => unit.result.grossPriceMovePct));
-  const netUnits = units.filter(unit => ["matched_closed", "matched_closed_deduplicated"].includes(unit.result.tradeStatus) && Number.isFinite(unit.result.netPnl));
-  const uniqueNet = new Map();
-  for (const unit of netUnits) {
-    if (!uniqueNet.has(unit.result.tradeId)) uniqueNet.set(unit.result.tradeId, unit.result);
+  const netTrades = new Map();
+  for (const unit of units) {
+    for (const summary of unit.result.netTrades ?? []) {
+      if (!Number.isFinite(summary.netPnl)) continue;
+      const existing = netTrades.get(summary.tradeId);
+      if (existing) {
+        existing.candidateIds = unique([...existing.candidateIds, ...summary.candidateIds]);
+        existing.symbols = unique([...existing.symbols, ...summary.symbols]);
+      } else {
+        netTrades.set(summary.tradeId, { ...summary, candidateIds: [...summary.candidateIds], symbols: [...summary.symbols] });
+      }
+    }
   }
-  const netResults = [...uniqueNet.values()];
-  const net = calculateStats(netResults.map(result => result.netPnl));
-  const netReturn = calculateStats(netResults.map(result => result.netReturnPct));
+  const netList = [...netTrades.values()];
+  const netUnitCount = units.filter(unit => (unit.result.netTrades ?? []).length > 0).length;
+  const net = calculateStats(netList.map(trade => trade.netPnl));
+  const netReturn = calculateStats(netList.map(trade => trade.netReturnPct));
   const reasons = {};
   for (const unit of units) reasons[unit.reason ?? "unspecified"] = (reasons[unit.reason ?? "unspecified"] ?? 0) + 1;
   const missingData = {};
@@ -1108,6 +1378,7 @@ function makeGroup(units, horizon, scope, key) {
     validMeasurements: gross.sample,
     measurementCoveragePct: percentage(gross.sample, units.length),
     coveragePct: percentage(gross.sample, units.length),
+    ...dueCoverage(units),
     mean: gross.mean,
     average: gross.mean,
     median: gross.median,
@@ -1116,7 +1387,9 @@ function makeGroup(units, horizon, scope, key) {
     grossPriceMovePct: gross,
     netPnl: net,
     netReturnPct: netReturn,
-    netMeasurementCoveragePct: percentage(net.sample, units.length),
+    netTradeCount: netList.length,
+    netUnitCount,
+    netMeasurementCoveragePct: percentage(netUnitCount, units.length),
     reasons,
     dataQuality: {
       missingData,
@@ -1180,7 +1453,7 @@ export function buildAnalysisB1Report(input, options = {}) {
   if (!isObject(input)) throw new Error("Rapor girdisi JSON nesnesi olmalı.");
   if (typeof options === "number" || typeof options === "string") options = { now: options };
   const { now, source: nowSource } = resolveNow(input, options);
-  const targetRule = options.targetRule ?? TARGET_RULE_STRICT_AFTER;
+  const targetRule = options.targetRule ?? TARGET_RULE_CORE;
   if (![TARGET_RULE_STRICT_AFTER, TARGET_RULE_CORE].includes(targetRule)) throw new Error("Bilinmeyen hedef mum kuralı.");
   const candleData = normalizeCandles(input, now);
   const scans = rowsFrom(field(input, "analysis_scans", "analysisScans", "scans")).map(normalizeScan);
@@ -1242,12 +1515,13 @@ export function buildAnalysisB1Report(input, options = {}) {
       const key = compositeKey(entry.key, horizon);
       const result = makeFollowupResult(entry, horizon, groupedFollowups.get(key) ?? null, now, candleData, targetRule);
       resultsByEntryHorizon.set(key, result);
-      if (result.category === "missing") missingRecords.push({ table: "analysis_followups", candidateId: entry.id ?? entry.computedKey, horizonHours: horizon, reason: result.missingReason ?? "missing_followup" });
+      if (["missing", "missing_immature"].includes(result.category)) missingRecords.push({ table: "analysis_followups", candidateId: entry.id ?? entry.computedKey, horizonHours: horizon, reason: result.missingReason ?? "missing_followup", immature: result.category === "missing_immature" });
     }
   }
   const trades = normalizeTrades(input);
-  const tradeLinks = linkTrades(entries, trades);
-  attachTradeResults(entries, resultsByEntryHorizon, trades, tradeLinks, now);
+  const tradeRegistry = buildTradeRegistry(trades);
+  const tradeLinks = linkTrades(entries, trades, tradeRegistry);
+  const tradeAttachment = attachTradeResults(entries, resultsByEntryHorizon, trades, tradeLinks, now);
   attachCandleAnalysis(entries, resultsByEntryHorizon, candleData, now);
   const overallResults = buildOverallResults(overallEntries, resultsByEntryHorizon);
   const horizonReports = {};
@@ -1278,9 +1552,11 @@ export function buildAnalysisB1Report(input, options = {}) {
     for (const unit of strategyUnits) incrementCount(counts, unit.result.category);
     counts.invalid += orphanByHorizon[horizon];
     counts.total += orphanByHorizon[horizon];
+    Object.assign(counts, dueCoverage(strategyUnits));
     const overallCounts = emptyCounts();
     overallCounts.total = 0;
     for (const unit of overallUnits) incrementCount(overallCounts, unit.result.category);
+    Object.assign(overallCounts, dueCoverage(overallUnits));
     horizonReports[horizon] = {
       horizonHours: horizon,
       counts,
@@ -1301,6 +1577,7 @@ export function buildAnalysisB1Report(input, options = {}) {
   }
   for (const conflict of scanConflicts) conflicts.push({ type: "scan_conflict", ...conflict });
   for (const conflict of tradeLinks.ambiguous) conflicts.push({ type: "ambiguous_closed_trades", ...conflict });
+  for (const conflict of tradeRegistry.conflicts) conflicts.push({ type: "conflicting_duplicate_trade_id", ...conflict });
   for (const [key, group] of groupedFollowups) {
     if (group.conflict) conflicts.push({ type: "followup_conflict", key, rowIndexes: group.rows.map(row => row.rowIndex) });
   }
@@ -1318,6 +1595,7 @@ export function buildAnalysisB1Report(input, options = {}) {
     ...candidates.filter(candidate => candidate.fatalIssues.length).map(candidate => sanitizeIssueRecord("analysis_candidates", candidate.raw, candidate.fatalIssues, { rowIndex: candidate.rowIndex })),
     ...followups.filter(followup => followup.fatalIssues.length).map(followup => sanitizeIssueRecord("analysis_followups", followup.raw, followup.fatalIssues, { rowIndex: followup.rowIndex })),
     ...orphanInvalid.map(item => sanitizeIssueRecord("analysis_followups", item.followup.raw, item.reasons, { rowIndex: item.followup.rowIndex })),
+    ...tradeRegistry.conflicts.map(conflict => ({ table: "journal.closed", id: conflict.tradeId, reasons: conflict.reasons, rowIndexes: conflict.rowIndexes })),
     ...[...resultsByEntryHorizon.values()].filter(result => result.category === "invalid" || result.category === "conflict").map(result => ({ table: "analysis_followups", candidateId: result.candidateId, horizonHours: result.horizonHours, reasons: unique(result.issues), reason: result.category })),
   ];
   const marketRisk = entries.filter(entry => !entry.conflict && !entry.invalid && entry.decisionGroup === "marketRisk").map(entry => {
@@ -1358,9 +1636,31 @@ export function buildAnalysisB1Report(input, options = {}) {
       for (const name of Array.isArray(row.missingData) ? row.missingData : []) missingDataTotals[name] = (missingDataTotals[name] ?? 0) + 1;
     }
   }
-  const completeClosed = trades.closed.filter(trade => trade.complete);
-  const openOrPartial = [...trades.open, ...trades.closed.filter(trade => !trade.complete)];
-  const matchedTradeIds = new Set([...resultsByEntryHorizon.values()].map(result => result.tradeId).filter(Boolean));
+  const completeClosed = tradeRegistry.closed.filter(trade => trade.complete);
+  const conflictingTradeIds = new Set(tradeRegistry.conflicts.map(conflict => conflict.tradeId));
+  const openOrPartial = [
+    ...trades.open.filter(trade => !conflictingTradeIds.has(trade.id)),
+    ...trades.closed.filter(trade => !trade.complete && !conflictingTradeIds.has(trade.id)),
+  ];
+  const totalNetPnl = tradeAttachment.totalTrades.length
+    ? tradeAttachment.totalTrades.reduce((sum, trade) => sum + trade.netPnl, 0)
+    : null;
+  const matchedTradeIds = new Set(tradeAttachment.totalTrades.map(trade => trade.tradeId));
+  const realizedNet = {
+    asOf: now,
+    totalPnl: totalNetPnl,
+    totalNetPnl,
+    tradeCount: tradeAttachment.totalTrades.length,
+    trades: tradeAttachment.totalTrades,
+    uniqueTradeIds: [...matchedTradeIds],
+    excluded: {
+      openOrPartial: openOrPartial.map(trade => trade.id),
+      future: tradeRegistry.closed.filter(trade => trade.complete && trade.closedAt > now).map(trade => trade.id),
+      ambiguous: tradeAttachment.ambiguousTradeIds,
+      unaccepted: tradeAttachment.unacceptedTradeIds,
+      conflictingDuplicateIds: tradeRegistry.conflicts.map(conflict => conflict.tradeId),
+    },
+  };
   const scanReports = scans.map(scan => {
     const coverage = isObject(scan.coverage) ? scan.coverage : null;
     const sourceReport = isObject(scan.report) ? scan.report : null;
@@ -1384,6 +1684,8 @@ export function buildAnalysisB1Report(input, options = {}) {
     timezone: "UTC",
     timeUnit: "milliseconds",
     targetRule,
+    totalNetPnl,
+    realizedNet,
     input: {
       synthetic: input.synthetic === true,
       scans: scans.length,
@@ -1423,7 +1725,11 @@ export function buildAnalysisB1Report(input, options = {}) {
       openOrPartial: openOrPartial.length,
       matched: matchedTradeIds.size,
       ambiguous: tradeLinks.ambiguous.length,
-      note: "Net P&L yalnızca complete journal.closed kayıtlarından alınır; açık, kısmi ve varsayımsal işlemler hariçtir.",
+      duplicateTradeIds: tradeRegistry.duplicateIds,
+      conflictingTradeIds: tradeRegistry.conflicts.map(conflict => conflict.tradeId),
+      netPnl: totalNetPnl,
+      totalNetPnl,
+      note: "Net P&L yalnızca geçerli journal.closed kayıtlarından ve benzersiz işlem ID'leriyle alınır; açık, eksik, çelişkili ve kabul edilmemiş aday eşleşmeleri hariçtir.",
     },
     candleIssues: candleData.issues,
     limitations: [...LIMITATIONS],

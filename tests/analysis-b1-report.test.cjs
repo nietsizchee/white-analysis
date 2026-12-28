@@ -34,7 +34,7 @@ function followup(input, candidateId, horizonHours = 1) {
 
 function target(decisionTime, horizonHours) {
   const targetTime = decisionTime + horizonHours * HOUR;
-  const close = (Math.floor(targetTime / FIVE_MIN) + 1) * FIVE_MIN;
+  const close = Math.ceil(targetTime / FIVE_MIN) * FIVE_MIN;
   return { targetTime, open: close - FIVE_MIN, close };
 }
 
@@ -178,7 +178,7 @@ test("dipten yükselen adayda MFE/MAE hesaplanır; eksik mum veri yetersizliği 
   assert.equal(rise.status, "ok");
   assert.equal(rise.mfePct, 4);
   assert.equal(rise.maePct, -10);
-  assert.equal(rise.samples, 13);
+  assert.equal(rise.samples, 12);
   assert.equal(rise.tpSl.status, "not_configured");
   assert.equal(rise.tpSl.fillGuaranteed, false);
   const missingInput = clone(fixture);
@@ -299,11 +299,11 @@ test("TP/SL ilk teması kronolojik sırayla raporlanır", async () => {
   assert.equal(touch.candleOpenTime, input.analysis_candidates.find(row => row.candidate_id === "c-ambiguous").decision_time);
 });
 
-test("strict ve mevcut core hedef mum kuralları açıkça ayrıştırılır", async () => {
+test("varsayılan core hedef kuralı ve strict_after opt-in davranışı", async () => {
   const { resolveTargetCandle, buildAnalysisB1Report } = await loadModule();
   const decisionTime = Date.UTC(2026, 0, 1, 0, 0);
-  const strict = resolveTargetCandle(decisionTime, 1);
-  const core = resolveTargetCandle(decisionTime, 1, { targetRule: "core_at_or_after" });
+  const core = resolveTargetCandle(decisionTime, 1);
+  const strict = resolveTargetCandle(decisionTime, 1, { targetRule: "strict_after" });
   assert.equal(strict.targetCandleCloseTime, decisionTime + HOUR + FIVE_MIN);
   assert.equal(core.targetCandleCloseTime, decisionTime + HOUR);
   assert.equal(strict.targetRule, "strict_after");
@@ -325,15 +325,15 @@ test("strict ve mevcut core hedef mum kuralları açıkça ayrıştırılır", a
     }],
     now: core.targetCandleCloseTime,
   };
-  assert.equal(result(buildAnalysisB1Report(input), "c-boundary").category, "invalid");
-  assert.equal(result(buildAnalysisB1Report(input, { targetRule: "core_at_or_after" }), "c-boundary").category, "valid");
+  assert.equal(result(buildAnalysisB1Report(input), "c-boundary").category, "valid");
+  assert.equal(result(buildAnalysisB1Report(input, { targetRule: "strict_after" }), "c-boundary").category, "invalid");
 });
 
 test("mevcut analysis-journal-core çıktısı D1 alanlarıyla raporlanır", async () => {
   const { buildAnalysisB1Report } = await loadModule();
   const core = await import(pathToFileURL(path.resolve("server/analysis-journal-core.mjs")).href);
   const scanTime = Date.UTC(2026, 0, 1, 0, 0);
-  const decisionTime = scanTime + 5000;
+  const decisionTime = scanTime;
   const journal = core.createAnalysisJournal();
   const added = core.addCandidate(journal, {
     experimentId: "core-export", scanTime, decisionTime, symbol: "COREUSDT",
@@ -376,5 +376,6 @@ test("CLI yalnızca JSON raporu stdout'a üretir", async () => {
   const report = JSON.parse(output);
   assert.equal(report.version, "analysis-b1-report-v1");
   assert.equal(report.timezone, "UTC");
+  assert.equal(report.targetRule, "core_at_or_after");
   assert.equal(report.input.synthetic, true);
 });

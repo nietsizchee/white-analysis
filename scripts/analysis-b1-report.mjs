@@ -7,6 +7,7 @@ function usage() {
   return [
     "Kullanım: node scripts/analysis-b1-report.mjs <girdi.json> [--now <UTC-ms|ISO>] [--target-rule strict_after|core_at_or_after]",
     "Girdi analysis_scans, analysis_candidates, analysis_followups ve isteğe bağlı journal/candles içerir.",
+    "Varsayılan hedef kuralı core_at_or_after; strict_after yalnızca --target-rule strict_after ile seçilir.",
     "Rapor yalnızca stdout'a yazılır; ağ, D1 veya işlem yazması yapmaz.",
   ].join("\n");
 }
