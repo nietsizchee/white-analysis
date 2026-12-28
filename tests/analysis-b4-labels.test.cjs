@@ -40,11 +40,23 @@ async function resealFixture(fixture) {
   fixture.manifest.rawContentBinding = { verified: true, canonicalContentSha256: first.snapshotId, rawSha256: first.rawHash };
   return m.audit(fixture);
 }
+function accessRecords(fixture, at = fixture.merged.now) {
+  return (fixture.merged.analysis_candidates ?? []).flatMap(candidate => [1, 4, 24].map(horizonHours => ({
+    candidateId: candidate.candidate_id, horizonHours, firstVerifiedAccessAt: at,
+    verified: true, provenanceVerified: true, evidenceIds: [`synthetic-access:${candidate.candidate_id}:${horizonHours}`],
+  })));
+}
+function evidenced(fixture, audit, extra, includeFixture) {
+  const hasAccessOverride = Object.hasOwn(extra, "firstVerifiedAccessAt") || Object.hasOwn(extra, "access") || Object.hasOwn(extra, "snapshotAcquiredAt") || Object.hasOwn(extra, "reliableSnapshotAcquiredAt") || Object.hasOwn(extra, "snapshotAcquisition");
+  const base = includeFixture ? clone(fixture) : {};
+  if (!hasAccessOverride) base.access = { records: accessRecords(fixture) };
+  return { ...base, snapshotId: audit.snapshotId, ...extra };
+}
 function fullEvidence(fixture, audit, extra = {}) {
-  return { ...clone(fixture), snapshotId: audit.snapshotId, firstVerifiedAccessAt: fixture.merged.now, ...extra };
+  return evidenced(fixture, audit, extra, true);
 }
 function lightEvidence(fixture, audit, extra = {}) {
-  return { snapshotId: audit.snapshotId, firstVerifiedAccessAt: fixture.merged.now, ...extra };
+  return evidenced(fixture, audit, extra, false);
 }
 function clearRawEvidence(fixture) {
   fixture.rawPages = undefined;
@@ -250,15 +262,20 @@ test("B4.2 realized shared trade tek sayılır, erişim ve deterministic store a
   assert.equal(pooled.realizedNet.value, 10);
   assert.deepEqual(pooled.realizedNet.tradeIds, ["shared-trade"]);
 
-  const late = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { firstVerifiedAccessAt: fixture.merged.now + 1000 }));
+  const lateAccess = accessRecords(fixture).map(record => record.candidateId === "c-a-brk" && record.horizonHours === 1 ? { ...record, firstVerifiedAccessAt: fixture.merged.now + 1000 } : record);
+  const late = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { access: { records: lateAccess } }));
   const lateRecord = recordFor(late, "c-a-brk");
   assert.equal(lateRecord.learnable, false);
   assert.equal(lateRecord.lateArrival, true);
   assert.ok(!late.trainingLabels.some(record => record.candidateId === "c-a-brk" && record.horizonHours === 1));
-  const noAccess = r.m.buildLabels(r.audit, r.b1, r.b3, { ...fullEvidence(fixture, r.audit), firstVerifiedAccessAt: undefined });
+  assert.ok(!late.trainingStrategyLabels.some(record => record.candidateId === "c-a-brk" && record.horizonHours === 1));
+  const lateTraining = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { trainingCutoff: fixture.merged.now - 1000 }));
+  assert.equal(lateTraining.trainingLabels.length, 0);
+  assert.equal(lateTraining.trainingStrategyLabels.length, 0);
+  const noAccess = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { firstVerifiedAccessAt: undefined }));
   assert.equal(recordFor(noAccess, "c-a-brk").availableAt, null);
   assert.equal(recordFor(noAccess, "c-a-brk").learnable, false);
-  const reliable = r.m.buildLabels(r.audit, r.b1, r.b3, { ...fullEvidence(fixture, r.audit), firstVerifiedAccessAt: undefined, snapshotAcquiredAt: fixture.merged.now, snapshotAcquisitionVerified: true });
+  const reliable = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { firstVerifiedAccessAt: undefined, snapshotAcquiredAt: fixture.merged.now, snapshotAcquisitionVerified: true, snapshotAcquisitionProvenance: { verified: true, candidateId: "c-a-brk", horizonHours: 1 } }));
   assert.equal(recordFor(reliable, "c-a-brk").learnable, true);
 
   const again = r.m.buildLabels(r.audit, r.b1, r.b3, evidence);
@@ -335,6 +352,74 @@ test("B4.2 conflicting follow-up audit BLOCKED ise etiket üretmez", async () =>
   assert.equal(output.status, "BLOCKED");
   assert.equal(output.labels.length, 0);
   assert.equal(output.trainingLabels.length, 0);
+});
+
+test("B4.2 recomputed audit, spoof hash ve erişim provenance trainingi açmaz", async () => {
+  const fixture = clone(baseFixture);
+  const r = await reports(fixture);
+  const abstainEvidence = fullEvidence(fixture, r.audit);
+  abstainEvidence.rawPages = undefined;
+  abstainEvidence.rawBytes = undefined;
+  delete abstainEvidence.manifest.rawPages;
+  delete abstainEvidence.manifest.rawBytes;
+  const abstain = r.m.buildLabels(r.audit, r.b1, r.b3, abstainEvidence);
+  assert.equal(abstain.status, "ABSTAIN");
+  assert.equal(abstain.trainingEvidence, false);
+  assert.ok(abstain.trainingIssues.includes("recomputed_audit_abstain"));
+  assert.equal(abstain.trainingLabels.length, 0);
+  assert.equal(abstain.trainingStrategyLabels.length, 0);
+  const suppliedAbstain = r.m.buildLabels({ ...r.audit, status: "ABSTAIN" }, r.b1, r.b3, fullEvidence(fixture, r.audit));
+  assert.equal(suppliedAbstain.status, "ABSTAIN");
+  assert.equal(suppliedAbstain.trainingEvidence, false);
+  assert.equal(suppliedAbstain.trainingLabels.length, 0);
+  assert.ok(suppliedAbstain.labels.length > 0);
+
+  const spoof = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { snapshotId: "0".repeat(64) }));
+  assert.equal(spoof.labels.length, 0);
+  assert.equal(spoof.trainingLabels.length, 0);
+  assert.ok(spoof.issues.includes("snapshot_mismatch"));
+
+  const scalar = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { firstVerifiedAccessAt: fixture.merged.now }));
+  const scalarRecord = recordFor(scalar, "c-a-brk");
+  assert.equal(scalarRecord.labelValid, true);
+  assert.equal(scalarRecord.modelFitEligible, false);
+  assert.equal(scalarRecord.availableAt, null);
+  assert.ok(scalarRecord.gross.reasonCodes.includes("first_verified_access_unproven"));
+
+  const conflicting = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit, { access: { records: [
+    { candidateId: "c-a-brk", horizonHours: 1, firstVerifiedAccessAt: fixture.merged.now - 1000, verified: true, provenanceVerified: true },
+    { candidateId: "c-a-brk", horizonHours: 1, firstVerifiedAccessAt: fixture.merged.now, verified: true, provenanceVerified: true },
+  ] } }));
+  const conflictingRecord = recordFor(conflicting, "c-a-brk");
+  assert.equal(conflictingRecord.availableAt, null);
+  assert.ok(conflictingRecord.gross.reasonCodes.includes("conflicting_access"));
+  assert.equal(conflictingRecord.modelFitEligible, false);
+});
+
+test("B4.2 follow-up/realized değişimi feature hashini değiştirmez ve training listeleri ayrıdır", async () => {
+  const fixture = clone(baseFixture);
+  const r = await reports(fixture);
+  const output = r.m.buildLabels(r.audit, r.b1, r.b3, fullEvidence(fixture, r.audit));
+  assert.ok(output.featureSnapshotId);
+  assert.ok(output.trainingLabels.length > 0);
+  assert.ok(output.trainingStrategyLabels.length > 0);
+  assert.deepEqual(output.trainingLabels, output.trainingPooledLabels);
+  assert.deepEqual(output.trainingSets.pooled, output.trainingPooledLabels);
+  assert.deepEqual(output.trainingSets.strategy, output.trainingStrategyLabels);
+  assert.equal(new Set(output.trainingLabels.map(record => JSON.stringify([record.K, record.horizonHours]))).size, output.trainingLabels.length);
+  assert.ok(output.trainingLabels.every(record => record.C === null && !record.mixed && !record.conflict));
+  assert.ok(output.trainingStrategyLabels.every(record => Array.isArray(record.C)));
+
+  const changed = clone(fixture);
+  changed.merged.analysis_followups[0].return_pct = (changed.merged.analysis_followups[0].return_pct ?? 0) + 1;
+  changed.merged.journal.closed[0].realized += 1;
+  changed.rawPages = undefined;
+  delete changed.manifest.rawPages;
+  await resealFixture(changed);
+  const changedReports = await reports(changed);
+  const changedOutput = changedReports.m.buildLabels(changedReports.audit, changedReports.b1, changedReports.b3, fullEvidence(changed, changedReports.audit));
+  assert.equal(changedOutput.featureSnapshotId, output.featureSnapshotId);
+  assert.notEqual(changedOutput.labelSnapshotId, output.labelSnapshotId);
 });
 
 test("B4.2 path gap/open candle ve geç erişim null etiket üretir", async () => {

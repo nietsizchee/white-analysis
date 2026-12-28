@@ -203,10 +203,13 @@ function validateInputs(audit, b1, b3, evidence) {
     if (trainingCutoff === null) add("training_cutoff_invalid");
   }
   let reports = { b1, b3 };
+  let recomputedAudit = null;
+  const trainingIssues = [];
   if (merged && manifest && cutoff !== null && targetRule) {
     try {
-      const recomputedAudit = auditSnapshot({ merged, manifest, rawPages: evidence.rawPages ?? manifest.rawPages, featureEvents: evidence.featureEvents ?? manifest.featureEvents, rawBytes: evidence.rawBytes ?? manifest.rawBytes });
+      recomputedAudit = auditSnapshot({ merged, manifest, rawPages: evidence.rawPages ?? manifest.rawPages, featureEvents: evidence.featureEvents ?? manifest.featureEvents, rawBytes: evidence.rawBytes ?? manifest.rawBytes });
       if (recomputedAudit.status === "BLOCKED") add("evidence_audit_blocked");
+      if (recomputedAudit.status === "ABSTAIN") trainingIssues.push("recomputed_audit_abstain");
       if (recomputedAudit.snapshotId && snapshotId && recomputedAudit.snapshotId !== snapshotId) add("evidence_snapshot_mismatch");
       const recomputedB1 = buildAnalysisB1Report(merged, { now: cutoff, targetRule });
       const recomputedB3 = buildAnalysisB3Report(merged, { now: cutoff, targetRule });
@@ -215,66 +218,125 @@ function validateInputs(audit, b1, b3, evidence) {
     } catch {
       add("evidence_recompute_failed");
     }
-  }
-  return { fatal: issues.length > 0, issues, cutoff, targetRule, snapshotId, scope, trainingCutoff, merged, manifest, reports, auditStatus: audit.status };
+  } else trainingIssues.push("training_evidence_missing");
+  const trainingEvidence = audit.status === "OK" && recomputedAudit?.status === "OK" && issues.length === 0 && trainingIssues.length === 0;
+  const effectiveAuditStatus = audit.status === "ABSTAIN" ? "ABSTAIN" : recomputedAudit?.status ?? "ABSTAIN";
+  return { fatal: issues.length > 0, issues, trainingIssues, trainingEvidence, cutoff, targetRule, snapshotId, scope, trainingCutoff, merged, manifest, reports, auditStatus: effectiveAuditStatus, suppliedAuditStatus: audit.status, recomputedAudit };
 }
-function accessFor(evidence, result, horizon) {
+function accessTime(raw) {
+  if (isObject(raw)) return timeValue(field(raw, "firstVerifiedAccessAt", "availableAt", "at", "timestamp", "time", "accessAt", "access_at", "value"));
+  return timeValue(raw);
+}
+function accessScope(raw, provenance, candidateId, horizon, C) {
+  const sources = [raw, provenance].filter(isObject);
+  let identityMatch = false;
+  let otherIdentity = false;
+  let horizonMatch = false;
+  let otherHorizon = false;
+  let conflict = false;
+  for (const source of sources) {
+    const id = text(field(source, "candidateId", "candidate_id"));
+    const sourceC = field(source, "C");
+    const cMatch = Array.isArray(sourceC) && JSON.stringify(sourceC) === JSON.stringify(C);
+    const cMismatch = Array.isArray(sourceC) && !cMatch;
+    const idMatch = id === candidateId || cMatch;
+    const idMismatch = Boolean(id && id !== candidateId) || cMismatch;
+    if (idMatch && idMismatch) conflict = true;
+    if (idMatch) identityMatch = true;
+    if (idMismatch && !idMatch) otherIdentity = true;
+    const sourceHorizon = integer(field(source, "horizonHours", "horizon_hours"));
+    if (sourceHorizon !== null) {
+      if (sourceHorizon === horizon) horizonMatch = true;
+      else otherHorizon = true;
+    }
+  }
+  if (identityMatch && otherIdentity || horizonMatch && otherHorizon) conflict = true;
+  if (conflict) return { matches: false, conflict: true, unscoped: false };
+  if (otherIdentity && !identityMatch || identityMatch && otherHorizon && !horizonMatch) return { matches: false, conflict: false, unscoped: false };
+  return { matches: identityMatch && horizonMatch, conflict: false, unscoped: !identityMatch && !otherIdentity };
+}
+function accessProof(raw, provenance, scope) {
+  const object = isObject(raw) ? raw : {};
+  const evidenceProof = isObject(provenance) ? provenance : {};
+  const verified = object.verified === true || !isObject(raw) && evidenceProof.verified === true;
+  const provenanceVerified = object.provenanceVerified === true || object.evidenceVerified === true || object.provenance?.verified === true || object.provenance?.provenanceVerified === true || evidenceProof.verified === true || evidenceProof.provenanceVerified === true;
+  return verified && provenanceVerified && scope.matches && !scope.conflict;
+}
+function accessFor(evidence, result, horizon, cutoff) {
   const candidateId = text(field(result, "candidateId", "candidate_id"));
   const C = identityFor(result).C;
-  const keys = unique([candidateId, candidateId && `${candidateId}:${horizon}`, candidateId && `${candidateId}:${horizon}h`, JSON.stringify(C)].filter(Boolean));
-  const sources = [evidence?.firstVerifiedAccessAt, evidence?.labelAccess?.firstVerifiedAccessAt, evidence?.access?.firstVerifiedAccessAt].filter(value => value !== undefined);
-  let raw;
-  let source = null;
-  for (const container of sources) {
-    if (Array.isArray(container)) {
-      const match = container.find(item => isObject(item) && keys.includes(text(field(item, "candidateId", "candidate_id"))) && integer(field(item, "horizonHours", "horizon_hours")) === horizon);
-      if (match) { raw = match; source = "access_list"; break; }
-    } else if (isObject(container)) {
-      if (keys.some(key => has(container, key))) {
-        const key = keys.find(item => has(container, item));
-        raw = container[key]; source = "access_map";
-      } else if (has(container, "at") || has(container, "timestamp") || has(container, "firstVerifiedAccessAt")) {
-        raw = container; source = "access_object";
+  const entries = [];
+  const add = (raw, source) => { if (raw !== undefined && raw !== null) entries.push({ raw, source }); };
+  const containers = [evidence?.firstVerifiedAccessAt, evidence?.labelAccess?.firstVerifiedAccessAt, evidence?.access?.firstVerifiedAccessAt].filter(value => value !== undefined);
+  for (const container of containers) {
+    if (Array.isArray(container)) for (const item of container) add(item, "access_list");
+    else if (isObject(container)) {
+      if (["at", "timestamp", "firstVerifiedAccessAt", "availableAt", "accessAt"].some(key => has(container, key))) add(container, "access_object");
+      else for (const [key, value] of Object.entries(container)) {
+        const match = key.match(/^(.*):(\d+)h?$/);
+        const raw = isObject(value) ? { ...value } : { value };
+        if (match) {
+          if (!text(field(raw, "candidateId", "candidate_id"))) raw.candidateId = match[1];
+          if (integer(field(raw, "horizonHours", "horizon_hours")) === null) raw.horizonHours = Number(match[2]);
+        }
+        add(raw, "access_map");
       }
-    } else if (container !== undefined && container !== null) {
-      raw = container; source = "access_scalar";
-    }
+    } else add(container, "access_scalar");
   }
-  if (raw === undefined && isObject(evidence?.access)) {
-    const list = evidence.access.records ?? evidence.access.items;
-    if (Array.isArray(list)) {
-      const match = list.find(item => isObject(item) && keys.includes(text(field(item, "candidateId", "candidate_id"))) && integer(field(item, "horizonHours", "horizon_hours")) === horizon);
-      if (match) { raw = match; source = "access_list"; }
-    }
-  }
-  let at = null;
-  let verified = false;
-  const ids = [];
-  if (raw !== undefined && raw !== null) {
-    if (isObject(raw)) {
-      at = timeValue(field(raw, "firstVerifiedAccessAt", "availableAt", "at", "timestamp", "time"));
-      verified = raw.verified === true || raw.provenanceVerified === true || raw.evidenceVerified === true || evidence.firstVerifiedAccessVerified === true;
-      ids.push(...(Array.isArray(raw.evidenceIds) ? raw.evidenceIds : []));
-    } else {
-      at = timeValue(raw);
-      verified = evidence.firstVerifiedAccessVerified !== false;
-    }
+  if (Array.isArray(evidence?.access)) for (const item of evidence.access) add(item, "access_list");
+  if (isObject(evidence?.access)) {
+    for (const key of ["records", "items"]) if (Array.isArray(evidence.access[key])) for (const item of evidence.access[key]) add(item, "access_list");
+    if (["at", "timestamp", "firstVerifiedAccessAt", "availableAt"].some(key => has(evidence.access, key))) add(evidence.access, "access_object");
   }
   const reasons = [];
-  if (raw !== undefined && raw !== null && at === null) reasons.push("first_verified_access_invalid");
-  if (!verified && at !== null) reasons.push("first_verified_access_unproven");
-  if (at !== null && !verified) at = null;
-  let acquisition = null;
-  const reliableAcquisition = evidence?.reliableSnapshotAcquiredAt !== undefined || evidence?.snapshotAcquisitionVerified === true || evidence?.snapshot?.acquisitionVerified === true;
-  if (reliableAcquisition) acquisition = timeValue(evidence.reliableSnapshotAcquiredAt ?? evidence.snapshotAcquiredAt ?? evidence.snapshot?.acquiredAt ?? evidence.snapshot?.acquiredAtMs);
-  if (at === null && acquisition !== null) {
-    at = acquisition;
-    verified = true;
-    source = "reliable_snapshot";
-    reasons.push("first_access_from_reliable_snapshot");
+  const ids = [...(Array.isArray(evidence?.evidenceIds) ? evidence.evidenceIds : [])];
+  const matching = [];
+  let matchingScopeCount = 0;
+  let matchingInvalid = false;
+  let sawUnscoped = false;
+  for (const entry of entries) {
+    const raw = entry.raw;
+    const provenance = isObject(raw) && isObject(raw.provenance) ? raw.provenance : evidence?.accessProvenance;
+    const scope = accessScope(raw, provenance, candidateId, horizon, C);
+    if (scope.conflict) { reasons.push("access_identity_conflict"); continue; }
+    if (!scope.matches) { if (scope.unscoped) sawUnscoped = true; continue; }
+    matchingScopeCount += 1;
+    const at = accessTime(raw);
+    if (at === null) { matchingInvalid = true; reasons.push("first_verified_access_invalid"); continue; }
+    if (cutoff !== null && at > cutoff) { matchingInvalid = true; reasons.push("access_after_cutoff"); continue; }
+    const verified = accessProof(raw, provenance, scope);
+    if (!verified) { matchingInvalid = true; reasons.push("first_verified_access_unproven"); continue; }
+    matching.push({ at, raw, source: entry.source });
+    if (isObject(raw)) ids.push(...(Array.isArray(raw.evidenceIds) ? raw.evidenceIds : []));
   }
-  if (at === null && !reasons.includes("first_verified_access_invalid")) reasons.push("first_verified_access_missing");
-  return { at, verified, source, reasons: unique(reasons), evidenceIds: ids };
+  let at = null;
+  let source = null;
+  const distinctTimes = unique(matching.map(item => item.at));
+  if (matchingScopeCount > 1 && (matchingInvalid || matching.length !== matchingScopeCount || distinctTimes.length > 1)) reasons.push("conflicting_access");
+  else if (matching.length > 0 && distinctTimes.length === 1) at = matching[0].at;
+  if (at !== null) source = matching[0].source;
+  const blocked = reasons.some(reason => ["conflicting_access", "access_after_cutoff", "access_identity_conflict"].includes(reason));
+  if (blocked) at = null;
+  if (at === null && !blocked) {
+    const acquisitionRaw = evidence?.snapshotAcquisition ?? evidence?.snapshot?.acquisition ?? (evidence?.reliableSnapshotAcquiredAt !== undefined || evidence?.snapshotAcquiredAt !== undefined ? evidence.reliableSnapshotAcquiredAt ?? evidence.snapshotAcquiredAt : undefined);
+    if (acquisitionRaw !== undefined && acquisitionRaw !== null) {
+      const provenance = evidence?.snapshotAcquisitionProvenance ?? evidence?.accessProvenance;
+      const scope = accessScope(acquisitionRaw, provenance, candidateId, horizon, C);
+      const acquisitionAt = accessTime(acquisitionRaw);
+      const scalarVerified = !isObject(acquisitionRaw) && evidence?.snapshotAcquisitionVerified === true;
+      const verified = accessProof(acquisitionRaw, provenance, scope) || isObject(acquisitionRaw) && acquisitionRaw.verified === true && accessProof(acquisitionRaw, provenance, scope);
+      if (scope.matches && !scope.conflict && acquisitionAt !== null && (cutoff === null || acquisitionAt <= cutoff) && (verified || scalarVerified) && (isObject(acquisitionRaw) || evidence?.snapshotAcquisitionVerified === true)) {
+        at = acquisitionAt;
+        source = "reliable_snapshot";
+        reasons.push("first_access_from_reliable_snapshot");
+      } else reasons.push("acquisition_unproven");
+    }
+  }
+  if (at === null && !reasons.includes("first_verified_access_invalid") && !reasons.includes("access_after_cutoff") && !reasons.includes("conflicting_access")) {
+    if (sawUnscoped || entries.length) reasons.push("first_verified_access_unproven");
+    else reasons.push("first_verified_access_missing");
+  }
+  return { at, verified: at !== null, source, reasons: unique(reasons), evidenceIds: unique(ids) };
 }
 function tradeId(raw) {
   return text(field(raw, "tradeId", "id", "trade_id"));
@@ -489,7 +551,8 @@ function buildStrategyRecord(result, context) {
   const target = decisionTime !== null && LABEL_HORIZONS.includes(horizon) ? resolveTargetCandle(decisionTime, horizon, { targetRule: context.targetRule }) : null;
   const endAt = target?.targetCandleCloseTime ?? null;
   const ids = evidenceIds(context.evidence, [candidateId]);
-  const access = accessFor(context.evidence, result, horizon);
+  const access = accessFor(context.evidence, result, horizon, context.cutoff);
+  const b3Result = context.b3ByCandidate.get(`${candidateId}:${horizon}`);
   context.accessByResult.set(JSON.stringify(identity.C), access);
   ids.push(...access.evidenceIds);
   const observedAt = timeValue(field(result, "observedAt", "observed_at"));
@@ -532,17 +595,17 @@ function buildStrategyRecord(result, context) {
   const realized = realizedForResult(result, context.registry, context);
   const path = pathLabels(result, availableAt, endAt, ids, context);
   const blocking = reasons.some(reason => reason !== "first_access_from_reliable_snapshot");
-  const learnable = context.audit.status === "OK" && grossValid && availableAt !== null && availableAt <= context.trainingCutoff && !blocking && context.evidence.trainingEligible !== false;
+  const learnable = context.audit.status === "OK" && context.trainingEvidence === true && grossValid && availableAt !== null && availableAt <= context.trainingCutoff && !blocking && context.evidence.trainingEligible !== false;
   const record = {
     C: identity.C, K: identity.K, candidateId, experimentId: identity.experimentId, scanTime: identity.scanTime, symbol: identity.symbol, strategy: identity.strategy,
     collectionPeriod: text(field(result, "collectionPeriod", "collection_period")) ?? context.scope.collectionPeriod,
     horizonHours: horizon, decisionTime, targetRule: context.targetRule, targetTime: target?.targetTime ?? null, targetCandleOpenTime: target?.targetCandleOpenTime ?? null, targetCandleCloseTime: endAt,
-    category: result.category ?? "invalid", decisionGroup: text(field(result, "decisionGroup")) ?? null, conflict: result.conflict === true || result.category === "conflict", mixed: result.category === "mixed",
+    category: result.category ?? "invalid", decisionGroup: text(field(result, "decisionGroup")) ?? text(field(b3Result, "decisionGroup")) ?? null, conflict: result.conflict === true || result.category === "conflict", mixed: result.category === "mixed",
     status: gross.status, value: gross.value, unit: gross.unit, reasonCodes: gross.reasonCodes, source: gross.source, evidenceIds: gross.evidenceIds, availableAt: gross.availableAt, endAt,
     G: gross.value, ...dirs, gross, net: net.label, N: net.value, Ynet: net.Y, netZero: net.zero, netDirection: net.direction,
     realizedNet: realized, mfe: path.mfe, mae: path.mae, tpSl: path.tpSl, candleAnalysis: path.candle,
-    learnable, trainingEligible: learnable, trainingSuitability: context.audit.status === "ABSTAIN" ? "unknown" : learnable ? "yes" : "no", lateArrival: availableAt !== null && availableAt > context.trainingCutoff,
-    featureSnapshotId: context.audit.snapshotId ?? context.snapshotId, featureStore: "b4.audit.features", labelStore: "b4.labels",
+    labelValid: grossValid, modelFitEligible: learnable, learnable, trainingEligible: learnable, trainingSuitability: context.audit.status === "ABSTAIN" ? "unknown" : learnable ? "yes" : "no", lateArrival: (availableAt !== null && availableAt > context.trainingCutoff) || access.reasons.includes("access_after_cutoff") || (observedAt !== null && observedAt > context.trainingCutoff),
+    featureSnapshotId: context.featureSnapshotId, featureStore: "b4.audit.features", labelStore: "b4.labels",
   };
   return record;
 }
@@ -586,7 +649,7 @@ function buildPooledRecord(result, components, context) {
   const mfe = makeLabel(mfePath.status, mfePath.value, "percent", mfePath.reasons, "b1.candleAnalysis", ids, availableAt, endAt, { fillGuaranteed: false });
   const mae = makeLabel(maePath.status, maePath.value, "percent", maePath.reasons, "b1.candleAnalysis", ids, availableAt, endAt, { fillGuaranteed: false });
   const tpSl = makeLabel(touchPath.status, touchPath.value, "touch", touchPath.reasons, "b1.candleAnalysis", ids, availableAt, endAt, { firstTouch: touchPath.value, fillGuaranteed: false });
-  const learnable = context.audit.status === "OK" && grossValid && availableAt !== null && availableAt <= context.trainingCutoff && !conflict && !mixed && components.every(component => component.learnable) && context.evidence.trainingEligible !== false;
+  const learnable = context.audit.status === "OK" && context.trainingEvidence === true && grossValid && availableAt !== null && availableAt <= context.trainingCutoff && !conflict && !mixed && components.every(component => component.learnable) && context.evidence.trainingEligible !== false;
   const targetTimes = unique(components.map(component => component.targetTime).filter(value => value !== null));
   const targetOpens = unique(components.map(component => component.targetCandleOpenTime).filter(value => value !== null));
   return {
@@ -597,26 +660,87 @@ function buildPooledRecord(result, components, context) {
     conflict, mixed, status: gross.status, value: gross.value, unit: gross.unit, reasonCodes: gross.reasonCodes, source: gross.source, evidenceIds: gross.evidenceIds, availableAt, endAt,
     G: gross.value, ...dirs, gross, net, N: null, Ynet: null, netZero: null, netDirection: null, realizedNet: realized,
     mfe, mae, tpSl, candleAnalysis: { status: mfe.status === "ok" && mae.status === "ok" ? "ok" : "insufficient_data", fillGuaranteed: false }, components,
-    learnable, trainingEligible: learnable, trainingSuitability: context.audit.status === "ABSTAIN" ? "unknown" : learnable ? "yes" : "no", lateArrival: availableAt !== null && availableAt > context.trainingCutoff,
-    featureSnapshotId: context.audit.snapshotId ?? context.snapshotId, featureStore: "b4.audit.features", labelStore: "b4.labels",
+    labelValid: grossValid, modelFitEligible: learnable, learnable, trainingEligible: learnable, trainingSuitability: context.audit.status === "ABSTAIN" ? "unknown" : learnable ? "yes" : "no", lateArrival: (availableAt !== null && availableAt > context.trainingCutoff) || components.some(component => component.lateArrival),
+    featureSnapshotId: context.featureSnapshotId, featureStore: "b4.audit.features", labelStore: "b4.labels",
   };
+}
+const FEATURE_ORDER_SENSITIVE = new Set(["ema", "candles", "closed5mCandles", "closed_5m_candles", "bars", "fastRows", "fast_rows", "bars5m", "closed5m", "rows", "exits"]);
+const FEATURE_SENSITIVE = /(api[_-]?key|access[_-]?key|secret|token|password|private[_-]?key|authorization|authentication|cookie|account|portfolio|workspace|testnet|archive|rawbytes|rawpages)/i;
+const FEATURE_LABEL_FIELDS = /(follow|label|realized|training|access|net_pnl|return_pct|close_price|observed_at|outcome|journal_closed)/i;
+function featureCanonical(value, key = "") {
+  if (Array.isArray(value)) {
+    const items = value.map(item => featureCanonical(item, key));
+    if (!FEATURE_ORDER_SENSITIVE.has(key)) items.sort((left, right) => compareText(stableStringify(left), stableStringify(right)));
+    return items;
+  }
+  if (isObject(value)) {
+    const output = {};
+    for (const childKey of Object.keys(value).sort(compareText)) {
+      if (!FEATURE_SENSITIVE.test(childKey) && !FEATURE_LABEL_FIELDS.test(childKey) && value[childKey] !== undefined) output[childKey] = featureCanonical(value[childKey], childKey);
+    }
+    return output;
+  }
+  return value === undefined ? null : value;
+}
+function featureJson(value) {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+function featureRow(row, scan = false) {
+  const output = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (scan && key === "report_json" || FEATURE_SENSITIVE.test(key) || FEATURE_LABEL_FIELDS.test(key)) continue;
+    output[key] = key.endsWith("_json") ? featureJson(value) : value;
+  }
+  return output;
+}
+function computeFeatureSnapshotId(validation, audit, evidence) {
+  const merged = validation.merged;
+  if (!isObject(merged)) return null;
+  const manifest = validation.manifest ?? {};
+  const candidates = rowsFrom(field(merged, "analysis_candidates", "analysisCandidates", "candidates")).map(row => featureRow(row));
+  const scans = rowsFrom(field(merged, "analysis_scans", "analysisScans", "scans")).map(row => featureRow(row, true));
+  const events = evidence?.featureEvents ?? field(merged, "featureEvents", "feature_events") ?? field(manifest, "featureEvents", "feature_events") ?? audit.features?.events ?? [];
+  const payload = {
+    version: "analysis-b4-feature-v1", scope: validation.scope, candidates, scans, featureEvents: events,
+    sourceVersions: field(manifest, "sourceVersions") ?? audit.provenance?.sourceVersions ?? null,
+  };
+  return createHash("sha256").update(stableStringify(featureCanonical(payload)), "utf8").digest("hex");
 }
 function blockedLabels(audit, issues) {
   const realized = { status: "blocked", value: null, totalPnl: null, totalNetPnl: null, unit: "USDT", tradeCount: 0, trades: [], sharedMulti: { tradeCount: 0, totalPnl: null, trades: [] } };
   return {
     version: ANALYSIS_B4_LABELS_VERSION, status: "BLOCKED", auditStatus: audit?.status ?? "UNKNOWN", snapshotId: audit?.snapshotId ?? null, canonicalContentSha256: audit?.snapshotId ?? null,
     cutoff: timeValue(audit?.cutoff ?? audit?.now), now: timeValue(audit?.cutoff ?? audit?.now), targetRule: audit?.targetRule ?? null, scope: audit?.coverage?.scope ?? null,
-    issues: unique(issues.map(String)).sort(compareText), labelIssues: [], labels: [], strategyLabels: [], overallLabels: [], pooledLabels: [], allLabels: [], records: [], trainingLabels: [], realizedNet: realized,
-    featureSnapshotId: audit?.snapshotId ?? null, labelSnapshotId: null, canTrade: false, canChangePolicy: false,
+    issues: unique(issues.map(String)).sort(compareText), trainingIssues: [], labelIssues: [], labels: [], strategyLabels: [], overallLabels: [], pooledLabels: [], allLabels: [], records: [], trainingLabels: [], trainingPooledLabels: [], trainingStrategyLabels: [], trainingSets: { pooled: [], strategy: [] }, realizedNet: realized,
+    featureSnapshotId: null, labelSnapshotId: null, canTrade: false, canChangePolicy: false,
     limitations: ["BLOCKED audit veya snapshot/scope/cutoff/target-rule uyuşmazlığında etiket üretilmez.", "canTrade ve canChangePolicy her durumda false'dır."],
   };
+}
+function pooledTrainingSet(records) {
+  const groups = new Map();
+  for (const record of records) {
+    if (!record.labelValid || !record.modelFitEligible || !record.trainingEligible || record.mixed || record.conflict || record.category !== "valid" || record.C !== null) continue;
+    const key = JSON.stringify([record.K, record.horizonHours]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(record);
+  }
+  const output = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) output.push(group[0]);
+    else if (unique(group.map(stableStringify)).length === 1) output.push(group[0]);
+  }
+  return output.sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)) || left.horizonHours - right.horizonHours);
 }
 export function buildLabels(audit, b1, b3, evidence = {}) {
   const validation = validateInputs(audit, b1, b3, isObject(evidence) ? evidence : {});
   if (validation.fatal || audit?.status === "BLOCKED") return blockedLabels(audit, validation.issues);
   const context = {
-    audit, evidence: isObject(evidence) ? evidence : {}, cutoff: validation.cutoff, targetRule: validation.targetRule, snapshotId: validation.snapshotId, scope: validation.scope, trainingCutoff: validation.trainingCutoff,
+    audit: { ...audit, status: validation.auditStatus }, trainingEvidence: validation.trainingEvidence, trainingIssues: validation.trainingIssues,
+    featureSnapshotId: computeFeatureSnapshotId(validation, audit, isObject(evidence) ? evidence : {}),
+    evidence: isObject(evidence) ? evidence : {}, cutoff: validation.cutoff, targetRule: validation.targetRule, snapshotId: validation.snapshotId, scope: validation.scope, trainingCutoff: validation.trainingCutoff,
     registry: buildRegistry(validation.reports.b1, validation.reports.b3, validation.cutoff), accessByResult: new Map(), candleIssues: validation.reports.b1.candleIssues ?? [], candidateCount: new Set(validation.reports.b1.results.map(result => JSON.stringify(identityFor(result).C))).size,
+    b3ByCandidate: new Map((validation.reports.b3.results ?? []).map(result => [`${text(field(result, "candidateId", "candidate_id"))}:${integer(field(result, "horizonHours", "horizon_hours"))}`, result])),
   };
   const strategyRecords = validation.reports.b1.results.filter(result => isObject(result) && LABEL_HORIZONS.includes(integer(field(result, "horizonHours", "horizon_hours")))).map(result => buildStrategyRecord(result, context)).sort((left, right) => compareText(stableStringify(left.C), stableStringify(right.C)) || left.horizonHours - right.horizonHours);
   const overallRecords = validation.reports.b1.overallResults.filter(result => isObject(result) && LABEL_HORIZONS.includes(integer(field(result, "horizonHours", "horizon_hours")))).map(result => {
@@ -625,15 +749,19 @@ export function buildLabels(audit, b1, b3, evidence = {}) {
     return buildPooledRecord(result, components, context);
   }).sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)) || left.horizonHours - right.horizonHours);
   const allLabels = [...strategyRecords, ...overallRecords];
-  const trainingLabels = allLabels.filter(record => record.learnable && record.trainingEligible);
+  const trainingStrategyLabels = strategyRecords.filter(record => record.labelValid && record.modelFitEligible && record.trainingEligible && !record.mixed && !record.conflict && record.category === "valid").sort((left, right) => compareText(stableStringify(left.C), stableStringify(right.C)) || left.horizonHours - right.horizonHours);
+  const trainingPooledLabels = pooledTrainingSet(overallRecords);
+  const trainingLabels = trainingPooledLabels;
+  const trainingSets = { pooled: trainingPooledLabels, strategy: trainingStrategyLabels };
   const labelIssues = unique(allLabels.flatMap(record => [record.reasonCodes, record.net.reasonCodes, record.realizedNet.reasonCodes, record.mfe.reasonCodes, record.mae.reasonCodes, record.tpSl.reasonCodes].flat())).sort(compareText);
   const labelSnapshotId = hash({ version: ANALYSIS_B4_LABELS_VERSION, snapshotId: validation.snapshotId, cutoff: validation.cutoff, targetRule: validation.targetRule, strategy: strategyRecords, overall: overallRecords, realizedNet: context.registry.report });
   return {
-    version: ANALYSIS_B4_LABELS_VERSION, status: validation.auditStatus, auditStatus: validation.auditStatus, snapshotId: validation.snapshotId, canonicalContentSha256: validation.snapshotId,
+    version: ANALYSIS_B4_LABELS_VERSION, status: validation.auditStatus, auditStatus: validation.auditStatus, suppliedAuditStatus: validation.suppliedAuditStatus, trainingEvidence: validation.trainingEvidence, trainingIssues: validation.trainingIssues, snapshotId: validation.snapshotId, canonicalContentSha256: validation.snapshotId,
     cutoff: validation.cutoff, now: validation.cutoff, timeUnit: "UTC milliseconds", targetRule: validation.targetRule, scope: validation.scope, trainingCutoff: validation.trainingCutoff,
-    issues: validation.issues, labelIssues, labels: strategyRecords, strategyLabels: strategyRecords, overallLabels: overallRecords, pooledLabels: overallRecords, allLabels, records: allLabels, trainingLabels,
-    realizedNet: context.registry.report, featureSnapshotId: audit.snapshotId ?? validation.snapshotId, labelSnapshotId,
-    stores: { feature: { snapshotId: audit.snapshotId ?? validation.snapshotId, store: "b4.audit.features" }, labels: { snapshotId: labelSnapshotId, store: "b4.labels" } },
+    issues: validation.issues, trainingIssues: validation.trainingIssues, labelIssues, labels: strategyRecords, strategyLabels: strategyRecords, overallLabels: overallRecords, pooledLabels: overallRecords, allLabels, records: allLabels,
+    trainingLabels, trainingPooledLabels, trainingStrategyLabels, trainingSets,
+    realizedNet: context.registry.report, featureSnapshotId: context.featureSnapshotId, labelSnapshotId,
+    stores: { feature: { snapshotId: context.featureSnapshotId, store: "b4.audit.features" }, labels: { snapshotId: labelSnapshotId, store: "b4.labels" } },
     canTrade: false, canChangePolicy: false,
     limitations: [
       "Gross etiketler betimseldir;ABSTAIN auditte eğitim uygunluğu unknown/false kalır.",

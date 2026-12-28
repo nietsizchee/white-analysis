@@ -8,17 +8,19 @@
 - `b1`, `b3`: aynı veri snapshot’ından `buildAnalysisB1Report` ve `buildAnalysisB3Report` ile yeniden hesaplanmış raporlar.
 - `evidence`: snapshot kanıtı, scope/cutoff/target-rule kanıtı ve isteğe bağlı erişim, Astra net ve training-cutoff kanıtları.
 
-`evidence.merged` ve `evidence.manifest` verilirse B4.1 audit ile B1/B3 raporları yeniden hesaplanır ve supplied raporlarla karşılaştırılır. Aksi halde evidence snapshot ID/hash, audit snapshot ID ile eşleşmelidir. Snapshot, scope, input sayımı, cutoff veya target-rule uyuşmazlığı etiket üretmez. `audit.status === "BLOCKED"` ise `labels`, `overallLabels` ve `trainingLabels` boş döner.
+`evidence.merged` ve `evidence.manifest` verilirse B4.1 audit ile B1/B3 raporları yeniden hesaplanır ve supplied raporlarla karşılaştırılır. Eğitim uygunluğu yalnız supplied hash beyanıyla açılmaz: recomputed audit `OK`, supplied audit `OK`, rapor/snapshot/scope/cutoff/target-rule eşleşmesi ve eksiksiz kanıt gerekir. Recomputed audit `ABSTAIN` ise supplied `OK` eğitim açmaz; supplied audit `ABSTAIN` ise recomputed `OK` da eğitim açmaz. Aksi halde evidence snapshot ID/hash, audit snapshot ID ile eşleşmelidir. Snapshot, scope, input sayımı, cutoff veya target-rule uyuşmazlığı etiket üretmez. `audit.status === "BLOCKED"` ise `labels`, `overallLabels` ve `trainingLabels` boş döner.
 
-`ABSTAIN` auditte geçerli betimsel gross etiket korunabilir; `trainingSuitability` `unknown`, `trainingEligible` ve `learnable` false’dır. Zamanlar UTC milisaniyedir.
+`ABSTAIN` auditte geçerli betimsel gross etiket korunabilir; `trainingSuitability` `unknown`, `trainingEligible`, `modelFitEligible` ve `learnable` false’dır. `labelValid` gross etiketin geçerliliğini, `modelFitEligible` ise eğitim uygunluğunu ayrı taşır. Zamanlar UTC milisaniyedir.
 
 ## Çıktı
 
 - `labels` / `strategyLabels`: her `C=(experimentId,scanTime,symbol,strategy)` ve 1/4/24h için ayrı kayıt.
 - `overallLabels` / `pooledLabels`: her tekil `K=(experimentId,scanTime,symbol)` ve ufuk için pooled kayıt; `components`, conflict ve mixed durumları korunur.
-- `allLabels` / `records`: iki listenin birleşimi; `trainingLabels`: yalnız öğrenilebilir ve training-cutoff’a giren kayıtlar.
+- `allLabels` / `records`: iki listenin birleşimi.
+- `trainingLabels` / `trainingPooledLabels`: varsayılan eğitim listesi, tekil `K + horizon`; mixed/conflict/uygun olmayanlar hariç.
+- `trainingStrategyLabels` / `trainingSets.strategy`: ayrı strateji eğitim listesi; pooled ve strategy kayıtları birleştirilmez. `trainingSets.pooled` pooled listeyi taşır.
 - `realizedNet`: gün bazında tekil doğrulanmış realized trade registry’si; ufuk toplamları toplanmaz.
-- `featureSnapshotId`: audit feature snapshot’ı; `labelSnapshotId`: label/realized içerik hash’i. Feature ve label depoları ayrıdır.
+- `featureSnapshotId`: yalnız karar-anı aday/scan/feature/version kanıtından türetilir; follow-up, realized, journal veya label değişikliği bu kimliği değiştirmez. `labelSnapshotId`: label/realized içerik hash’idir. Feature ve label depoları ayrıdır.
 
 Her kayıt ve her alt etiket en az `status`, `value`, `unit`, `reasonCodes`, `source`, `evidenceIds`, `availableAt` ve `endAt` alanlarını taşır. Bilinmeyen değer `null`dır; sıfır ile karıştırılmaz.
 
@@ -42,7 +44,7 @@ Y = G > 0
 
 `G=0` için `Y=false`, `zero=true` ve `direction="zero"` ayrı tutulur. Eksik, gecikmiş, invalid, immature veya conflict sonucu `G/Y/null` contract’ı uygulanır.
 
-`availableAt = max(targetCloseTime, observedAt, firstVerifiedAccessAt)` hesaplanır. İlk erişim kanıtı yoksa yalnız açıkça reliable snapshot acquisition zamanı fallback olabilir; ikisi de yoksa `availableAt=null` ve öğrenilebilirlik false’dır. `availableAt` training cutoff’tan sonraysa etiket geç erişim olarak işaretlenir ve eski training kesimine alınmaz.
+`availableAt = max(targetCloseTime, observedAt, firstVerifiedAccessAt)` hesaplanır. İlk erişim yalnız açık provenance, aday+ufuk eşliği, cutoff kontrolü ve çelişkisiz kayıtlarla verified sayılır; scalar timestamp veya acquisition zamanı tek başına yeterli değildir. Reliable snapshot acquisition fallback’i de aynı scoped provenance şartlarını ister. Kanıt yoksa veya kayıtlar çatışıyorsa `availableAt=null` ve öğrenilebilirlik false’dır. `availableAt` training cutoff’tan sonraysa etiket geç erişim olarak işaretlenir ve eski training kesimine alınmaz.
 
 ## Astra hipotetik net etiket
 
