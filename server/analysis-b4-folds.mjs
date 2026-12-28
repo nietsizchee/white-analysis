@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const ANALYSIS_B4_FOLDS_VERSION = "analysis-b4-folds-v1";
+export const ANALYSIS_B4_FOLDS_VERSION = "analysis-b4-folds-v2";
 export const FOLD_HORIZON_HOURS = 4;
 export const PURGE_MAX_HORIZON_HOURS = 24;
 export const FIVE_MIN_MS = 300_000;
@@ -102,25 +102,78 @@ function recordsFrom(input, options) {
   }
   return [];
 }
-function holdoutPolicy(input, options) {
-  const raw = field(options, "holdout", "holdoutCount", "holdoutBlocks", "holdoutFraction") ?? field(input, "holdoutCount", "holdoutBlocks", "holdoutFraction");
-  if (isObject(raw)) {
-    const count = integer(field(raw, "count", "blocks"));
-    if (count !== null) return { kind: "count", value: count };
-    const fraction = finite(field(raw, "fraction", "ratio", "percent"));
-    if (fraction !== null) return { kind: "fraction", value: fraction > 1 ? fraction / 100 : fraction };
+function readBoundaries(input, options) {
+  const inputObj = isObject(input) ? input : {};
+  const optionObj = isObject(options) ? options : {};
+  const sources = [
+    optionObj.boundaries, optionObj.splits, optionObj.protocol?.boundaries,
+    inputObj.boundaries, inputObj.splits, inputObj.protocol?.boundaries,
+    optionObj.holdout, inputObj.holdout,
+  ].filter(isObject);
+  const read = (...keys) => {
+    for (const source of sources) {
+      const value = field(source, ...keys);
+      if (value !== undefined && value !== null) return timeValue(value);
+    }
+    for (const key of keys) {
+      const value = field(optionObj, key);
+      if (value !== undefined && value !== null) return timeValue(value);
+    }
+    for (const key of keys) {
+      const value = field(inputObj, key);
+      if (value !== undefined && value !== null) return timeValue(value);
+    }
+    return null;
+  };
+  const boundaries = {
+    trainStartAt: read("trainStartAt", "trainStart", "train_start_at", "train_start"),
+    validationStartAt: read("validationStartAt", "validationStart", "validation_start_at", "validation_start"),
+    testStartAt: read("testStartAt", "testStart", "test_start_at", "test_start"),
+    holdoutStartAt: read("holdoutStartAt", "holdoutStart", "holdout_start_at", "holdout_start"),
+    holdoutEndAt: read("holdoutEndAt", "holdoutEnd", "holdout_end_at", "holdout_end"),
+  };
+  const issues = [];
+  if ([boundaries.validationStartAt, boundaries.testStartAt, boundaries.holdoutStartAt].some(value => value === null)) {
+    issues.push("predeclared_boundaries_missing");
+  } else if (!(boundaries.validationStartAt < boundaries.testStartAt && boundaries.testStartAt < boundaries.holdoutStartAt)) {
+    issues.push("predeclared_boundaries_invalid");
   }
-  const rawCount = integer(field(options, "holdoutCount", "holdoutBlocks"));
-  if (rawCount !== null) return { kind: "count", value: rawCount };
-  const rawFraction = finite(field(options, "holdoutFraction", "holdout"));
-  if (rawFraction !== null) return { kind: "fraction", value: rawFraction > 1 ? rawFraction / 100 : rawFraction };
-  return { kind: "fraction", value: 0.2 };
+  if (boundaries.trainStartAt !== null && boundaries.validationStartAt !== null && boundaries.trainStartAt >= boundaries.validationStartAt) {
+    issues.push("predeclared_boundaries_invalid");
+  }
+  if (boundaries.holdoutEndAt !== null && boundaries.holdoutStartAt !== null && boundaries.holdoutEndAt <= boundaries.holdoutStartAt) {
+    issues.push("predeclared_boundaries_invalid");
+  }
+  return { boundaries, issues: unique(issues).sort(compareText) };
 }
-function blockHoldoutCount(blockCount, policy) {
-  if (policy.kind === "count") return Math.max(0, Math.min(blockCount, policy.value));
-  const fraction = Math.max(0, Math.min(1, policy.value));
-  if (fraction === 0) return 0;
-  return Math.max(1, Math.round(blockCount * fraction));
+function inHoldoutWindow(scanTime, boundaries) {
+  if (scanTime === null || boundaries.holdoutStartAt === null) return false;
+  if (scanTime < boundaries.holdoutStartAt) return false;
+  if (boundaries.holdoutEndAt !== null && scanTime >= boundaries.holdoutEndAt) return false;
+  return true;
+}
+function splitForScan(scanTime, boundaries) {
+  if (scanTime === null || boundaries.validationStartAt === null) return null;
+  if (boundaries.trainStartAt !== null && scanTime < boundaries.trainStartAt) return "out_of_range";
+  if (scanTime < boundaries.validationStartAt) return "train";
+  if (scanTime < boundaries.testStartAt) return "validation";
+  if (scanTime < boundaries.holdoutStartAt) return "test";
+  if (boundaries.holdoutEndAt !== null && scanTime >= boundaries.holdoutEndAt) return "out_of_range";
+  return "holdout";
+}
+function recordKey(record) {
+  return stableStringify({
+    K: record.K, horizonHours: record.horizonHours, symbol: record.symbol, candidateId: record.candidateId ?? null,
+    decisionTime: record.decisionTime, endAt: record.endAt, availableAt: record.availableAt,
+    Y: record.Y, G: record.G, scoreDefinitionId: record.scoreDefinitionId, asOf: record.asOf,
+  });
+}
+function sortRecords(records) {
+  return [...records].sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)) || compareText(left.candidateId ?? "", right.candidateId ?? ""));
+}
+function purgeAllowed(record, laterStart) {
+  if (laterStart === null) return false;
+  return record.decisionTime < laterStart - PURGE_GAP_MS && record.endAt < laterStart && record.availableAt < laterStart;
 }
 function summaryBlock(block) {
   return {
@@ -134,42 +187,42 @@ function summaryBlock(block) {
     K: block.records.map(record => record.K).sort((left, right) => compareText(stableStringify(left), stableStringify(right))),
   };
 }
-function recordKey(record) {
-  return stableStringify({
-    K: record.K, horizonHours: record.horizonHours, symbol: record.symbol, candidateId: record.candidateId ?? null,
-    decisionTime: record.decisionTime, endAt: record.endAt, availableAt: record.availableAt,
-    Y: record.Y, G: record.G, scoreDefinitionId: record.scoreDefinitionId, asOf: record.asOf,
-  });
-}
-function sortRecords(records) {
-  return [...records].sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)) || compareText(left.candidateId ?? "", right.candidateId ?? ""));
-}
-function purgeAllowed(record, laterStart) {
-  return record.decisionTime < laterStart - PURGE_GAP_MS && record.endAt < laterStart && record.availableAt < laterStart;
-}
-
 function makeConfig(input, options) {
   const inputObj = isObject(input) ? input : {};
-  const cutoffRaw = field(options, "cutoff", "now") ?? field(input, "cutoff", "now") ?? (isObject(input) ? field(inputObj.audit, "cutoff", "now") : undefined);
+  const optionObj = isObject(options) ? options : {};
+  const cutoffRaw = field(optionObj, "cutoff", "now") ?? field(inputObj, "cutoff", "now") ?? field(inputObj.audit, "cutoff", "now");
   const cutoff = cutoffRaw === undefined || cutoffRaw === null ? null : timeValue(cutoffRaw);
-  const expectedScoreDefinitionId = text(field(options, "scoreDefinitionId", "score_definition_id") ?? field(input, "scoreDefinitionId", "score_definition_id") ?? field(inputObj.protocol, "scoreDefinitionId", "score_definition_id") ?? field(inputObj.evidence, "scoreDefinitionId", "score_definition_id"));
-  const expectedAsOfRaw = field(options, "asOf", "as_of") ?? field(input, "asOf", "as_of") ?? field(inputObj.protocol, "asOf", "as_of") ?? field(inputObj.evidence, "asOf", "as_of");
+  const expectedScoreDefinitionId = text(
+    field(optionObj, "scoreDefinitionId", "score_definition_id") ??
+    field(inputObj, "scoreDefinitionId", "score_definition_id") ??
+    field(inputObj.protocol, "scoreDefinitionId", "score_definition_id") ??
+    field(inputObj.evidence, "scoreDefinitionId", "score_definition_id"),
+  );
+  const expectedAsOfRaw = field(optionObj, "asOf", "as_of") ??
+    field(inputObj, "asOf", "as_of") ??
+    field(inputObj.protocol, "asOf", "as_of") ??
+    field(inputObj.evidence, "asOf", "as_of");
   const expectedAsOf = expectedAsOfRaw === undefined || expectedAsOfRaw === null ? null : timeValue(expectedAsOfRaw);
-  const declaredScope = normalizeScope(options.scope) ?? normalizeScope(inputObj.scope) ?? normalizeScope(inputObj.audit?.coverage?.scope) ?? normalizeScope(inputObj.audit?.scope);
-  const issues = [];
+  const declaredScope = normalizeScope(optionObj.scope) ?? normalizeScope(inputObj.scope) ?? normalizeScope(inputObj.audit?.coverage?.scope) ?? normalizeScope(inputObj.audit?.scope);
+  const boundary = readBoundaries(inputObj, optionObj);
+  const issues = [...boundary.issues];
   if (cutoffRaw !== undefined && cutoffRaw !== null && cutoff === null) issues.push("cutoff_invalid");
   if (expectedAsOfRaw !== undefined && expectedAsOfRaw !== null && expectedAsOf === null) issues.push("asof_invalid");
-  if (field(options, "scoreDefinitionVerified") === false || field(inputObj, "scoreDefinitionVerified") === false || field(inputObj.evidence, "scoreDefinitionVerified") === false) issues.push("score_definition_unverified");
-  if (field(options, "asOfVerified", "asofVerified") === false || field(inputObj, "asOfVerified", "asofVerified") === false || field(inputObj.evidence, "asOfVerified", "asofVerified") === false) issues.push("asof_unverified");
+  if (field(optionObj, "scoreDefinitionVerified") === false || field(inputObj, "scoreDefinitionVerified") === false || field(inputObj.evidence, "scoreDefinitionVerified") === false) issues.push("score_definition_unverified");
+  if (field(optionObj, "asOfVerified", "asofVerified") === false || field(inputObj, "asOfVerified", "asofVerified") === false || field(inputObj.evidence, "asOfVerified", "asofVerified") === false) issues.push("asof_unverified");
   if (inputObj.status === "BLOCKED" || inputObj.audit?.status === "BLOCKED") issues.push("input_blocked");
-  const hardBlocked = issues.length > 0;
-  return { cutoff, expectedScoreDefinitionId, expectedAsOf, declaredScope, issues, hardBlocked, timeoutFlag: field(inputObj, "trainingEvidence") === false ? "training_evidence_missing" : null, holdout: holdoutPolicy(input, options) };
+  const hardBlocked = issues.some(issue => issue !== "predeclared_boundaries_missing" && issue !== "predeclared_boundaries_invalid" && !issue.startsWith("predeclared_boundaries_"));
+  return {
+    cutoff, expectedScoreDefinitionId, expectedAsOf, declaredScope,
+    boundaries: boundary.boundaries, boundaryError: boundary.issues.length > 0,
+    issues, hardBlocked,
+  };
 }
 
-function normalizeRawRecord(raw, config) {
+function normalizeRawRecord(raw) {
   const Kraw = Array.isArray(raw.K) ? raw.K : null;
-  const experimentId = text(Kraw?.[0] ?? field(raw, "experimentId", "experiment_id", "scope.experimentId") ?? (isObject(raw.scope) ? field(raw.scope, "experimentId", "experiment_id") : undefined));
-  const scanTime = timeValue(Kraw?.[1] ?? field(raw, "scanTime", "scan_time", "decisionTime", "decision_time") ?? (isObject(raw.scope) ? field(raw.scope, "scanTime", "scan_time") : undefined));
+  const experimentId = text(Kraw?.[0] ?? field(raw, "experimentId", "experiment_id") ?? (isObject(raw.scope) ? field(raw.scope, "experimentId", "experiment_id") : undefined));
+  const scanTime = timeValue(Kraw?.[1] ?? field(raw, "scanTime", "scan_time") ?? (isObject(raw.scope) ? field(raw.scope, "scanTime", "scan_time") : undefined));
   const symbol = text(Kraw?.[2] ?? field(raw, "symbol"));
   const K = experimentId && scanTime !== null && symbol ? [experimentId, scanTime, symbol] : null;
   const rawExperiment = text(field(raw, "experimentId", "experiment_id") ?? (isObject(raw.scope) ? field(raw.scope, "experimentId", "experiment_id") : undefined));
@@ -248,7 +301,6 @@ function validateRecord(raw, normalized, config, scope) {
   if (availableAt === null) reasons.push("available_at_missing");
   if (decisionTime !== null && endAt !== null) {
     if (endAt <= decisionTime) reasons.push("invalid_time_order");
-    if (endAt - decisionTime > PURGE_MAX_HORIZON_HOURS * HOUR_MS + FIVE_MIN_MS) reasons.push("end_at_exceeds_24h");
   }
   if (endAt !== null && availableAt !== null && availableAt < endAt) reasons.push("available_before_end");
   if (config.cutoff !== null) {
@@ -256,16 +308,16 @@ function validateRecord(raw, normalized, config, scope) {
     if (endAt !== null && endAt > config.cutoff) reasons.push("future_end_at");
     if (availableAt !== null && availableAt > config.cutoff) reasons.push("future_available_at");
     if (asOf !== null && asOf > config.cutoff) reasons.push("future_asof");
-    if (config.declaredScope?.collectionPeriod && raw.collectionPeriod && raw.collectionPeriod !== config.declaredScope.collectionPeriod) hard.push("scope_mismatch");
   }
   if (config.declaredScope) {
     if (config.declaredScope.experimentId && normalized.experimentId && normalized.experimentId !== config.declaredScope.experimentId) hard.push("scope_mismatch");
-    const rawPeriod = text(field(raw, "collectionPeriod", "collection_period", "scope.collectionPeriod") ?? (isObject(raw.scope) ? field(raw.scope, "collectionPeriod", "collection_period") : undefined));
+    const rawPeriod = text(field(raw, "collectionPeriod", "collection_period") ?? (isObject(raw.scope) ? field(raw.scope, "collectionPeriod", "collection_period") : undefined));
     if (rawPeriod && config.declaredScope.collectionPeriod && rawPeriod !== config.declaredScope.collectionPeriod) hard.push("scope_mismatch");
   }
   if (reasons.length || hard.length) return { invalid: true, K: normalized.K, reasons: [...reasons, ...hard], hard };
   const scanId = text(field(raw, "scanId", "scan_id") ?? (isObject(raw.scan) ? field(raw.scan, "scanId", "scan_id") : undefined));
   const candidateId = text(field(raw, "candidateId", "candidate_id"));
+  const split = splitForScan(normalized.scanTime, config.boundaries);
   const normalizedRecord = {
     ...record,
     K: normalized.K,
@@ -287,11 +339,55 @@ function validateRecord(raw, normalized, config, scope) {
     modelFitEligible: true,
     status: "valid",
     grossStatus: raw.status ?? raw.gross?.status ?? "valid",
+    split,
   };
   return { record: normalizedRecord };
 }
 
-function buildScopePlan(scope, entries, config) {
+function holdoutSummaryFromRaws(raws, config) {
+  const blockMap = new Map();
+  let recordCount = 0;
+  const symbols = new Set();
+  const keys = [];
+  let startAt = null;
+  let endAt = null;
+  for (const raw of raws) {
+    if (!isObject(raw)) continue;
+    const Kraw = Array.isArray(raw.K) ? raw.K : null;
+    const experimentId = text(Kraw?.[0] ?? field(raw, "experimentId", "experiment_id")) ?? "unknown";
+    const scanTime = timeValue(Kraw?.[1] ?? field(raw, "scanTime", "scan_time") ?? field(raw, "decisionTime", "decision_time"));
+    const symbol = text(Kraw?.[2] ?? field(raw, "symbol"));
+    recordCount += 1;
+    if (symbol) symbols.add(symbol);
+    if (scanTime !== null) {
+      startAt = startAt === null ? scanTime : Math.min(startAt, scanTime);
+      endAt = endAt === null ? scanTime : Math.max(endAt, scanTime);
+      const blockId = `scan:${experimentId}:${scanTime}`;
+      if (!blockMap.has(blockId)) blockMap.set(blockId, { blockId, scanTime, recordCount: 0, symbols: new Set() });
+      const block = blockMap.get(blockId);
+      block.recordCount += 1;
+      if (symbol) block.symbols.add(symbol);
+    }
+    keys.push(stableStringify(raw));
+  }
+  const sortedBlocks = [...blockMap.values()].sort((left, right) => left.scanTime - right.scanTime || compareText(left.blockId, right.blockId));
+  const blocks = sortedBlocks.map(block => ({ blockId: block.blockId, scanTime: block.scanTime, recordCount: block.recordCount, symbolCount: block.symbols.size }));
+  return {
+    locked: true,
+    status: "locked",
+    redacted: true,
+    startAt,
+    endAt,
+    blockCount: blocks.length,
+    recordCount,
+    symbolCount: symbols.size,
+    blockIds: blocks.map(block => block.blockId),
+    blocks,
+    hash: hash({ version: ANALYSIS_B4_FOLDS_VERSION, holdoutKeys: keys.sort(compareText) }),
+  };
+}
+
+function buildScopePlan(scope, entries, config, holdoutRaws) {
   const issues = [];
   const rejected = [];
   const ignored = [];
@@ -327,19 +423,30 @@ function buildScopePlan(scope, entries, config) {
     }
   }
   const scoreDefinitions = unique(valid.map(record => record.scoreDefinitionId));
-  const asOfs = unique(valid.map(record => record.asOf));
   if (scoreDefinitions.length > 1) issues.push("score_definition_conflict");
-  const singleAsOf = asOfs.length === 1 ? asOfs[0] : config.expectedAsOf ?? null;
+  const asOfs = unique(valid.map(record => record.asOf));
+  const singleAsOf = asOfs.length === 1 ? asOfs[0] : config.expectedAsOf;
   const hardBlocked = issues.length > 0;
   const scopeKey = `${scope.experimentId ?? ""}:${scope.collectionPeriod ?? ""}`;
   const scopeOut = { experimentId: scope.experimentId, collectionPeriod: scope.collectionPeriod };
+  const holdout = holdoutSummaryFromRaws(holdoutRaws ?? [], config);
 
   if (hardBlocked) {
     return {
       scope: scopeOut, status: "BLOCKED", issues: unique(issues).sort(compareText), folds: [],
-      holdout: { locked: true, status: "locked", blocks: [], records: [], blockIds: [], recordCount: 0 },
-      holdoutBlocks: [], holdoutRecords: [], counts: { blocks: 0, independentBlocks: 0, records: 0, eligibleRecords: 0, folds: 0 },
+      holdout, holdoutBlocks: holdout.blocks,
+      counts: { scanGroups: 0, blocks: 0, independentBlocks: null, records: 0, eligibleRecords: 0, folds: 0, holdoutRecordCount: holdout.recordCount, holdoutBlockCount: holdout.blockCount },
       rejected: sortRejected(rejected), ignored: sortRejected(ignored), scoreDefinitionId: null, asOf: null,
+    };
+  }
+  if (config.boundaryError) {
+    return {
+      scope: scopeOut, status: "ABSTAIN", issues: unique([...issues, ...config.issues.filter(issue => issue.startsWith("predeclared_boundaries_"))]).sort(compareText),
+      abstainReasons: config.issues.filter(issue => issue.startsWith("predeclared_boundaries_")).sort(compareText), folds: [],
+      holdout, holdoutBlocks: holdout.blocks,
+      counts: { scanGroups: 0, blocks: 0, independentBlocks: null, records: valid.length, eligibleRecords: valid.length, folds: 0, holdoutRecordCount: holdout.recordCount, holdoutBlockCount: holdout.blockCount },
+      rejected: sortRejected(rejected), ignored: sortRejected(ignored),
+      scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf ?? null,
     };
   }
 
@@ -349,7 +456,7 @@ function buildScopePlan(scope, entries, config) {
     if (!blocksByKey.has(blockKey)) {
       blocksByKey.set(blockKey, {
         blockId: `scan:${record.experimentId}:${record.scanTime}`,
-        experimentId: record.experimentId, scanTime: record.scanTime, scanId: record.scanId ?? null, records: [],
+        experimentId: record.experimentId, scanTime: record.scanTime, scanId: record.scanId ?? null, records: [], split: record.split,
       });
     }
     const block = blocksByKey.get(blockKey);
@@ -358,115 +465,78 @@ function buildScopePlan(scope, entries, config) {
       hardBlocked = true;
     }
     if (!block.scanId && record.scanId) block.scanId = record.scanId;
+    if (block.split !== record.split) issues.push("split_conflict");
     block.records.push(record);
   }
   if (hardBlocked) {
     return {
       scope: scopeOut, status: "BLOCKED", issues: unique(issues).sort(compareText), folds: [],
-      holdout: { locked: true, status: "locked", blocks: [], records: [], blockIds: [], recordCount: 0 },
-      holdoutBlocks: [], holdoutRecords: [], counts: { blocks: blocksByKey.size, independentBlocks: blocksByKey.size, records: valid.length, eligibleRecords: valid.length, folds: 0 },
-      rejected: sortRejected(rejected), ignored: sortRejected(ignored), scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf,
+      holdout, holdoutBlocks: holdout.blocks,
+      counts: { scanGroups: blocksByKey.size, blocks: blocksByKey.size, independentBlocks: null, records: valid.length, eligibleRecords: valid.length, folds: 0, holdoutRecordCount: holdout.recordCount, holdoutBlockCount: holdout.blockCount },
+      rejected: sortRejected(rejected), ignored: sortRejected(ignored), scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf ?? null,
     };
   }
 
-  const blocks = [...blocksByKey.values()].sort((left, right) => left.scanTime - right.scanTime || compareText(left.blockId, right.blockId));
-  const blockCount = blocks.length;
-  const holdoutCount = blockHoldoutCount(blockCount, config.holdout);
-  const holdoutBlocks = blocks.slice(blockCount - holdoutCount);
-  const workingBlocks = blocks.slice(0, blockCount - holdoutCount);
-  const holdoutRecords = sortRecords(holdoutBlocks.flatMap(block => block.records));
-  const holdoutSummary = {
-    locked: true, status: "locked",
-    blocks: holdoutBlocks.map(summaryBlock),
-    blockIds: holdoutBlocks.map(block => block.blockId),
-    records: holdoutRecords,
-    recordCount: holdoutRecords.length,
-    startAt: holdoutRecords.length ? Math.min(...holdoutRecords.map(record => record.decisionTime)) : null,
-  };
-
+  const allBlocks = [...blocksByKey.values()].sort((left, right) => left.scanTime - right.scanTime || compareText(left.blockId, right.blockId));
+  const trainBlocks = allBlocks.filter(block => block.split === "train");
+  const validationBlocks = allBlocks.filter(block => block.split === "validation");
+  const testBlocks = allBlocks.filter(block => block.split === "test");
   const baseCounts = {
-    blocks: blockCount, independentBlocks: blockCount,
-    eligibleRecords: valid.length, records: valid.length,
-    holdoutBlocks: holdoutBlocks.length, holdoutRecords: holdoutRecords.length,
+    scanGroups: allBlocks.length,
+    blocks: allBlocks.length,
+    independentBlocks: null,
+    eligibleRecords: valid.length,
+    records: valid.length,
+    holdoutBlockCount: holdout.blockCount,
+    holdoutRecordCount: holdout.recordCount,
     folds: 0,
   };
-
-  if (workingBlocks.length < 3) {
-    return {
-      scope: scopeOut, status: "ABSTAIN", issues: unique([...issues, "insufficient_independent_blocks"]).sort(compareText),
-      abstainReasons: ["insufficient_independent_blocks"], folds: [],
-      holdout: holdoutSummary, holdoutBlocks: holdoutBlocks.map(summaryBlock), holdoutRecords,
-      counts: baseCounts, rejected: sortRejected(rejected), ignored: sortRejected(ignored),
-      scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf,
-    };
-  }
-
-  const M = workingBlocks.length;
-  let testCount = integer(field(scope, "testBlocks")) ?? Math.max(1, Math.floor(M * 0.2));
-  let validationCount = Math.max(1, Math.floor(M * 0.2));
-  while (testCount + validationCount > M - 1) {
-    if (testCount >= validationCount && testCount > 1) testCount -= 1;
-    else if (validationCount > 1) validationCount -= 1;
-    else break;
-  }
-  if (testCount + validationCount > M - 1) {
-    return {
-      scope: scopeOut, status: "ABSTAIN", issues: unique([...issues, "insufficient_independent_blocks"]).sort(compareText),
-      abstainReasons: ["insufficient_independent_blocks"], folds: [],
-      holdout: holdoutSummary, holdoutBlocks: holdoutBlocks.map(summaryBlock), holdoutRecords,
-      counts: baseCounts, rejected: sortRejected(rejected), ignored: sortRejected(ignored),
-      scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf,
-    };
-  }
-  const trainCount = M - validationCount - testCount;
-  const trainBlocks = workingBlocks.slice(0, trainCount);
-  const validationBlocks = workingBlocks.slice(trainCount, trainCount + validationCount);
-  const testBlocks = workingBlocks.slice(trainCount + validationCount);
-
-  const earliest = blockRecords => {
-    const records = blockRecords.flatMap(block => block.records);
-    return records.length ? Math.min(...records.map(record => record.decisionTime)) : null;
-  };
-  const trainStartAt = earliest(trainBlocks);
-  const validationStartAt = earliest(validationBlocks);
-  const testStartAt = earliest(testBlocks);
-  const holdoutStartAt = holdoutSummary.startAt;
+  const abstain = (reasons) => ({
+    scope: scopeOut, status: "ABSTAIN", issues: unique([...issues, ...reasons]).sort(compareText),
+    abstainReasons: unique(reasons).sort(compareText), folds: [],
+    holdout, holdoutBlocks: holdout.blocks,
+    counts: baseCounts, rejected: sortRejected(rejected), ignored: sortRejected(ignored),
+    scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf ?? null,
+  });
+  if (holdout.recordCount === 0) return abstain(["insufficient_holdout"]);
+  if (!trainBlocks.length) return abstain(["insufficient_train_blocks"]);
+  if (!validationBlocks.length) return abstain(["insufficient_validation_blocks"]);
+  if (!testBlocks.length) return abstain(["insufficient_test_blocks"]);
 
   const applyPurge = (records, laterStart, reason) => {
     const kept = [];
     for (const record of records) {
-      if (laterStart !== null && !purgeAllowed(record, laterStart)) {
+      if (!purgeAllowed(record, laterStart)) {
         reject(rejected, record.K, record, [reason, "purge_overlap"]);
       } else kept.push(record);
     }
     return sortRecords(kept);
   };
 
-  const train = applyPurge(trainBlocks.flatMap(block => block.records), validationStartAt, "leakage_rejected");
-  const validation = applyPurge(validationBlocks.flatMap(block => block.records), testStartAt, "leakage_rejected");
-  const test = applyPurge(testBlocks.flatMap(block => block.records), holdoutStartAt, "leakage_rejected");
+  const train = applyPurge(trainBlocks.flatMap(block => block.records), config.boundaries.validationStartAt, "leakage_rejected");
+  const validation = applyPurge(validationBlocks.flatMap(block => block.records), config.boundaries.testStartAt, "leakage_rejected");
+  const test = applyPurge(testBlocks.flatMap(block => block.records), config.boundaries.holdoutStartAt, "leakage_rejected");
 
   if (!train.length || !validation.length || !test.length) {
     const reasons = [];
     if (!train.length) reasons.push("insufficient_train_after_purge");
     if (!validation.length) reasons.push("insufficient_validation_after_purge");
     if (!test.length) reasons.push("insufficient_test_after_purge");
-    return {
-      scope: scopeOut, status: "ABSTAIN", issues: unique([...issues, ...reasons]).sort(compareText),
-      abstainReasons: unique(reasons).sort(compareText), folds: [],
-      holdout: holdoutSummary, holdoutBlocks: holdoutBlocks.map(summaryBlock), holdoutRecords,
-      counts: { ...baseCounts, trainRecords: train.length, validationRecords: validation.length, testRecords: test.length },
-      rejected: sortRejected(rejected), ignored: sortRejected(ignored),
-      scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf,
-    };
+    return abstain(reasons);
   }
+
+  const earliest = records => (records.length ? Math.min(...records.map(record => record.decisionTime)) : null);
+  const trainStartAt = earliest(train);
+  const validationStartAt = earliest(validation);
+  const testStartAt = earliest(test);
+  const holdoutStartAt = holdout.startAt;
 
   const fold = {
     foldId: `${scopeKey}:fold-1`,
     scope: scopeOut,
     horizonHours: FOLD_HORIZON_HOURS,
     scoreDefinitionId: scoreDefinitions[0] ?? null,
-    asOf: singleAsOf,
+    asOf: singleAsOf ?? null,
     trainStartAt,
     validationStartAt,
     testStartAt,
@@ -490,23 +560,27 @@ function buildScopePlan(scope, entries, config) {
       trainSymbols: new Set(train.map(record => record.symbol)).size,
       validationSymbols: new Set(validation.map(record => record.symbol)).size,
       testSymbols: new Set(test.map(record => record.symbol)).size,
-      independentBlocks: trainBlocks.length + validationBlocks.length + testBlocks.length,
+      scanGroups: trainBlocks.length + validationBlocks.length + testBlocks.length,
+      independentBlocks: null,
+      independenceClaimed: false,
     },
     purge: {
       gapMs: PURGE_GAP_MS,
       maxHorizonHours: PURGE_MAX_HORIZON_HOURS,
       fiveMinMs: FIVE_MIN_MS,
+      minimumEmbargo: true,
       rule: "decisionTime < start - 24h - 5m && endAt < start && availableAt < start",
     },
+    boundaries: clone(config.boundaries),
   };
 
   return {
     scope: scopeOut, status: "OK", issues: unique(issues).sort(compareText),
     folds: [fold],
-    holdout: holdoutSummary, holdoutBlocks: holdoutBlocks.map(summaryBlock), holdoutRecords,
+    holdout, holdoutBlocks: holdout.blocks,
     counts: { ...baseCounts, folds: 1, trainRecords: train.length, validationRecords: validation.length, testRecords: test.length },
     rejected: sortRejected(rejected), ignored: sortRejected(ignored),
-    scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf,
+    scoreDefinitionId: scoreDefinitions[0] ?? null, asOf: singleAsOf ?? null,
   };
 }
 function sortRejected(list) {
@@ -521,14 +595,35 @@ export function makePurgedFolds(input, options = {}) {
   const globalRejected = [];
   const globalIgnored = [];
   const buckets = new Map();
+  const holdoutBuckets = new Map();
   const kScope = new Map();
+
+  const ensureBucket = scope => {
+    const scopeKey = `${scope.experimentId ?? ""}:${scope.collectionPeriod ?? ""}`;
+    if (!buckets.has(scopeKey)) buckets.set(scopeKey, { scope, entries: [] });
+    if (!holdoutBuckets.has(scopeKey)) holdoutBuckets.set(scopeKey, { scope, raws: [] });
+    return scopeKey;
+  };
 
   for (const raw of records) {
     if (!isObject(raw)) {
       reject(globalRejected, null, raw, ["invalid_record"]);
       continue;
     }
-    const normalized = normalizeRawRecord(raw, config);
+    const preliminary = normalizeRawRecord(raw);
+    const rawScanTime = timeValue(field(raw, "scanTime", "scan_time") ?? (Array.isArray(raw.K) ? raw.K[1] : undefined) ?? field(raw, "decisionTime", "decision_time"));
+    if (inHoldoutWindow(rawScanTime ?? preliminary.scanTime, config.boundaries)) {
+      const rawPeriod = text(field(raw, "collectionPeriod", "collection_period"));
+      const scope = {
+        experimentId: preliminary.experimentId ?? config.declaredScope?.experimentId ?? "unknown",
+        collectionPeriod: rawPeriod ?? config.declaredScope?.collectionPeriod ?? null,
+      };
+      const scopeKey = `${scope.experimentId}:${scope.collectionPeriod ?? ""}`;
+      if (!holdoutBuckets.has(scopeKey)) holdoutBuckets.set(scopeKey, { scope, raws: [] });
+      holdoutBuckets.get(scopeKey).raws.push(raw);
+      continue;
+    }
+    const normalized = preliminary;
     const horizon = integer(field(raw, "horizonHours", "horizon_hours"));
     if (horizon !== null && horizon !== FOLD_HORIZON_HOURS) {
       ignore(globalIgnored, normalized.K, raw, ["horizon_not_4h"]);
@@ -570,7 +665,14 @@ export function makePurgedFolds(input, options = {}) {
       continue;
     }
     kScope.set(kKey, scopeKey);
-    if (!buckets.has(scopeKey)) buckets.set(scopeKey, { scope, entries: [] });
+    ensureBucket(scope);
+    if (!config.boundaryError) {
+      const split = splitForScan(normalized.scanTime, config.boundaries);
+      if (split === "out_of_range") {
+        reject(globalRejected, normalized.K, raw, ["out_of_predeclared_range"]);
+        continue;
+      }
+    }
     const validation = validateRecord(raw, normalized, config, scope);
     if (validation.ignored) {
       ignore(globalIgnored, validation.K, raw, validation.reasons);
@@ -584,33 +686,39 @@ export function makePurgedFolds(input, options = {}) {
     buckets.get(scopeKey).entries.push({ record: validation.record, raw });
   }
 
+  for (const [scopeKey, holdoutBucket] of holdoutBuckets.entries()) {
+    if (!buckets.has(scopeKey)) buckets.set(scopeKey, { scope: holdoutBucket.scope, entries: [] });
+  }
   if (!buckets.size && !globalRejected.length && !records.length) globalIssues.push("no_records");
 
   const plans = [];
-  for (const bucket of buckets.values()) {
-    const plan = buildScopePlan(bucket.scope, bucket.entries, config);
+  for (const [scopeKey, bucket] of buckets.entries()) {
+    const holdoutRaws = holdoutBuckets.get(scopeKey)?.raws ?? [];
+    const plan = buildScopePlan(bucket.scope, bucket.entries, config, holdoutRaws);
     plans.push(plan);
     globalIssues.push(...plan.issues);
     globalRejected.push(...plan.rejected);
     globalIgnored.push(...plan.ignored);
   }
 
-  const hardIssue = globalIssues.some(issue => ["input_blocked", "cutoff_invalid", "asof_invalid", "score_definition_unverified", "asof_unverified", "identity_conflict", "scope_conflict", "scope_mismatch", "conflicting_duplicate", "score_definition_conflict", "asof_conflict", "scan_id_conflict", "label_direction_conflict"].includes(issue));
+  const hardIssue = globalIssues.some(issue => ["input_blocked", "cutoff_invalid", "asof_invalid", "score_definition_unverified", "asof_unverified", "identity_conflict", "scope_conflict", "scope_mismatch", "conflicting_duplicate", "score_definition_conflict", "scan_id_conflict", "label_direction_conflict", "split_conflict"].includes(issue));
   let status;
   if (hardIssue || plans.some(plan => plan.status === "BLOCKED")) status = "BLOCKED";
-  else if (!plans.length || plans.some(plan => plan.status !== "OK")) status = "ABSTAIN";
+  else if (config.boundaryError || !plans.length || plans.some(plan => plan.status !== "OK")) status = "ABSTAIN";
   else status = "OK";
 
   const folds = status === "OK" ? plans.flatMap(plan => plan.folds) : [];
-  const allHoldoutRecords = plans.length ? plans.flatMap(plan => plan.holdoutRecords) : [];
   const allHoldoutBlocks = plans.flatMap(plan => plan.holdoutBlocks);
   const holdoutSummary = plans.length === 1 ? plans[0].holdout : {
-    locked: true, status: "locked",
+    locked: true, status: "locked", redacted: true,
+    startAt: plans.length ? Math.min(...plans.map(plan => plan.holdout.startAt).filter(value => value !== null)) : null,
+    endAt: plans.length ? Math.max(...plans.map(plan => plan.holdout.endAt).filter(value => value !== null)) : null,
+    blockCount: plans.reduce((sum, plan) => sum + plan.holdout.blockCount, 0),
+    recordCount: plans.reduce((sum, plan) => sum + plan.holdout.recordCount, 0),
+    symbolCount: plans.reduce((sum, plan) => sum + plan.holdout.symbolCount, 0),
+    blockIds: plans.flatMap(plan => plan.holdout.blockIds),
     blocks: allHoldoutBlocks,
-    blockIds: allHoldoutBlocks.map(block => block.blockId),
-    records: allHoldoutRecords,
-    recordCount: allHoldoutRecords.length,
-    startAt: allHoldoutRecords.length ? Math.min(...allHoldoutRecords.map(record => record.decisionTime)) : null,
+    hash: hash({ version: ANALYSIS_B4_FOLDS_VERSION, plans: plans.map(plan => plan.holdout.hash) }),
   };
 
   const sortedRejected = sortRejected(globalRejected);
@@ -626,6 +734,7 @@ export function makePurgedFolds(input, options = {}) {
     horizonHours: FOLD_HORIZON_HOURS,
     purgeGapMs: PURGE_GAP_MS,
     cutoff: config.cutoff,
+    boundaries: config.boundaries,
     scoreDefinitionId: config.expectedScoreDefinitionId,
     asOf: config.expectedAsOf,
     status,
@@ -651,8 +760,7 @@ export function makePurgedFolds(input, options = {}) {
         validationBlockIds: fold.validationBlockIds,
         testBlockIds: fold.testBlockIds,
       })),
-      holdout: plan.holdoutRecords.map(recordKey),
-      holdoutBlocks: plan.holdout.blockIds,
+      holdout: { hash: plan.holdout.hash, blockIds: plan.holdout.blockIds, recordCount: plan.holdout.recordCount, startAt: plan.holdout.startAt, endAt: plan.holdout.endAt },
       rejected: plan.rejected.map(item => ({ K: item.K, reasonCodes: item.reasonCodes })),
       ignored: plan.ignored.map(item => ({ K: item.K, reasonCodes: item.reasonCodes })),
     })),
@@ -671,17 +779,20 @@ export function makePurgedFolds(input, options = {}) {
       gapMs: PURGE_GAP_MS,
       maxHorizonHours: PURGE_MAX_HORIZON_HOURS,
       fiveMinMs: FIVE_MIN_MS,
+      minimumEmbargo: true,
       rule: "decisionTime < start - 24h - 5m && endAt < start && availableAt < start",
     },
+    boundaries: config.boundaries,
     scope: singleScope,
     scopes: plans.map(plan => plan.scope),
     plans,
     folds,
     holdout: holdoutSummary,
     holdoutBlocks: allHoldoutBlocks,
-    holdoutRecords: allHoldoutRecords,
-    independentBlocks: plans.reduce((sum, plan) => sum + (plan.counts.independentBlocks ?? 0), 0),
+    scanGroups: plans.reduce((sum, plan) => sum + (plan.counts.scanGroups ?? 0), 0),
     blockCount: plans.reduce((sum, plan) => sum + (plan.counts.blocks ?? 0), 0),
+    independentBlocks: null,
+    independenceClaimed: false,
     recordCount: plans.reduce((sum, plan) => sum + (plan.counts.records ?? 0), 0),
     eligibleRecordCount: plans.reduce((sum, plan) => sum + (plan.counts.eligibleRecords ?? 0), 0),
     scoreDefinitionId: plans.length ? unique(plans.map(plan => plan.scoreDefinitionId).filter(Boolean))[0] ?? null : null,
@@ -694,13 +805,14 @@ export function makePurgedFolds(input, options = {}) {
     excluded: sortedRejected,
     ignored: sortedIgnored,
     counts: {
+      scanGroups: plans.reduce((sum, plan) => sum + (plan.counts.scanGroups ?? 0), 0),
       blocks: plans.reduce((sum, plan) => sum + (plan.counts.blocks ?? 0), 0),
-      independentBlocks: plans.reduce((sum, plan) => sum + (plan.counts.independentBlocks ?? 0), 0),
+      independentBlocks: null,
       records: plans.reduce((sum, plan) => sum + (plan.counts.records ?? 0), 0),
       eligibleRecords: plans.reduce((sum, plan) => sum + (plan.counts.eligibleRecords ?? 0), 0),
       folds: folds.length,
       holdoutBlocks: allHoldoutBlocks.length,
-      holdoutRecords: allHoldoutRecords.length,
+      holdoutRecords: holdoutSummary.recordCount,
       rejected: sortedRejected.length,
       ignored: sortedIgnored.length,
     },
@@ -712,8 +824,10 @@ export function makePurgedFolds(input, options = {}) {
     canChangePolicy: false,
     limitations: [
       "Yalnız 4h gross Y ve modelFitEligible pooled K kayıtları kullanılır; strateji kayıtları birleştirilmez.",
-      "Aynı scan grubu tek bağımsız bloktur; 30 sembol tek scan 30 bağımsız blok sayılmaz.",
-      "Kilitli holdout train/validation/test içine girmez; purge penceresi 24h + 5m'dir.",
+      "Scan grupları bağımsız blok olarak iddia edilmez; 30 sembol tek scan 30 bağımsız blok sayılmaz.",
+      "Train/validation/test/holdout sınırları önceden sabit UTC zamanlarıdır; veri dağılımından otomatik seçilmez.",
+      "Kilitli holdout varsayılan çıktıda yalnız metadata, sayım ve hash olarak görünür; kayıt/Y/G değerleri dışa çıkmaz.",
+      "Embargo 24h + 5m sabit minimumdur; daha uzun endAt gerçek endAt ve availableAt purge kontrolüyle değerlendirilir.",
       "Bu modül model eğitmez, emir üretmez, portföy veya canlı sistemlere bağlanmaz. canTrade ve canChangePolicy false'dır.",
     ],
   };

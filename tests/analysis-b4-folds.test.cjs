@@ -8,6 +8,12 @@ const FIVE_MIN = 300_000;
 const GAP = 24 * HOUR + FIVE_MIN;
 const STEP = 26 * HOUR;
 const D0 = Date.UTC(2026, 0, 1);
+const BOUNDARIES = Object.freeze({
+  validationStartAt: D0 + 4 * STEP,
+  testStartAt: D0 + 5 * STEP,
+  holdoutStartAt: D0 + 6 * STEP,
+  holdoutEndAt: D0 + 8 * STEP,
+});
 let modulePromise;
 async function folds() {
   if (!modulePromise) modulePromise = import(pathToFileURL(path.resolve("server/analysis-b4-folds.mjs")).href);
@@ -50,7 +56,7 @@ function makeDataset(scanCount = 8, symbols = ["AAA", "BBB"], extra = {}) {
   }
   return records;
 }
-const options = { scoreDefinitionId: "score-v1", cutoff: D0 + 40 * STEP };
+const options = { scoreDefinitionId: "score-v1", cutoff: D0 + 40 * STEP, boundaries: BOUNDARIES };
 
 test("B4.4a temel kronolojik train/validation/test ve kilitli holdout planı", async () => {
   const { makePurgedFolds } = await folds();
@@ -74,14 +80,65 @@ test("B4.4a temel kronolojik train/validation/test ve kilitli holdout planı", a
     seen.add(key);
   }
   assert.equal(report.holdout.locked, true);
-  assert.ok(report.holdoutRecords.length > 0);
-  for (const record of report.holdoutRecords) {
+  assert.equal(report.holdout.redacted, true);
+  assert.equal(report.holdout.recordCount, 4);
+  assert.equal(report.holdout.blockCount, 2);
+  assert.equal(/^[0-9a-f]{64}$/.test(report.holdout.hash), true);
+  assert.equal(report.holdout.records, undefined);
+  assert.equal(report.holdoutRecords, undefined);
+  for (const record of records.filter(item => item.scanTime >= BOUNDARIES.holdoutStartAt)) {
     assert.equal(seen.has(JSON.stringify(record.K)), false);
-    assert.ok(record.scanTime >= fold.holdoutStartAt);
   }
+  assert.equal(report.independentBlocks, null);
+  assert.equal(report.independenceClaimed, false);
   assert.equal(report.canTrade, false);
   assert.equal(report.canChangePolicy, false);
   assert.equal(report.modelFitted, false);
+});
+
+test("B4.4a kilitli holdout çıktısı yalnız metadata/sayım/hash içerir", async () => {
+  const { makePurgedFolds } = await folds();
+  const records = makeDataset(8, ["AAA"]).map(record => {
+    if (record.scanTime < BOUNDARIES.holdoutStartAt) return record;
+    return { ...record, symbol: "HOLD_SECRET_SYM", G: 987654321.123, Y: false, note: "HOLD_SECRET_NOTE" };
+  });
+  const report = makePurgedFolds(records, options);
+  assert.equal(report.status, "OK");
+  const serialized = JSON.stringify(report);
+  assert.equal(serialized.includes("987654321"), false);
+  assert.equal(serialized.includes("HOLD_SECRET_SYM"), false);
+  assert.equal(serialized.includes("HOLD_SECRET_NOTE"), false);
+  assert.equal(report.holdout.records, undefined);
+  assert.equal(report.holdoutRecords, undefined);
+  assert.ok(report.holdout.recordCount > 0);
+  assert.ok(report.holdout.blocks.every(block => block.K === undefined && block.symbols === undefined));
+  assert.ok(report.plans.every(plan => plan.holdoutRecords === undefined));
+  assert.ok(report.rejected.every(item => !JSON.stringify(item).includes("HOLD_SECRET")));
+});
+
+test("B4.4a önceden sabit UTC sınırları zorunludur; holdout dağılımdan seçilmez", async () => {
+  const { makePurgedFolds } = await folds();
+  const records = makeDataset(8, ["AAA"]);
+  const missing = makePurgedFolds(records, { scoreDefinitionId: "score-v1", cutoff: D0 + 40 * STEP });
+  assert.equal(missing.status, "ABSTAIN");
+  assert.deepEqual(missing.folds, []);
+  assert.ok(missing.issues.includes("predeclared_boundaries_missing"));
+  assert.equal(missing.holdout.recordCount, 0);
+  assert.equal(missing.holdout.records, undefined);
+
+  const invalid = makePurgedFolds(records, {
+    scoreDefinitionId: "score-v1", cutoff: D0 + 40 * STEP,
+    boundaries: { validationStartAt: D0 + 5 * STEP, testStartAt: D0 + 4 * STEP, holdoutStartAt: D0 + 6 * STEP },
+  });
+  assert.equal(invalid.status, "ABSTAIN");
+  assert.ok(invalid.issues.includes("predeclared_boundaries_invalid"));
+
+  const extras = [...records, baseRecord(9, "OUTSIDE")];
+  const report = makePurgedFolds(extras, options);
+  assert.equal(report.status, "OK");
+  const allFold = report.folds[0].train.concat(report.folds[0].validation, report.folds[0].test);
+  assert.equal(allFold.some(record => record.symbol === "OUTSIDE"), false);
+  assert.equal(report.rejected.some(item => item.reasonCodes.includes("out_of_predeclared_range")), true);
 });
 
 test("B4.4a 4h gross Y ve pooled K dışı kayıtlar birleştirilmez", async () => {
@@ -95,7 +152,7 @@ test("B4.4a 4h gross Y ve pooled K dışı kayıtlar birleştirilmez", async () 
   assert.equal(symbols.has("CCC"), false);
   assert.equal(report.ignored.some(item => item.reasonCodes.includes("strategy_record_not_pooled")), true);
   assert.equal(report.ignored.some(item => item.reasonCodes.includes("horizon_not_4h")), true);
-  const all = [...report.folds.flatMap(fold => fold.train.concat(fold.validation, fold.test)), ...report.holdoutRecords];
+  const all = report.folds[0].train.concat(report.folds[0].validation, report.folds[0].test);
   assert.ok(all.every(record => Array.isArray(record.K) && record.K.length === 3 && record.C === null));
 });
 
@@ -141,11 +198,34 @@ test("B4.4a test başlangıcı purge sınırı: decisionTime < v-24h-5m, endAt <
   assert.equal(inSplit(availableReport, "validation"), false);
 });
 
-test("B4.4a geç etiket, >24h endAt ve overlap reddi", async () => {
+test("B4.4a uzun endAt gerçek bitiş ve availableAt purge kontrolüyle ele alınır", async () => {
+  const { makePurgedFolds } = await folds();
+  const base = makeDataset(8, ["AAA"]);
+  const trainScan = base[0].scanTime;
+  const longValid = clone(base);
+  const validRecord = longValid.find(record => record.scanTime === trainScan);
+  validRecord.endAt = validRecord.decisionTime + 48 * HOUR;
+  validRecord.availableAt = validRecord.endAt + 1;
+  const validReport = makePurgedFolds(longValid, options);
+  assert.equal(validReport.status, "OK");
+  assert.equal(validReport.folds[0].train.some(record => record.scanTime === trainScan), true);
+  assert.equal(validReport.rejected.some(item => item.reasonCodes.includes("end_at_exceeds_24h")), false);
+
+  const overlapScan = base.find(record => record.scanTime === D0 + 3 * STEP).scanTime;
+  const longOverlap = clone(base);
+  const overlapRecord = longOverlap.find(record => record.scanTime === overlapScan);
+  overlapRecord.endAt = overlapRecord.decisionTime + 30 * HOUR;
+  overlapRecord.availableAt = overlapRecord.endAt + 1;
+  const overlapReport = makePurgedFolds(longOverlap, options);
+  assert.equal(overlapReport.folds.some(fold => fold.train.some(record => record.scanTime === overlapScan)), false);
+  assert.equal(overlapReport.rejected.some(item => item.K[1] === overlapScan && item.reasonCodes.includes("purge_overlap")), true);
+});
+
+test("B4.4a geç etiket, eksik zaman ve overlap fail closed", async () => {
   const { makePurgedFolds } = await folds();
   const base = makeDataset(8, ["AAA"]);
   const v = makePurgedFolds(base, options).folds[0].testStartAt;
-  const targetScan = base.find(record => record.scanTime === D0 + 3 * STEP)?.scanTime;
+  const targetScan = base.find(record => record.scanTime === D0 + 3 * STEP).scanTime;
 
   const late = clone(base);
   const lateRecord = late.find(record => record.scanTime === targetScan);
@@ -154,39 +234,47 @@ test("B4.4a geç etiket, >24h endAt ve overlap reddi", async () => {
   assert.equal(lateReport.folds.some(fold => fold.train.some(record => record.scanTime === targetScan)), false);
   assert.equal(lateReport.rejected.some(item => item.K[1] === targetScan), true);
 
-  const tooLong = clone(base);
-  const longRecord = tooLong.find(record => record.scanTime === targetScan);
-  longRecord.endAt = longRecord.decisionTime + 24 * HOUR + FIVE_MIN + 1;
-  longRecord.availableAt = longRecord.endAt + 1;
-  const longReport = makePurgedFolds(tooLong, options);
-  assert.equal(longReport.folds.some(fold => fold.train.some(record => record.scanTime === targetScan)), false);
-  assert.equal(longReport.rejected.some(item => item.reasonCodes.includes("end_at_exceeds_24h")), true);
-
   const overlap = clone(base);
   const overlapRecord = overlap.find(record => record.scanTime === targetScan);
-  const validationStart = makePurgedFolds(base, options).folds[0].validationStartAt;
+  const validationStart = BOUNDARIES.validationStartAt;
   overlapRecord.decisionTime = validationStart - 20 * HOUR;
   overlapRecord.endAt = overlapRecord.decisionTime + 4 * HOUR;
   overlapRecord.availableAt = overlapRecord.endAt + 1;
   const overlapReport = makePurgedFolds(overlap, options);
   assert.equal(overlapReport.folds.some(fold => fold.train.some(record => record.scanTime === targetScan)), false);
   assert.equal(overlapReport.rejected.some(item => item.reasonCodes.includes("leakage_rejected")), true);
+
+  const missing = clone(base);
+  delete missing[0].decisionTime;
+  delete missing[0].endAt;
+  delete missing[0].availableAt;
+  const missingReport = makePurgedFolds(missing, options);
+  assert.equal(missingReport.rejected.some(item => item.reasonCodes.includes("decision_time_missing") && item.reasonCodes.includes("end_at_missing") && item.reasonCodes.includes("available_at_missing")), true);
+
+  const allMissing = makeDataset(8, ["AAA"]).map(record => {
+    const copy = clone(record);
+    delete copy.availableAt;
+    return copy;
+  });
+  const allMissingReport = makePurgedFolds(allMissing, options);
+  assert.equal(allMissingReport.status, "ABSTAIN");
+  assert.deepEqual(allMissingReport.folds, []);
 });
 
 test("B4.4a future leakage kayıtları reddedilir ve plana girmez", async () => {
   const { makePurgedFolds } = await folds();
   const base = makeDataset(8, ["AAA"]);
   const futureCutoff = D0 + 10 * HOUR;
-  const report = makePurgedFolds(base, { scoreDefinitionId: "score-v1", cutoff: futureCutoff });
+  const report = makePurgedFolds(base, { scoreDefinitionId: "score-v1", cutoff: futureCutoff, boundaries: BOUNDARIES });
   assert.equal(report.status, "ABSTAIN");
   assert.deepEqual(report.folds, []);
   assert.ok(report.rejected.some(item => item.reasonCodes.some(reason => reason.startsWith("future_"))));
 
   const oneFuture = clone(base);
-  const last = oneFuture.reduce((left, right) => (left.scanTime > right.scanTime ? left : right));
-  last.availableAt = D0 + 40 * STEP + HOUR;
+  const working = oneFuture.find(record => record.scanTime === D0 + 3 * STEP);
+  working.availableAt = D0 + 40 * STEP + HOUR;
   const report2 = makePurgedFolds(oneFuture, options);
-  assert.equal(report2.rejected.some(item => item.K[1] === last.K[1] && item.reasonCodes.includes("future_available_at")), true);
+  assert.equal(report2.rejected.some(item => item.K[1] === working.K[1] && item.reasonCodes.includes("future_available_at")), true);
 });
 
 test("B4.4a duplicate dedup, conflict BLOCKED ve eksik alan reddi", async () => {
@@ -205,12 +293,6 @@ test("B4.4a duplicate dedup, conflict BLOCKED ve eksik alan reddi", async () => 
   assert.deepEqual(conflictReport.folds, []);
   assert.ok(conflictReport.issues.includes("conflicting_duplicate"));
 
-  const missing = clone(base);
-  delete missing[0].decisionTime;
-  delete missing[0].endAt;
-  const missingReport = makePurgedFolds(missing, options);
-  assert.equal(missingReport.rejected.some(item => item.reasonCodes.includes("decision_time_missing") && item.reasonCodes.includes("end_at_missing")), true);
-
   const ineligible = makeDataset(8, ["AAA"], { modelFitEligible: false });
   const ineligibleReport = makePurgedFolds(ineligible, options);
   assert.equal(ineligibleReport.status, "ABSTAIN");
@@ -224,10 +306,11 @@ test("B4.4a 30 sembol tek scan bağımsız 30 blok değildir ve yetersiz veride 
   const records = symbols.map(symbol => baseRecord(0, symbol));
   const report = makePurgedFolds(records, options);
   assert.equal(report.status, "ABSTAIN");
-  assert.equal(report.independentBlocks, 1);
+  assert.equal(report.scanGroups, 1);
+  assert.equal(report.independentBlocks, null);
+  assert.equal(report.independenceClaimed, false);
   assert.deepEqual(report.folds, []);
-  assert.ok(report.issues.includes("insufficient_independent_blocks"));
-  assert.equal(report.rejected.length, 0);
+  assert.ok(report.issues.some(issue => issue.startsWith("insufficient_")));
 });
 
 test("B4.4a scope ayrımı: farklı scope kayıtları aynı folda karışmaz", async () => {
@@ -237,7 +320,7 @@ test("B4.4a scope ayrımı: farklı scope kayıtları aynı folda karışmaz", a
     ...record,
     K: ["exp-other", record.scanTime, record.symbol],
   }));
-  const report = makePurgedFolds([...scopeA, ...scopeB], { scoreDefinitionId: "score-v1" });
+  const report = makePurgedFolds([...scopeA, ...scopeB], { scoreDefinitionId: "score-v1", boundaries: BOUNDARIES });
   assert.equal(report.status, "OK");
   assert.equal(report.plans.length, 2);
   assert.equal(report.folds.length, 2);
@@ -247,9 +330,10 @@ test("B4.4a scope ayrımı: farklı scope kayıtları aynı folda karışmaz", a
     assert.ok(own.every(record => record.experimentId === fold.scope.experimentId && record.collectionPeriod === fold.scope.collectionPeriod));
   }
   for (const plan of report.plans) {
-    assert.ok(plan.holdoutRecords.every(record => record.experimentId === plan.scope.experimentId && record.collectionPeriod === plan.scope.collectionPeriod));
+    assert.equal(plan.holdout.records, undefined);
+    assert.ok(plan.holdout.recordCount > 0);
   }
-  const declared = makePurgedFolds([...scopeA, ...scopeB], { scoreDefinitionId: "score-v1", scope: { experimentId: "exp-b4", collectionPeriod: "period-1" } });
+  const declared = makePurgedFolds([...scopeA, ...scopeB], { scoreDefinitionId: "score-v1", boundaries: BOUNDARIES, scope: { experimentId: "exp-b4", collectionPeriod: "period-1" } });
   assert.ok(declared.rejected.some(item => item.reasonCodes.includes("scope_mismatch")));
   assert.ok(declared.folds.every(fold => fold.scope.experimentId === "exp-b4"));
 });
@@ -264,18 +348,17 @@ test("B4.4a scoreDefinitionId/as-of doğrulaması", async () => {
     return copy;
   });
   const expectedAsOf = D0 - HOUR;
-  const withOptions = makePurgedFolds(withoutFields, { scoreDefinitionId: "score-v1", asOf: expectedAsOf, cutoff: D0 + 40 * STEP });
+  const withOptions = makePurgedFolds(withoutFields, { scoreDefinitionId: "score-v1", asOf: expectedAsOf, cutoff: D0 + 40 * STEP, boundaries: BOUNDARIES });
   assert.equal(withOptions.status, "OK");
   assert.equal(withOptions.scoreDefinitionId, "score-v1");
   assert.equal(withOptions.asOf, expectedAsOf);
 
-  const mismatch = [...base, baseRecord(8, "CCC", { scoreDefinitionId: "score-v2" })];
+  const mismatch = [...base, baseRecord(1, "CCC", { scoreDefinitionId: "score-v2" })];
   const mismatchReport = makePurgedFolds(mismatch, options);
   assert.ok(mismatchReport.rejected.some(item => item.reasonCodes.includes("score_definition_mismatch")));
   assert.equal(mismatchReport.status, "BLOCKED");
 
-  const missing = withoutFields.map(record => record);
-  const missingReport = makePurgedFolds(missing, {});
+  const missingReport = makePurgedFolds(withoutFields, { boundaries: BOUNDARIES });
   assert.equal(missingReport.status, "ABSTAIN");
   assert.ok(missingReport.rejected.some(item => item.reasonCodes.includes("score_definition_missing")));
 
