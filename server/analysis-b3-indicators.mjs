@@ -18,6 +18,29 @@ const positiveRanges = () => numberRanges([
   range("2_to_5", "2–5", 2, 5),
   range("at_least_5", "≥5", 5, null),
 ]);
+const adxRanges = () => numberRanges([
+  range("under_20", "<20", 0, 20),
+  range("20_25", "20–25", 20, 25),
+  range("25_40", "25–40", 25, 40),
+  range("40_60", "40–60", 40, 60),
+  range("at_least_60", "≥60", 60, 100, true, true),
+]);
+const marketChangeRanges = () => numberRanges([
+  range("below_minus_1", "<-1%", null, -1, false, false),
+  range("minus_1_to_minus_0_5", "[-1,-0.5)", -1, -0.5),
+  range("minus_0_5_to_0", "[-0.5,0)", -0.5, 0),
+  range("0_to_0_5", "[0,0.5)", 0, 0.5),
+  range("0_5_to_1", "[0.5,1)", 0.5, 1),
+  range("at_least_1", "≥1%", 1, null),
+]);
+const quoteVolumeRanges = () => numberRanges([
+  range("under_1m", "<1M", 0, 1_000_000),
+  range("1m_2m", "1–2M", 1_000_000, 2_000_000),
+  range("2m_5m", "2–5M", 2_000_000, 5_000_000),
+  range("5m_10m", "5–10M", 5_000_000, 10_000_000),
+  range("10m_50m", "10–50M", 10_000_000, 50_000_000),
+  range("at_least_50m", "≥50M", 50_000_000, null),
+]);
 
 export const METRIC_DEFINITIONS = Object.freeze([
   {
@@ -33,9 +56,9 @@ export const METRIC_DEFINITIONS = Object.freeze([
     documentation: "0–100; 55–70 aralığında 70 dahildir, 70 üstü aralık (70,100].",
   },
   {
-    id: "adx", label: "ADX", kind: "number", unit: "index", min: 0, max: null,
-    aliases: ["adx"], snapshotAliases: ["adx"], ranges: positiveRanges(),
-    documentation: "Negatif değildir; <1, 1–2, 2–5, ≥5 aralıkları ADX için de sabit şablondur.",
+    id: "adx", label: "ADX", kind: "number", unit: "index", min: 0, max: 100,
+    aliases: ["adx"], snapshotAliases: ["adx"], ranges: adxRanges(),
+    documentation: "0–100 aralığında geçerlidir; <20, [20,25), [25,40), [40,60), ≥60 (100 dahil).",
   },
   {
     id: "macdHistogram", label: "MACD histogram yönü", kind: "direction",
@@ -71,24 +94,24 @@ export const METRIC_DEFINITIONS = Object.freeze([
   {
     id: "btc15mChangePct", label: "BTC 15m değişimi", kind: "number", unit: "percent", min: null, max: null,
     aliases: ["btc_15m_change_pct", "btc15mChangePct"], snapshotAliases: ["btc_15m_change_pct", "btc15mChangePct"],
-    ranges: distanceRanges(), documentation: "Yalnız kapanmış 15m karşılaştırmasının yüzde değişimi.",
+    ranges: marketChangeRanges(), documentation: "Yalnız kapanmış 15m karşılaştırmasının yüzde değişimi; sabit <-1%, [-1,-0.5), [-0.5,0), [0,0.5), [0.5,1), ≥1% aralıkları.",
   },
   {
     id: "eth15mChangePct", label: "ETH 15m değişimi", kind: "number", unit: "percent", min: null, max: null,
     aliases: ["eth_15m_change_pct", "eth15mChangePct"], snapshotAliases: ["eth_15m_change_pct", "eth15mChangePct"],
-    ranges: distanceRanges(), documentation: "Yalnız kapanmış 15m karşılaştırmasının yüzde değişimi.",
+    ranges: marketChangeRanges(), documentation: "Yalnız kapanmış 15m karşılaştırmasının yüzde değişimi; sabit <-1%, [-1,-0.5), [-0.5,0), [0,0.5), [0.5,1), ≥1% aralıkları.",
   },
   {
     id: "breadth", label: "Market breadth", kind: "number", unit: "percent", min: 0, max: 100,
-    aliases: ["market_breadth", "marketBreadth", "breadth", "breadth_pct", "breadthPct"], snapshotAliases: ["breadth", "market_breadth", "marketBreadth", "breadth_pct"],
+    aliases: ["market_breadth", "marketBreadth", "breadth", "breadth_pct", "breadthPct"], snapshotAliases: ["breadth", "market_breadth", "marketBreadth", "breadth_pct", "breadthPct"],
     ranges: [range("under_48", "<48%", 0, 48), range("48_52", "48–52%", 48, 52, true, true), range("above_52", ">52%", 52, 100, false, true)],
-    documentation: "0–1 kesri yüzdeye çevrilir; >1 değer yüzde olarak kabul edilir. [48,52] dahildir.",
+    documentation: "market_breadth/breadth gibi alias'lar kesin 0–1 oranı olmalı ve yüzdeye çevrilir. Yalnız breadth_pct/breadthPct açık yüzde alias'ları 0–100 kabul edilir; [48,52] dahildir.",
   },
   {
-    id: "volume24h", label: "24h hacim", kind: "number", unit: "input-unit", min: 0, max: null,
-    aliases: ["volume_24h", "volume24h"], snapshotAliases: ["volume_24h", "volume24h"],
-    ranges: [range("under_1k", "<1k", 0, 1000), range("1k_10k", "1k–10k", 1000, 10000), range("10k_100k", "10k–100k", 10000, 100000), range("at_least_100k", "≥100k", 100000, null)],
-    documentation: "Girdi biriminde sabit aralıklar: <1k, [1k,10k), [10k,100k), ≥100k.",
+    id: "volume24h", label: "24h quote hacim", kind: "number", unit: "USDT", min: 0, max: null,
+    aliases: ["volume_24h", "volume24h"], snapshotAliases: ["volume_24h", "volume24h", "volume"],
+    ranges: quoteVolumeRanges(),
+    documentation: "D1 quote volume USDT değerini doğrudan kullanır; base volume veya başka bir birime çevirme yapılmaz. <1M, [1M,2M), [2M,5M), [5M,10M), [10M,50M), ≥50M.",
   },
   {
     id: "trend", label: "Trend", kind: "category",
@@ -202,6 +225,74 @@ function rowsFrom(value) {
   return Object.values(value).filter(isObject);
 }
 
+function rowStrategy(row) {
+  const explicit = text(field(row, "strategy"));
+  if (explicit) return explicit;
+  const strategies = field(row, "strategies");
+  return Array.isArray(strategies) && strategies.length === 1 ? text(strategies[0]) : null;
+}
+
+function rowScanTime(row) {
+  return timeValue(field(row, "scan_time", "scanTime"));
+}
+
+function rowCandidateId(row) {
+  return text(field(row, "candidate_id", "candidateId", "id"));
+}
+
+function indexKey(values) {
+  return stableStringify(values);
+}
+
+function addToIndex(index, key, value) {
+  const rows = index.get(key);
+  if (rows) rows.push(value);
+  else index.set(key, [value]);
+}
+
+function buildIndexes(scans, candidates, followups) {
+  const candidatesById = new Map();
+  const candidatesByIdentity = new Map();
+  const scansByIdentity = new Map();
+  const followupsByCandidateHorizon = new Map();
+  const followupPositions = new Map();
+  for (const row of candidates) {
+    const id = rowCandidateId(row);
+    if (id) addToIndex(candidatesById, id, row);
+    const experimentId = text(field(row, "experiment_id", "experimentId"));
+    const scanTime = rowScanTime(row);
+    const symbol = text(field(row, "symbol"));
+    const strategy = rowStrategy(row);
+    if (experimentId && scanTime !== null && symbol && strategy) {
+      addToIndex(candidatesByIdentity, indexKey([experimentId, scanTime, symbol, strategy]), row);
+    }
+  }
+  for (const row of scans) {
+    const experimentId = text(field(row, "experiment_id", "experimentId"));
+    const scanTime = rowScanTime(row);
+    if (experimentId && scanTime !== null) addToIndex(scansByIdentity, indexKey([experimentId, scanTime]), row);
+  }
+  for (const [position, row] of followups.entries()) {
+    followupPositions.set(row, position);
+    const candidateId = text(field(row, "candidate_id", "candidateId"));
+    const horizonHours = safeInteger(field(row, "horizon_hours", "horizonHours"));
+    if (candidateId && horizonHours !== null) {
+      addToIndex(followupsByCandidateHorizon, indexKey([candidateId, horizonHours]), row);
+    }
+  }
+  return { candidatesById, candidatesByIdentity, scansByIdentity, followupsByCandidateHorizon, followupPositions };
+}
+
+function overallResultKey(result) {
+  return indexKey([result.experimentId, result.scanTime, result.symbol, result.horizonHours]);
+}
+
+function indexStrategyResults(results) {
+  const index = new Map();
+  for (const result of results) addToIndex(index, overallResultKey(result), result);
+  return index;
+}
+
 function parseJson(value) {
   if (value === null || value === undefined) return { value: null, present: false, invalid: false };
   if (isObject(value) || Array.isArray(value)) return { value, present: true, invalid: false };
@@ -294,8 +385,13 @@ function normalizeLabels(value) {
 function normalizeBreadth(value, key = "") {
   const normalized = normalizeNumber(value);
   if (normalized.status !== "ok") return normalized;
-  const percent = /pct|percent/i.test(key) || Math.abs(normalized.value) > 1 ? normalized.value : normalized.value * 100;
-  return { status: "ok", value: percent };
+  const explicitPercent = /(?:_pct|Pct)$/.test(key);
+  if (explicitPercent) {
+    if (normalized.value < 0 || normalized.value > 100) return { status: "invalid", value: null };
+    return { status: "ok", value: normalized.value };
+  }
+  if (normalized.value < 0 || normalized.value > 1) return { status: "invalid", value: null };
+  return { status: "ok", value: normalized.value * 100 };
 }
 
 function readAliases(source, aliases, normalize) {
@@ -342,6 +438,7 @@ function snapshotForRow(row, decisionTime) {
     if (value === null) return { snapshot: null, issue: "invalid_snapshot" };
     if (resolvedDecisionTime !== null && value > resolvedDecisionTime) return { snapshot: null, issue: "future_snapshot" };
   }
+  if (resolvedDecisionTime === null) return { snapshot: null, issue: "decision_time_unknown" };
   return { snapshot: parsed.value, issue: null };
 }
 
@@ -350,14 +447,18 @@ function referenceForRow(row, kind, decisionTime) {
   if (!parsed.present) return { reference: null, issue: null };
   if (parsed.invalid || !isObject(parsed.value)) return { reference: null, issue: "invalid_reference" };
   const resolvedDecisionTime = decisionTime === undefined ? timeValue(field(row, "decision_time", "decisionTime")) : decisionTime;
-  const closeTime = timeValue(field(parsed.value, "closeTime", "close_time", "time"));
-  if (resolvedDecisionTime !== null && closeTime !== null && closeTime > resolvedDecisionTime) return { reference: null, issue: "future_reference" };
+  const rawCloseTime = field(parsed.value, "closeTime", "close_time", "time");
+  const closeTime = timeValue(rawCloseTime);
+  if (rawCloseTime !== null && rawCloseTime !== undefined && closeTime === null) return { reference: null, issue: "invalid_reference" };
+  if (resolvedDecisionTime === null) return { reference: null, issue: "decision_time_unknown" };
+  if (closeTime !== null && closeTime > resolvedDecisionTime) return { reference: null, issue: "future_reference" };
   return { reference: parsed.value, issue: null };
 }
 
 function deriveDistance(row, snapshot, kind, decisionTime) {
   const reference = referenceForRow(row, kind, decisionTime);
   if (reference.issue) return { status: "invalid", value: null, issue: reference.issue };
+  if (decisionTime === null) return { status: "invalid", value: null, issue: "decision_time_unknown" };
   const entryPrice = positive(field(row, "entry_price", "entryPrice", "ask"));
   let referenceValue = positive(field(reference.reference, "value"));
   if (referenceValue === null && snapshot) {
@@ -377,7 +478,8 @@ function deriveDistance(row, snapshot, kind, decisionTime) {
   return { status: "ok", value: ((entryPrice - referenceValue) / referenceValue) * 100 };
 }
 
-function deriveAtrPercentage(row, snapshot) {
+function deriveAtrPercentage(row, snapshot, decisionTime) {
+  if (decisionTime === null) return { status: "invalid", value: null, issue: "decision_time_unknown" };
   const entryPrice = positive(field(row, "entry_price", "entryPrice", "ask"));
   const rawAtr = field(row, "atr", "atr_value") ?? field(snapshot, "atr");
   const atr = finite(rawAtr);
@@ -396,7 +498,7 @@ function metricNormalizer(definition) {
 function deriveMetric(definition, row, snapshot, decisionTime) {
   if (definition.id === "ema21DistancePct") return deriveDistance(row, snapshot, "ema21", decisionTime);
   if (definition.id === "vwapDistancePct") return deriveDistance(row, snapshot, "vwap", decisionTime);
-  if (definition.id === "atrEntryPricePct") return deriveAtrPercentage(row, snapshot);
+  if (definition.id === "atrEntryPricePct") return deriveAtrPercentage(row, snapshot, decisionTime);
   return { status: "missing", value: null };
 }
 
@@ -419,6 +521,10 @@ function extractMetric(definition, sources, result) {
     }
     const explicitValues = [...candidateRead.values, ...snapshotRead.values];
     const invalid = candidateRead.invalid || snapshotRead.invalid;
+    if (source.snapshotIssue && !candidateRead.values.length && !candidateRead.invalid) {
+      reads.push({ values: [], invalid: true });
+      continue;
+    }
     if (!explicitValues.length && !invalid) {
       const derived = deriveMetric(definition, source.row, source.snapshot, source.decisionTime);
       if (derived.issue) issues.push(derived.issue);
@@ -441,8 +547,8 @@ function extractMetric(definition, sources, result) {
   return { ...combined, issues: unique(issues) };
 }
 
-function extractMetrics(rows, result) {
-  const decisionTime = resultDecisionTime(result, rows);
+function extractMetrics(rows, result, context) {
+  const decisionTime = resultDecisionTime(result, rows, context);
   const sources = rows.map(row => {
     const snapshot = snapshotForRow(row, decisionTime);
     return { row, snapshot: snapshot.snapshot, snapshotIssue: snapshot.issue, decisionTime };
@@ -450,16 +556,11 @@ function extractMetrics(rows, result) {
   return Object.fromEntries(METRIC_DEFINITIONS.map(definition => [definition.id, extractMetric(definition, sources, result)]));
 }
 
-function candidateRowsForResult(result, rows) {
+function candidateRowsForResult(result, context) {
   const id = text(field(result, "candidateId"));
-  const byId = id ? rows.filter(row => text(field(row, "candidate_id", "candidateId", "id")) === id) : [];
+  const byId = id ? context.indexes.candidatesById.get(id) ?? [] : [];
   if (byId.length) return byId;
-  return rows.filter(row =>
-    text(field(row, "experiment_id", "experimentId")) === result.experimentId &&
-    safeInteger(field(row, "scan_time", "scanTime")) === result.scanTime &&
-    text(field(row, "symbol")) === result.symbol &&
-    text(field(row, "strategy")) === result.strategy
-  );
+  return context.indexes.candidatesByIdentity.get(indexKey([result.experimentId, result.scanTime, result.symbol, result.strategy])) ?? [];
 }
 
 function expectedScope(input) {
@@ -470,17 +571,31 @@ function expectedScope(input) {
   return { experimentId, collectionPeriod };
 }
 
-function resultDecisionTime(result, rows) {
-  for (const row of rows) {
-    const value = timeValue(field(row, "decision_time", "decisionTime"));
-    if (value !== null) return value;
+function decisionTimeEvidence(result, rows, context) {
+  const values = rows.map(row => timeValue(field(row, "decision_time", "decisionTime"))).filter(value => value !== null);
+  if (context?.indexes) {
+    const scans = context.indexes.scansByIdentity.get(indexKey([result.experimentId, result.scanTime])) ?? [];
+    for (const scan of scans) {
+      const value = timeValue(field(scan, "decision_time", "decisionTime"));
+      if (value !== null) values.push(value);
+    }
   }
-  return result.targetTime !== null ? result.targetTime - result.horizonHours * 3_600_000 : null;
+  if (!values.length) {
+    const value = timeValue(field(result, "decisionTime", "decision_time"));
+    if (value !== null) values.push(value);
+  }
+  return unique(values);
+}
+
+function resultDecisionTime(result, rows, context = null) {
+  const values = decisionTimeEvidence(result, rows, context);
+  return values.length === 1 ? values[0] : null;
 }
 
 function validateIdentity(result, rows, context) {
   const issues = [];
   let category = null;
+  let metricCategory = null;
   const periods = unique(rows.map(row => text(field(row, "collection_period", "collectionPeriod"))).filter(Boolean));
   const expected = context.expectedScope;
   if (context.scopeIssues.length) {
@@ -503,20 +618,40 @@ function validateIdentity(result, rows, context) {
   }
   for (const row of rows) {
     const rowExperiment = text(field(row, "experiment_id", "experimentId"));
-    const rowScan = safeInteger(field(row, "scan_time", "scanTime"));
+    const rowScan = rowScanTime(row);
     const rowSymbol = text(field(row, "symbol"));
-    const rowStrategy = text(field(row, "strategy"));
-    if (rowExperiment !== result.experimentId || rowScan !== result.scanTime || rowSymbol !== result.symbol || rowStrategy !== result.strategy) {
+    const strategy = rowStrategy(row);
+    if (rowExperiment !== result.experimentId || rowScan !== result.scanTime || rowSymbol !== result.symbol || strategy !== result.strategy) {
       issues.push("candidate_identity_mismatch");
       category = "conflict";
     }
   }
-  const scans = context.scans.filter(scan => text(field(scan, "experiment_id", "experimentId")) === result.experimentId && safeInteger(field(scan, "scan_time", "scanTime")) === result.scanTime);
+  const scans = context.indexes.scansByIdentity.get(indexKey([result.experimentId, result.scanTime])) ?? [];
   if (context.scans.length && !scans.length) {
     issues.push("scan_not_found");
     category = "invalid";
   }
-  const expectedDecisionTime = resultDecisionTime(result, rows);
+  const decisionTimes = decisionTimeEvidence(result, rows, context);
+  if (decisionTimes.length > 1) {
+    issues.push("conflicting_decision_time");
+    category = "conflict";
+  }
+  const expectedDecisionTime = decisionTimes.length === 1 ? decisionTimes[0] : null;
+  for (const row of rows) {
+    const rawDataTime = field(row, "data_time", "dataTime");
+    const dataTime = timeValue(rawDataTime);
+    if (rawDataTime !== null && rawDataTime !== undefined && dataTime === null) {
+      issues.push("invalid_data_time");
+      metricCategory = "invalid";
+    }
+    if (dataTime !== null && expectedDecisionTime === null) {
+      issues.push("decision_time_unknown");
+      metricCategory = "invalid";
+    } else if (dataTime !== null && dataTime > expectedDecisionTime) {
+      issues.push("future_candidate_data");
+      metricCategory = "invalid";
+    }
+  }
   for (const scan of scans) {
     const period = text(field(scan, "collection_period", "collectionPeriod"));
     if (!period) {
@@ -532,11 +667,10 @@ function validateIdentity(result, rows, context) {
       category = "conflict";
     }
   }
-  const candidateIds = unique(rows.map(row => text(field(row, "candidate_id", "candidateId", "id"))).filter(Boolean));
-  const followups = context.followups.filter(followup => {
-    const candidateId = text(field(followup, "candidate_id", "candidateId"));
-    return candidateIds.includes(candidateId) && safeInteger(field(followup, "horizon_hours", "horizonHours")) === result.horizonHours;
-  });
+  const candidateIds = unique(rows.map(rowCandidateId).filter(Boolean));
+  const followups = candidateIds.flatMap(candidateId =>
+    context.indexes.followupsByCandidateHorizon.get(indexKey([candidateId, result.horizonHours])) ?? []
+  ).sort((left, right) => context.indexes.followupPositions.get(left) - context.indexes.followupPositions.get(right));
   for (const followup of followups) {
     const period = text(field(followup, "collection_period", "collectionPeriod"));
     if (!period) {
@@ -544,32 +678,36 @@ function validateIdentity(result, rows, context) {
       category = "invalid";
     }
     const experiment = text(field(followup, "experiment_id", "experimentId"));
-    const scanTime = safeInteger(field(followup, "scan_time", "scanTime"));
+    const scanTime = rowScanTime(followup);
     const symbol = text(field(followup, "symbol"));
-    const strategy = text(field(followup, "strategy"));
+    const strategy = rowStrategy(followup);
     const decisionTime = timeValue(field(followup, "decision_time", "decisionTime"));
-    if (period && periods.length === 1 && period !== periods[0] || experiment !== result.experimentId || scanTime !== result.scanTime || symbol !== result.symbol || strategy !== result.strategy || decisionTime !== expectedDecisionTime) {
+    const identityMismatch = (period && periods.length === 1 && period !== periods[0]) ||
+      experiment !== result.experimentId || scanTime !== result.scanTime || symbol !== result.symbol ||
+      strategy !== result.strategy || decisionTime !== expectedDecisionTime;
+    if (identityMismatch) {
       issues.push("result_identity_mismatch");
       category = "invalid";
     }
   }
-  if (issues.some(issue => ["conflicting_collection_period", "candidate_identity_mismatch", "scan_period_mismatch", "scan_decision_time_mismatch", "b2_scope_metadata_conflict"].includes(issue))) category = "conflict";
-  return { category, issues: unique(issues), periods };
+  if (issues.some(issue => ["conflicting_collection_period", "candidate_identity_mismatch", "scan_period_mismatch", "scan_decision_time_mismatch", "conflicting_decision_time", "b2_scope_metadata_conflict"].includes(issue))) category = "conflict";
+  return { category, metricCategory, issues: unique(issues), periods };
 }
 
 function enrichResult(result, context) {
-  const rows = candidateRowsForResult(result, context.candidates);
+  const rows = candidateRowsForResult(result, context);
   const identity = validateIdentity(result, rows, context);
   const classification = rows.length ? classifyCandidate(rows[0]) : { group: "unknown", reason: "unspecified" };
   const decisionGroup = result.conflict || identity.category === "conflict" ? "conflict" : identity.category === "invalid" ? "invalid" : classification.group;
   const category = result.conflict ? "conflict" : identity.category ?? result.category;
-  const metricOverride = result.conflict ? "conflict" : identity.category;
+  const metricOverride = result.conflict ? "conflict" : identity.category ?? identity.metricCategory;
   const metrics = metricOverride
     ? Object.fromEntries(METRIC_DEFINITIONS.map(definition => [definition.id, { status: metricOverride, value: null, rangeId: metricOverride, issues: identity.issues }]))
     : rows.length
-      ? extractMetrics(rows, result)
+      ? extractMetrics(rows, result, context)
       : Object.fromEntries(METRIC_DEFINITIONS.map(definition => [definition.id, { status: "missing", value: null, rangeId: "missing", issues: ["candidate_row_missing"] }]));
   const gross = category === "valid" && Number.isFinite(result.grossPriceMovePct) ? result.grossPriceMovePct : null;
+  const metricIssues = Object.values(metrics).flatMap(metric => metric.issues ?? []);
   const {
     netPnl, netReturnPct, netTrades, netTradeIds, tradeId, relatedTradeId, tradeClosedAt, tradeStatus,
     ...base
@@ -580,12 +718,12 @@ function enrichResult(result, context) {
     decisionGroup,
     reason: identity.category ? identity.category === "conflict" ? "conflict" : "invalid" : classification.reason,
     collectionPeriod: identity.periods.length === 1 ? identity.periods[0] : identity.periods.length > 1 ? "mixed" : null,
-    decisionTime: resultDecisionTime(result, rows),
+    decisionTime: resultDecisionTime(result, rows, context),
     grossPriceMovePct: gross,
     grossReturnPct: gross,
     returnPct: gross,
     metrics,
-    issues: unique([...(result.issues ?? []), ...identity.issues]),
+    issues: unique([...(result.issues ?? []), ...identity.issues, ...metricIssues]),
     conflict: category === "conflict" || Boolean(result.conflict),
   };
 }
@@ -601,8 +739,8 @@ function combineOverallMetric(children, definition) {
   return { status: "ok", value: first, rangeId: definition.kind === "labels" ? null : bucketFor(definition, first), issues: [] };
 }
 
-function enrichOverall(result, context, strategyResults) {
-  const children = strategyResults.filter(child => child.experimentId === result.experimentId && child.scanTime === result.scanTime && child.symbol === result.symbol && child.horizonHours === result.horizonHours);
+function enrichOverall(result, context) {
+  const children = context.strategyResultsByOverall.get(overallResultKey(result)) ?? [];
   const periods = unique(children.map(child => child.collectionPeriod).filter(Boolean));
   const identityCategory = children.some(child => child.category === "conflict") || periods.length > 1 ? "conflict" : children.some(child => child.category === "invalid") ? "invalid" : null;
   const category = identityCategory ?? result.category;
@@ -628,18 +766,38 @@ function enrichOverall(result, context, strategyResults) {
   };
 }
 
+function metricQualityCounts(results) {
+  const counts = { metricTotal: 0, metricOk: 0, metricMissing: 0, metricInvalid: 0, metricConflict: 0 };
+  for (const result of results) {
+    for (const definition of METRIC_DEFINITIONS) {
+      const status = result.metrics[definition.id]?.status;
+      counts.metricTotal += 1;
+      if (status === "ok") counts.metricOk += 1;
+      else if (status === "missing") counts.metricMissing += 1;
+      else if (status === "invalid") counts.metricInvalid += 1;
+      else if (status === "conflict") counts.metricConflict += 1;
+    }
+  }
+  return counts;
+}
+
 function resultCategories(results) {
   const counts = Object.fromEntries(CATEGORY_ORDER.map(category => [category, 0]));
   for (const result of results) counts[result.category] = (counts[result.category] ?? 0) + 1;
   const due = results.filter(result => result.due === true);
   const dueValid = due.filter(result => result.category === "valid" && Number.isFinite(result.grossPriceMovePct)).length;
   const dueCoveragePct = due.length ? (dueValid / due.length) * 100 : null;
+  const dueMissing = results.filter(result => result.due === true && result.category === "missing").length;
+  const immatureMissing = results.filter(result => result.category === "missing_immature" || result.due === false && result.category === "missing").length;
   return {
     ...counts,
+    ...metricQualityCounts(results),
     total: results.length,
     missingTotal: (counts.missing ?? 0) + (counts.missing_immature ?? 0),
     dueTotal: due.length,
     dueValid,
+    dueMissing,
+    immatureMissing,
     dueCoveragePct,
     dueCoverage: { valid: dueValid, total: due.length, pct: dueCoveragePct },
     dueUnknown: results.filter(result => result.due === null).length,
@@ -725,8 +883,11 @@ function makeGroup(observations, key) {
     validMeasurements: gross.sample,
     measurementCoveragePct,
     coveragePct: measurementCoveragePct,
-    missing: (counts.missing ?? 0) + (counts.missing_immature ?? 0),
+    missing: counts.missing ?? 0,
+    missingTotal: (counts.missing ?? 0) + (counts.missing_immature ?? 0),
     missing_immature: counts.missing_immature ?? 0,
+    dueMissing: observations.filter(observation => observation.due === true && observation.category === "missing").length,
+    immatureMissing: observations.filter(observation => observation.category === "missing_immature" || observation.due === false && observation.category === "missing").length,
     invalid: counts.invalid ?? 0,
     conflict: counts.conflict ?? 0,
     pending_not_due: counts.pending_not_due ?? 0,
@@ -768,14 +929,14 @@ function makeGroups(results, overall = false) {
   const groups = new Map();
   for (const observation of observationsForResults(results)) {
     const key = {
-      metricId: observation.metricId,
-      rangeId: observation.rangeId,
+      experimentId: observation.experimentId,
+      collectionPeriod: observation.collectionPeriod,
       horizonHours: observation.horizonHours,
       decisionGroup: observation.decisionGroup,
       reason: observation.reason,
-      strategy: observation.strategy,
-      collectionPeriod: observation.collectionPeriod,
-      ...(overall ? { experimentId: observation.experimentId, scanTime: observation.scanTime, symbol: observation.symbol } : {}),
+      metricId: observation.metricId,
+      rangeId: observation.rangeId,
+      ...(overall ? {} : { strategy: observation.strategy }),
     };
     const id = stableStringify(key);
     if (!groups.has(id)) groups.set(id, { key, observations: [] });
@@ -800,6 +961,11 @@ function rawTradeStrategies(raw) {
 
 function buildNetReport(b1Report, input, results) {
   const rawClosed = rowsFrom(field(input, "journal", "virtualJournal", "virtual_journal")?.closed);
+  const rawClosedById = new Map();
+  for (const raw of rawClosed) {
+    const id = tradeId(raw);
+    if (id) addToIndex(rawClosedById, id, raw);
+  }
   const strategyByCandidate = new Map();
   for (const result of results) {
     for (const key of [result.candidateId, result.candidateKey]) {
@@ -811,7 +977,7 @@ function buildNetReport(b1Report, input, results) {
   }
   const trades = new Map();
   for (const summary of b1Report.realizedNet.trades) {
-    const rawMatches = rawClosed.filter(raw => tradeId(raw) === summary.tradeId);
+    const rawMatches = rawClosedById.get(summary.tradeId) ?? [];
     const rawStrategies = unique(rawMatches.flatMap(rawTradeStrategies)).sort();
     const candidateStrategies = unique((summary.candidateIds ?? []).flatMap(candidateId => [...(strategyByCandidate.get(candidateId) ?? [])]));
     const strategies = unique([...rawStrategies, ...candidateStrategies]).sort();
@@ -876,10 +1042,14 @@ export function buildAnalysisB3Report(input, options = {}) {
   if (!isObject(input)) throw new TypeError("B3 girdisi JSON nesnesi olmalı.");
   if (typeof options === "number" || typeof options === "string") options = { now: options };
   const b1Report = buildAnalysisB1Report(input, options);
+  const scans = rowsFrom(field(input, "analysis_scans", "analysisScans", "scans"));
+  const candidates = rowsFrom(field(input, "analysis_candidates", "analysisCandidates", "candidates"));
+  const followups = rowsFrom(field(input, "analysis_followups", "analysisFollowups", "followups"));
   const context = {
-    scans: rowsFrom(field(input, "analysis_scans", "analysisScans", "scans")),
-    candidates: rowsFrom(field(input, "analysis_candidates", "analysisCandidates", "candidates")),
-    followups: rowsFrom(field(input, "analysis_followups", "analysisFollowups", "followups")),
+    scans,
+    candidates,
+    followups,
+    indexes: buildIndexes(scans, candidates, followups),
     expectedScope: expectedScope(input),
     scopeIssues: [],
   };
@@ -892,7 +1062,8 @@ export function buildAnalysisB3Report(input, options = {}) {
   if (isObject(input.scope) && isObject(input.export?.scope) && stableStringify(input.scope) !== stableStringify(input.export.scope)) context.scopeIssues.push("b2_scope_metadata_conflict");
   if (context.expectedScope.experimentId && context.expectedScope.collectionPeriod && scopes.length > 2) context.scopeIssues.push("b2_scope_metadata_conflict");
   const results = b1Report.results.map(result => enrichResult(result, context));
-  const overallResults = b1Report.overallResults.map(result => enrichOverall(result, context, results));
+  context.strategyResultsByOverall = indexStrategyResults(results);
+  const overallResults = b1Report.overallResults.map(result => enrichOverall(result, context));
   const horizons = Object.fromEntries(ANALYSIS_B3_HORIZONS.map(horizon => [horizon, horizonReport(horizon, results, overallResults)]));
   const netPnl = buildNetReport(b1Report, input, results);
   return {
