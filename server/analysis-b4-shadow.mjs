@@ -10,7 +10,13 @@ export const SHADOW_EVENT_TYPES = Object.freeze(["prediction", "label", "risk_ve
 export const DEFAULT_MIN_EVALUATIONS = 2;
 
 const HOUR_MS = 3_600_000;
+const FIVE_MIN_MS = 300_000;
 const EPS = 1e-12;
+function coreEndAt(decisionTime) {
+  if (decisionTime === null) return null;
+  const targetTime = decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+  return Math.ceil(targetTime / FIVE_MIN_MS) * FIVE_MIN_MS;
+}
 const RELIABILITY_BINS = Object.freeze([
   { id: "0.0-0.1", min: 0, max: 0.1, maxInclusive: false },
   { id: "0.1-0.2", min: 0.1, max: 0.2, maxInclusive: false },
@@ -107,14 +113,14 @@ function isHoldoutRaw(raw, holdoutRange = null) {
   if (!isObject(raw)) return false;
   if (raw.holdout === true || raw.isHoldout === true || raw.isHoldout === true || raw.split === "holdout") return true;
   if (holdoutRange) {
-    const at = timeValue(field(raw, "decisionTime", "decision_time", "scanTime", "scan_time", "at", "time"));
+    const at = timeValue(field(raw, "scanTime", "scan_time", "decisionTime", "decision_time", "at", "time"));
     if (at !== null && at >= holdoutRange.startAt && at < holdoutRange.endAt) return true;
   }
   return false;
 }
 function isHoldoutRangeEvent(event, holdoutRange) {
   if (!holdoutRange || !isObject(event)) return false;
-  const at = timeValue(field(event, "decisionTime", "at"));
+  const at = timeValue(field(event, "scanTime", "scan_time", "decisionTime", "decision_time", "at"));
   return at !== null && at >= holdoutRange.startAt && at < holdoutRange.endAt;
 }
 
@@ -191,8 +197,10 @@ function eventScopeInfo(raw, config, issues) {
 function normalizePrediction(raw, config) {
   const issues = [];
   const scopeInfo = eventScopeInfo(raw, config, issues);
-  const decisionTime = timeValue(field(raw, "decisionTime", "decision_time", "scanTime", "scan_time"));
+  const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
   if (decisionTime === null) issues.push("decision_time_invalid");
+  const scanTime = timeValue(field(raw, "scanTime", "scan_time"));
+  if (scanTime === null) issues.push("scan_time_invalid");
   const symbol = text(field(raw, "symbol", "pair"));
   if (!symbol) issues.push("symbol_missing");
   const horizonRaw = field(raw, "horizonHours", "horizon_hours");
@@ -233,7 +241,13 @@ function normalizePrediction(raw, config) {
     if (featureEventAt > featureAvailableAt) issues.push("feature_time_order_invalid");
     if (decisionTime !== null && featureAvailableAt > decisionTime) issues.push("future_feature");
   }
-  const endAt = decisionTime === null ? null : decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+  const targetTime = decisionTime === null ? null : decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+  const rawTargetTime = field(raw, "targetTime", "target_time");
+  if (rawTargetTime !== undefined && rawTargetTime !== null) {
+    const providedTargetTime = timeValue(rawTargetTime);
+    if (providedTargetTime === null || (targetTime !== null && providedTargetTime !== targetTime)) issues.push("target_time_mismatch");
+  }
+  const endAt = coreEndAt(decisionTime);
   const rawEndAt = field(raw, "endAt", "end_at");
   if (rawEndAt !== undefined && rawEndAt !== null) {
     const providedEndAt = timeValue(rawEndAt);
@@ -247,13 +261,13 @@ function normalizePrediction(raw, config) {
   if (revision !== null && revision > 1 && !supersedesId) issues.push("supersedes_missing");
   const experimentId = scopeInfo.experimentId;
   const collectionPeriod = scopeInfo.collectionPeriod;
-  if (!experimentId || !collectionPeriod || decisionTime === null || !symbol) {
+  if (!experimentId || !collectionPeriod || decisionTime === null || scanTime === null || !symbol) {
     if (!issues.includes("scope_missing")) issues.push("identity_missing");
   }
-  const computedK = [experimentId, decisionTime, symbol];
+  const computedK = [experimentId, scanTime, symbol];
   const rawK = field(raw, "K");
   if (rawK !== undefined && rawK !== null) {
-    if (!Array.isArray(rawK) || rawK.length !== 3 || rawK[0] !== experimentId || timeValue(rawK[1]) !== decisionTime || rawK[2] !== symbol) {
+    if (!Array.isArray(rawK) || rawK.length !== 3 || rawK[0] !== experimentId || timeValue(rawK[1]) !== scanTime || rawK[2] !== symbol) {
       issues.push("k_mismatch");
     }
   }
@@ -269,9 +283,10 @@ function normalizePrediction(raw, config) {
       scope: scopeInfo.scope,
       K: computedK,
       decisionTime,
-      scanTime: decisionTime,
+      scanTime,
       symbol,
       horizonHours: SHADOW_HORIZON_HOURS,
+      targetTime,
       endAt,
       modelId, modelVersion, modelHash,
       probability,
@@ -296,14 +311,22 @@ function normalizePrediction(raw, config) {
 function normalizeLabel(raw, config) {
   const issues = [];
   const scopeInfo = eventScopeInfo(raw, config, issues);
-  const decisionTime = timeValue(field(raw, "decisionTime", "decision_time", "scanTime", "scan_time"));
+  const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
   if (decisionTime === null) issues.push("decision_time_invalid");
+  const scanTime = timeValue(field(raw, "scanTime", "scan_time"));
+  if (scanTime === null) issues.push("scan_time_invalid");
   const symbol = text(field(raw, "symbol", "pair"));
   if (!symbol) issues.push("symbol_missing");
   const horizonRaw = field(raw, "horizonHours", "horizon_hours");
   const horizonHours = horizonRaw === undefined ? SHADOW_HORIZON_HOURS : integer(horizonRaw);
   if (horizonHours !== SHADOW_HORIZON_HOURS) issues.push("horizon_not_4h");
-  const expectedEndAt = decisionTime === null ? null : decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+  const targetTime = decisionTime === null ? null : decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+  const rawLabelTargetTime = field(raw, "targetTime", "target_time");
+  if (rawLabelTargetTime !== undefined && rawLabelTargetTime !== null) {
+    const providedTargetTime = timeValue(rawLabelTargetTime);
+    if (providedTargetTime === null || (targetTime !== null && providedTargetTime !== targetTime)) issues.push("target_time_mismatch");
+  }
+  const expectedEndAt = coreEndAt(decisionTime);
   const rawEndAt = field(raw, "endAt", "end_at");
   const endAt = rawEndAt === undefined || rawEndAt === null ? null : timeValue(rawEndAt);
   if (endAt === null) issues.push("end_at_missing");
@@ -339,13 +362,13 @@ function normalizeLabel(raw, config) {
   if (revision !== null && revision > 1 && !supersedesId) issues.push("supersedes_missing");
   const experimentId = scopeInfo.experimentId;
   const collectionPeriod = scopeInfo.collectionPeriod;
-  if (!experimentId || !collectionPeriod || decisionTime === null || !symbol) {
+  if (!experimentId || !collectionPeriod || decisionTime === null || scanTime === null || !symbol) {
     if (!issues.includes("scope_missing")) issues.push("identity_missing");
   }
-  const computedK = [experimentId, decisionTime, symbol];
+  const computedK = [experimentId, scanTime, symbol];
   const rawK = field(raw, "K");
   if (rawK !== undefined && rawK !== null) {
-    if (!Array.isArray(rawK) || rawK.length !== 3 || rawK[0] !== experimentId || timeValue(rawK[1]) !== decisionTime || rawK[2] !== symbol) {
+    if (!Array.isArray(rawK) || rawK.length !== 3 || rawK[0] !== experimentId || timeValue(rawK[1]) !== scanTime || rawK[2] !== symbol) {
       issues.push("k_mismatch");
     }
   }
@@ -361,9 +384,10 @@ function normalizeLabel(raw, config) {
       scope: scopeInfo.scope,
       K: computedK,
       decisionTime,
-      scanTime: decisionTime,
+      scanTime,
       symbol,
       horizonHours: SHADOW_HORIZON_HOURS,
+      targetTime,
       endAt,
       availableAt,
       observedAt,
@@ -433,7 +457,7 @@ function revisionKeyFor(event, revision = event.revision) {
 
 function eventSortTime(event) {
   if (event.eventType === "risk_veto") return event.at;
-  return event.decisionTime;
+  return event.scanTime ?? event.decisionTime;
 }
 function sortEvents(events) {
   return [...events].sort((left, right) =>
@@ -936,7 +960,7 @@ function buildReport({ ledger, protocol, protocolHashValue, evidenceParsed, now,
   const futureLabels = labels.filter(event => event.decisionTime > now || event.availableAt > now);
   for (const [kKey, kPredictions] of predictionsByK.entries()) {
     const first = kPredictions[0];
-    const endAt = first.decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS;
+    const endAt = coreEndAt(first.decisionTime);
     const label = latestLabelByK.get(kKey) ?? null;
     if (endAt <= now) dueKeys.add(kKey);
     if (!label) {
@@ -1025,7 +1049,7 @@ function buildReport({ ledger, protocol, protocolHashValue, evidenceParsed, now,
     const modelEvaluations = evaluationsByModel.get(modelId);
     const positives = modelEvaluations.filter(item => item.Y === true).length;
     const negatives = modelEvaluations.length - positives;
-    const dueForModel = modelEvents.get(modelId).filter(event => event.decisionTime + SHADOW_HORIZON_HOURS * HOUR_MS <= now).length;
+    const dueForModel = modelEvents.get(modelId).filter(event => coreEndAt(event.decisionTime) <= now).length;
     const calibration = calibrationFor(modelEvaluations);
     const drift = driftFor(modelEvaluations);
     models[modelId] = {

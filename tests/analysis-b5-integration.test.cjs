@@ -502,6 +502,7 @@ function makePrediction(decisionTime, symbol, options = {}) {
     scope: { experimentId: EXP, collectionPeriod: PERIOD },
     K: [EXP, decisionTime, symbol],
     decisionTime,
+    scanTime: decisionTime,
     symbol,
     horizonHours: 4,
     modelId: options.modelId ?? "M0",
@@ -533,7 +534,7 @@ function makePrediction(decisionTime, symbol, options = {}) {
   };
 }
 function makeLabel(decisionTime, symbol, Y, overrides = {}) {
-  const endAt = decisionTime + 4 * HOUR;
+  const endAt = Math.ceil((decisionTime + 4 * HOUR) / FIVE_MIN) * FIVE_MIN;
   return {
     eventId: `l-${decisionTime}-${symbol}`,
     eventType: "label",
@@ -542,8 +543,10 @@ function makeLabel(decisionTime, symbol, Y, overrides = {}) {
     scope: { experimentId: EXP, collectionPeriod: PERIOD },
     K: [EXP, decisionTime, symbol],
     decisionTime,
+    scanTime: decisionTime,
     symbol,
     horizonHours: 4,
+    targetTime: decisionTime + 4 * HOUR,
     endAt,
     availableAt: endAt + 1000,
     Y,
@@ -744,7 +747,7 @@ test("B5.1 B1 core 5m hedef kapanışına göre endAt/availableAt uyumu; uyumsuz
   const alignedDecision = D0;
   const alignedClose = Math.ceil((alignedDecision + 4 * HOUR) / FIVE_MIN) * FIVE_MIN;
   const plain = (K, decisionTime, endAt, availableAt) => ({
-    K, decisionTime, symbol: "AAA", horizonHours: 4, endAt, targetCandleCloseTime: endAt,
+    K, decisionTime, scanTime: K[1], symbol: "AAA", horizonHours: 4, targetTime: decisionTime + 4 * HOUR, endAt, targetCandleCloseTime: endAt,
     availableAt, Y: true, G: 2, category: "valid", labelValid: true, gross: { status: "valid" },
   });
   const offGridDecision = D0 + 60_000;
@@ -763,15 +766,17 @@ test("B5.1 B1 core 5m hedef kapanışına göre endAt/availableAt uyumu; uyumsuz
     ],
   };
   const built = m.buildLabelsToEvents(labelsReport);
-  assert.equal(built.events.length, 1);
+  assert.equal(built.events.length, 2);
   assert.equal(built.events[0].endAt, alignedClose);
   assert.equal(built.events[0].availableAt, alignedClose + 1000);
   assert.equal(built.events[0].snapshotId, snapshot);
-  assert.equal(built.rejected.length, 3);
-  const offGridRejected = built.rejected.find(item => item.K?.[2] === "AAA" && item.decisionTime === offGridDecision);
-  assert.ok(offGridRejected.reasons.includes("label_horizon_end_mismatch"));
+  const offGridAccepted = built.events.find(item => item.decisionTime === offGridDecision && item.symbol === "AAA");
+  assert.equal(offGridAccepted.endAt, offGridCoreClose);
+  assert.equal(offGridAccepted.scanTime, offGridDecision);
+  assert.equal(built.rejected.length, 2);
   const fakeAligned = built.rejected.find(item => item.K?.[2] === "BBB");
   assert.ok(fakeAligned.reasons.includes("label_end_at_mismatch_b1_core"));
+  assert.ok(fakeAligned.reasons.includes("label_horizon_end_mismatch"));
   const earlyAvailable = built.rejected.find(item => item.K?.[2] === "CCC");
   assert.ok(earlyAvailable.reasons.includes("label_available_before_end"));
 });
@@ -908,4 +913,98 @@ test("B5.1 CLI yerel JSON okur, offline JSON yazar ve güvenlik bayraklarını k
   const help = spawnSync(process.execPath, [path.resolve("scripts/analysis-b5-integration.mjs"), "--help"], { encoding: "utf8" });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /Kullanım/);
+});
+
+test("B5.5a B5 guard/K ayrımı, off-grid 14:05 hedefi ve 14:12 erişimli label 14:10'da reddedilir", async () => {
+  const m = await modules();
+  const scanTime = Date.UTC(2026, 0, 1, 10, 0);
+  const decisionTime = Date.UTC(2026, 0, 1, 10, 2);
+  const targetTime = decisionTime + 4 * HOUR;
+  const endAt = Date.UTC(2026, 0, 1, 14, 5);
+  const accessAt = Date.UTC(2026, 0, 1, 14, 12);
+  assert.equal(Math.ceil(targetTime / FIVE_MIN) * FIVE_MIN, endAt);
+
+  const labelReport = {
+    status: "OK",
+    featureSnapshotId: "a".repeat(64),
+    labelSnapshotId: "b".repeat(64),
+    scope: { experimentId: EXP, collectionPeriod: PERIOD },
+    pooledLabels: [{
+      K: [EXP, scanTime, "BTCUSDT"],
+      decisionTime,
+      scanTime,
+      symbol: "BTCUSDT",
+      horizonHours: 4,
+      targetTime,
+      endAt,
+      targetCandleCloseTime: endAt,
+      availableAt: accessAt,
+      Y: true,
+      G: 1.2,
+      category: "valid",
+      labelValid: true,
+      gross: { status: "valid" },
+    }],
+  };
+  const tooEarly = m.buildLabelsToEvents(labelReport, { now: Date.UTC(2026, 0, 1, 14, 10) });
+  assert.equal(tooEarly.events.length, 0);
+  assert.equal(tooEarly.rejected.length, 1);
+  assert.ok(tooEarly.rejected[0].reasons.includes("label_not_available_yet"));
+  assert.ok(tooEarly.rejected[0].reasons.includes("label_in_future"));
+  const onTime = m.buildLabelsToEvents(labelReport, { now: accessAt });
+  assert.equal(onTime.events.length, 1);
+  assert.deepEqual(onTime.events[0].K, [EXP, scanTime, "BTCUSDT"]);
+  assert.equal(onTime.events[0].scanTime, scanTime);
+  assert.equal(onTime.events[0].decisionTime, decisionTime);
+  assert.equal(onTime.events[0].endAt, endAt);
+
+  const missingScan = clone(labelReport);
+  delete missingScan.pooledLabels[0].scanTime;
+  const rejectedMissingScan = m.buildLabelsToEvents(missingScan, { now: accessAt });
+  assert.equal(rejectedMissingScan.events.length, 0);
+  assert.ok(rejectedMissingScan.rejected[0].reasons.includes("label_identity_missing"));
+
+  const prediction = makePrediction(decisionTime, "BTCUSDT", {
+    eventId: "p-offgrid",
+    overrides: { scanTime, K: [EXP, scanTime, "BTCUSDT"] },
+  });
+  const now = decisionTime + 2 * FIVE_MIN;
+  const plainLabel = makeLabel(decisionTime, "BTCUSDT", true, {
+    eventId: "l-offgrid",
+    scanTime,
+    K: [EXP, scanTime, "BTCUSDT"],
+    availableAt: accessAt,
+  });
+  const earlyGuard = m.guard(null, [prediction, plainLabel], { now: Date.UTC(2026, 0, 1, 14, 10) });
+  assert.equal(earlyGuard.acceptedCount, 1);
+  assert.equal(earlyGuard.rejectedCount, 1);
+  assert.equal(earlyGuard.rejected[0].eventType, "label");
+  assert.ok(earlyGuard.rejected[0].reasons.includes("label_not_available_yet"));
+  const dueGuard = m.guard(null, [prediction, plainLabel], { now: accessAt });
+  assert.equal(dueGuard.acceptedCount, 2);
+  assert.equal(dueGuard.rejectedCount, 0);
+  assert.deepEqual(dueGuard.accepted[0].K, [EXP, scanTime, "BTCUSDT"]);
+  assert.equal(dueGuard.accepted[0].scanTime, scanTime);
+  assert.equal(dueGuard.accepted[0].decisionTime, decisionTime);
+  assert.equal(dueGuard.accepted[1].endAt, endAt);
+
+  const missingScanPrediction = clone(prediction);
+  delete missingScanPrediction.scanTime;
+  const missingScanGuard = m.guard(null, [missingScanPrediction], { now });
+  assert.equal(missingScanGuard.rejectedCount, 1);
+  assert.ok(missingScanGuard.rejected[0].reasons.includes("scan_time_missing"));
+
+  const decisionAsK = clone(prediction);
+  decisionAsK.eventId = "p-decision-k";
+  decisionAsK.K = [EXP, decisionTime, "BTCUSDT"];
+  const badKGuard = m.guard(null, [decisionAsK], { now });
+  assert.equal(badKGuard.rejectedCount, 1);
+  assert.ok(badKGuard.rejected[0].reasons.includes("k_mismatch"));
+
+  const duplicate = clone(prediction);
+  duplicate.eventId = "p-offgrid-conflict";
+  duplicate.probability = 0.1;
+  const duplicateGuard = m.guard(null, [prediction, duplicate], { now });
+  assert.equal(duplicateGuard.acceptedCount, 1);
+  assert.ok(duplicateGuard.rejected[0].reasons.includes("prospective_prediction_conflict"));
 });

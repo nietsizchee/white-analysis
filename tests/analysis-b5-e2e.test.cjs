@@ -455,3 +455,62 @@ test("B5.4 tahmin kaydı sonuçtan önce oluşur; sonraki döngü geçmiş tahmi
     assert.equal(status.modelSuitability.candidateOnly, true);
   }
 });
+
+test("B5.5a gerçek receipt sonrası taze export kabul edilir; slot, lease, acquisition, receipt, evaluation ve commit ayrıdır", async t => {
+  const chain = await buildChain(t);
+  const lastAcquiredAt = chain.responses.at(-1).acquisition.pageAcquiredAt;
+  const plannedSlotAt = lastAcquiredAt - 1000;
+  const receiptAt = lastAcquiredAt + 1000;
+  const commitAt = receiptAt + 1000;
+  const ticks = [plannedSlotAt, plannedSlotAt, receiptAt, receiptAt, commitAt];
+  const clock = () => (ticks.length ? ticks.shift() : commitAt);
+  const backend = chain.m.loop.createInMemoryShadowStorage();
+  const store = chain.m.loop.createShadowCheckpointStore({ backend, clock, leaseTtlMs: 60_000 });
+  const reader = makeReader(chain);
+  const result = await chain.m.loop.runScheduledShadowCycle({
+    store,
+    clock,
+    scope: chain.scope,
+    runId: "e2e-time-separated",
+    exportReader: reader.read,
+  });
+  assert.equal(result.status, "OK", JSON.stringify(result.issues));
+  assert.equal(result.committed, true);
+  assert.equal(result.plannedSlotAt, plannedSlotAt);
+  assert.equal(result.leaseStartedAt, plannedSlotAt);
+  assert.equal(result.acquisitionAt, lastAcquiredAt);
+  assert.equal(result.receiptAt, receiptAt);
+  assert.equal(result.evaluationAt, receiptAt);
+  assert.equal(result.commitAt, commitAt);
+  assert.ok(result.plannedSlotAt < result.acquisitionAt);
+  assert.ok(result.acquisitionAt < result.receiptAt);
+  assert.ok(result.receiptAt < result.commitAt);
+  assert.equal(result.dataCutoff, CUTOFF);
+  assert.equal(result.dataCutoffAt, CUTOFF);
+  assert.equal(result.trainingCutoff, CUTOFF);
+  assert.equal(result.trainingCutoffAt, CUTOFF);
+  assert.ok(result.dataCutoff < result.acquisitionAt);
+  assert.ok(result.dataCutoff < result.receiptAt);
+  assert.notEqual(result.dataCutoff, result.receiptAt);
+  assert.deepEqual(result.timing, {
+    plannedSlotAt,
+    leaseStartedAt: plannedSlotAt,
+    dataCutoffAt: CUTOFF,
+    trainingCutoffAt: CUTOFF,
+    acquisitionAt: lastAcquiredAt,
+    receiptAt,
+    evaluationAt: receiptAt,
+    commitAt,
+  });
+  assertSafety(result);
+
+  const postReceipt = makeReader(chain, { clock: () => lastAcquiredAt - 1 });
+  const postReceiptBundle = await postReceipt.read({ scope: chain.scope, runAt: plannedSlotAt });
+  assert.equal(postReceiptBundle.status, "BLOCKED");
+  assert.ok(postReceiptBundle.issues.includes("page_acquired_after_receipt"));
+
+  const regressed = makeReader(chain, { clock: () => plannedSlotAt - 1 });
+  const regressedBundle = await regressed.read({ scope: chain.scope, runAt: plannedSlotAt });
+  assert.equal(regressedBundle.status, "BLOCKED");
+  assert.ok(regressedBundle.issues.includes("clock_regressed"));
+});

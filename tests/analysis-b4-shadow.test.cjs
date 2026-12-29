@@ -71,6 +71,7 @@ function validEvidence() {
 }
 function predictionEvent(options = {}) {
   const decisionTime = options.decisionTime ?? D0 + HOUR;
+  const scanTime = options.scanTime ?? decisionTime;
   const symbol = options.symbol ?? "BTCUSDT";
   const event = {
     eventId: options.eventId ?? nextId("pred"),
@@ -78,8 +79,9 @@ function predictionEvent(options = {}) {
     experimentId: EXP,
     collectionPeriod: PERIOD,
     scope: scope(),
-    K: [EXP, decisionTime, symbol],
+    K: [EXP, scanTime, symbol],
     decisionTime,
+    scanTime,
     symbol,
     horizonHours: 4,
     modelId: options.modelId ?? "M0",
@@ -110,18 +112,21 @@ function predictionEvent(options = {}) {
 }
 function labelEvent(options = {}) {
   const decisionTime = options.decisionTime ?? D0 + HOUR;
+  const scanTime = options.scanTime ?? decisionTime;
   const symbol = options.symbol ?? "BTCUSDT";
-  const endAt = decisionTime + 4 * HOUR;
+  const endAt = Math.ceil((decisionTime + 4 * HOUR) / 300_000) * 300_000;
   const event = {
     eventId: options.eventId ?? nextId("label"),
     eventType: "label",
     experimentId: EXP,
     collectionPeriod: PERIOD,
     scope: scope(),
-    K: [EXP, decisionTime, symbol],
+    K: [EXP, scanTime, symbol],
     decisionTime,
+    scanTime,
     symbol,
     horizonHours: 4,
+    targetTime: decisionTime + 4 * HOUR,
     endAt,
     availableAt: options.availableAt ?? endAt + 1000,
     observedAt: options.observedAt ?? endAt + 500,
@@ -849,4 +854,68 @@ test("B4.7 periyodik run/checkpoint sözleşmesi, restart idempotence ve sonraki
   const missingRunId = runPeriodicShadowCycle(createShadowLedger(), { ...cycle1, runId: null });
   assert.equal(missingRunId.report.status, "ABSTAIN");
   assert.ok(missingRunId.report.issues.includes("run_id_missing"));
+});
+
+test("B5.5a B4.7 K scanTime kimliği, decisionTime ayrı alan ve 5m core 4h kapanışı", async () => {
+  const m = await shadow();
+  const scan = Date.UTC(2026, 0, 1, 10, 0);
+  const decision = Date.UTC(2026, 0, 1, 10, 2);
+  const coreClose = Date.UTC(2026, 0, 1, 14, 5);
+  const prediction = predictionEvent({ eventId: "p-off", decisionTime: decision, scanTime: scan });
+  const label = labelEvent({ eventId: "l-off", decisionTime: decision, scanTime: scan });
+  const ledger = m.appendShadowEvents(m.createShadowLedger(), [prediction, label]);
+  assert.equal(ledger.quarantined.length, 0);
+  const storedPrediction = ledger.events.find(event => event.eventType === "prediction");
+  const storedLabel = ledger.events.find(event => event.eventType === "label");
+  assert.deepEqual(storedPrediction.K, [EXP, scan, "BTCUSDT"]);
+  assert.equal(storedPrediction.scanTime, scan);
+  assert.equal(storedPrediction.decisionTime, decision);
+  assert.equal(storedPrediction.endAt, coreClose);
+  assert.deepEqual(storedLabel.K, [EXP, scan, "BTCUSDT"]);
+  assert.equal(storedLabel.scanTime, scan);
+  assert.equal(storedLabel.decisionTime, decision);
+  assert.equal(storedLabel.targetTime, Date.UTC(2026, 0, 1, 14, 2));
+  assert.equal(storedLabel.endAt, coreClose);
+
+  const missingScan = clone(predictionEvent({ eventId: "p-missing-scan" }));
+  delete missingScan.scanTime;
+  const missingScanLedger = m.appendShadowEvents(m.createShadowLedger(), [missingScan]);
+  assert.equal(missingScanLedger.events.length, 0);
+  assert.ok(missingScanLedger.quarantined[0].reasonCodes.includes("scan_time_invalid"));
+
+  const missingDecision = clone(predictionEvent({ eventId: "p-missing-decision" }));
+  delete missingDecision.decisionTime;
+  const missingDecisionLedger = m.appendShadowEvents(m.createShadowLedger(), [missingDecision]);
+  assert.equal(missingDecisionLedger.events.length, 0);
+  assert.ok(missingDecisionLedger.quarantined[0].reasonCodes.includes("decision_time_invalid"));
+
+  const decisionAsK = clone(prediction);
+  decisionAsK.eventId = "p-decision-as-k";
+  decisionAsK.K = [EXP, decision, "BTCUSDT"];
+  const decisionAsKLedger = m.appendShadowEvents(m.createShadowLedger(), [decisionAsK]);
+  assert.equal(decisionAsKLedger.events.length, 0);
+  assert.ok(decisionAsKLedger.quarantined[0].reasonCodes.includes("k_mismatch"));
+
+  const conflict = clone(prediction);
+  conflict.eventId = "p-conflict";
+  conflict.probability = 0.2;
+  const conflictLedger = m.appendShadowEvents(m.createShadowLedger(), [prediction, conflict]);
+  assert.equal(conflictLedger.events.length, 1);
+  assert.equal(conflictLedger.quarantined.length, 1);
+  assert.ok(conflictLedger.quarantined[0].reasonCodes.includes("identity_conflict"));
+
+  const wrongEnd = clone(label);
+  wrongEnd.eventId = "l-wrong-end";
+  wrongEnd.endAt = Date.UTC(2026, 0, 1, 14, 2);
+  const wrongEndLedger = m.appendShadowEvents(m.createShadowLedger(), [wrongEnd]);
+  assert.equal(wrongEndLedger.events.length, 0);
+  assert.ok(wrongEndLedger.quarantined[0].reasonCodes.includes("end_at_mismatch"));
+
+  const alignedDecision = Date.UTC(2026, 0, 1, 10, 0);
+  const alignedPrediction = predictionEvent({ eventId: "p-aligned", decisionTime: alignedDecision, scanTime: alignedDecision });
+  const alignedLabel = labelEvent({ eventId: "l-aligned", decisionTime: alignedDecision, scanTime: alignedDecision });
+  const alignedLedger = m.appendShadowEvents(m.createShadowLedger(), [alignedPrediction, alignedLabel]);
+  assert.equal(alignedLedger.quarantined.length, 0);
+  assert.equal(alignedLedger.events.length, 2);
+  assert.equal(alignedLedger.events.find(event => event.eventType === "label").endAt, Date.UTC(2026, 0, 1, 14, 0));
 });

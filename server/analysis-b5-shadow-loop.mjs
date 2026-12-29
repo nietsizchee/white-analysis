@@ -288,12 +288,13 @@ export function createShadowCheckpointStore(options = {}) {
     };
   }
 
-  async function commit({ scope: scopeInput, owner, runId, expectedRevision, checkpoint, report, status, now } = {}) {
+  async function commit({ scope: scopeInput, owner, runId, expectedRevision, checkpoint, report, status, now, runAt, timing } = {}) {
     const scope = normalizeScope(scopeInput);
     const ownerText = text(owner);
     const runText = text(runId);
     const revision = integer(expectedRevision);
     const nowValue = timeValue(now);
+    const runAtValue = timeValue(runAt) ?? nowValue;
     if (!scopeComplete(scope)) return { ok: false, code: "scope_invalid", issues: ["scope_invalid"] };
     if (!ownerText || !runText) return { ok: false, code: "lease_owner_required", issues: ["lease_owner_required"] };
     if (revision === null || revision < 0) return { ok: false, code: "revision_invalid", issues: ["revision_invalid"] };
@@ -323,7 +324,9 @@ export function createShadowCheckpointStore(options = {}) {
       checkpointHash: nextHash,
       lastRun: {
         runId: runText,
-        runAt: nowValue,
+        runAt: runAtValue,
+        commitAt: nowValue,
+        timing: isObject(timing) ? clone(timing) : null,
         status: text(status) ?? "ABSTAIN",
         reportHash: text(report?.reportHash),
         checkpointHash: nextHash,
@@ -397,6 +400,17 @@ function loopResultBase(scope, runId, runAt) {
     scope,
     runId,
     runAt,
+    plannedSlotAt: runAt,
+    leaseStartedAt: null,
+    dataCutoff: null,
+    dataCutoffAt: null,
+    trainingCutoff: null,
+    trainingCutoffAt: null,
+    acquisitionAt: null,
+    receiptAt: null,
+    evaluationAt: null,
+    commitAt: null,
+    timing: null,
     committed: false,
     idempotent: false,
     checkpointPreserved: true,
@@ -430,26 +444,40 @@ export async function runScheduledShadowCycle(options = {}) {
   const opts = isObject(options) ? options : {};
   const intervalMs = integer(field(opts, "intervalMs", "interval_ms")) ?? DEFAULT_SHADOW_INTERVAL_MS;
   const clock = normalizeClock(field(opts, "clock", "now"));
-  let runAt;
+  let plannedSlotAt;
   try {
-    runAt = await clock();
+    plannedSlotAt = await clock();
   } catch {
     return blockedResult(normalizeScope(opts.scope ?? opts.protocol), null, null, ["clock_invalid"]);
   }
+  const runAt = plannedSlotAt;
   const scope = normalizeScope(field(opts, "scope", "scopeInput") ?? opts.protocol);
-  const runId = text(field(opts, "runId", "run_id")) ?? defaultRunId(runAt, intervalMs);
+  const runId = text(field(opts, "runId", "run_id")) ?? defaultRunId(plannedSlotAt, intervalMs);
   const owner = text(field(opts, "owner", "leaseOwner")) ?? runId;
   if (!scopeComplete(scope)) return blockedResult(scope, runId, runAt, ["scope_invalid"]);
   const store = opts.store;
   if (!store || typeof store.acquireLease !== "function" || typeof store.commit !== "function" || typeof store.releaseLease !== "function") {
     return blockedResult(scope, runId, runAt, ["store_unavailable"]);
   }
+  let leaseStartedAt;
+  try {
+    leaseStartedAt = await clock();
+  } catch {
+    return blockedResult(scope, runId, plannedSlotAt, ["clock_invalid"], { plannedSlotAt });
+  }
+  if (leaseStartedAt < plannedSlotAt) {
+    return blockedResult(scope, runId, plannedSlotAt, ["clock_regressed"], {
+      plannedSlotAt,
+      leaseStartedAt,
+      timing: { plannedSlotAt, leaseStartedAt, dataCutoffAt: null, trainingCutoffAt: null, acquisitionAt: null, receiptAt: null, evaluationAt: null, commitAt: null },
+    });
+  }
 
   const lease = await store.acquireLease({
     scope,
     owner,
     runId,
-    now: runAt,
+    now: leaseStartedAt,
     ttlMs: field(opts, "leaseTtlMs", "lease_ttl_ms"),
   });
   if (!lease.ok) {
@@ -467,6 +495,7 @@ export async function runScheduledShadowCycle(options = {}) {
   }
 
   let revision = lease.revision;
+  let releaseNow = leaseStartedAt;
   const baseCheckpoint = lease.checkpoint ?? null;
   try {
     const validity = validateRecord(lease.record, scope);
@@ -477,10 +506,14 @@ export async function runScheduledShadowCycle(options = {}) {
       });
     }
     const lastRunAt = timeValue(lease.record?.lastRun?.runAt);
-    if (lastRunAt !== null && runAt < lastRunAt) {
-      return blockedResult(scope, runId, runAt, ["run_time_regressed"], {
+    const priorCycleIds = new Set(Array.isArray(baseCheckpoint?.completedCycles) ? baseCheckpoint.completedCycles.map(entry => entry.runId) : []);
+    if (lastRunAt !== null && plannedSlotAt < lastRunAt && !priorCycleIds.has(runId)) {
+      return blockedResult(scope, runId, plannedSlotAt, ["run_time_regressed"], {
+        plannedSlotAt,
+        leaseStartedAt,
         previousCheckpointHash: baseCheckpoint?.checkpointHash ?? null,
         checkpointHash: baseCheckpoint?.checkpointHash ?? null,
+        timing: { plannedSlotAt, leaseStartedAt, dataCutoffAt: null, trainingCutoffAt: null, acquisitionAt: null, receiptAt: null, evaluationAt: null, commitAt: null },
       });
     }
 
@@ -496,8 +529,10 @@ export async function runScheduledShadowCycle(options = {}) {
       bundle = await exportReader({
         scope,
         runId,
-        runAt,
-        now: runAt,
+        runAt: plannedSlotAt,
+        plannedSlotAt,
+        leaseStartedAt,
+        now: plannedSlotAt,
         checkpoint: baseCheckpoint,
         clock,
         intervalMs,
@@ -538,13 +573,67 @@ export async function runScheduledShadowCycle(options = {}) {
         checkpointHash: baseCheckpoint?.checkpointHash ?? null,
       });
     }
+    const bundleTiming = isObject(bundle.timing) ? bundle.timing : {};
+    const dataCutoffAt = timeValue(field(bundle, "dataCutoff", "dataCutoffAt", "cutoff") ?? field(bundleTiming, "dataCutoffAt", "dataCutoff", "dataCutoff"));
+    const trainingCutoffAt = timeValue(field(bundle, "trainingCutoff", "trainingCutoffAt") ?? field(bundleTiming, "trainingCutoffAt", "trainingCutoff"));
+    const acquisitionAt = timeValue(field(bundle, "acquisitionAt", "acquisition_at") ?? field(bundleTiming, "acquisitionAt", "acquisitionAt"));
+    let receiptAt = timeValue(field(bundle, "receiptAt", "receipt_at") ?? field(bundleTiming, "receiptAt", "receiptAt"));
+    let evaluationAt;
+    try {
+      receiptAt = receiptAt ?? await clock();
+      evaluationAt = await clock();
+    } catch {
+      return blockedResult(scope, runId, plannedSlotAt, ["clock_invalid"], {
+        plannedSlotAt,
+        leaseStartedAt,
+        previousCheckpointHash: baseCheckpoint?.checkpointHash ?? null,
+        checkpointHash: baseCheckpoint?.checkpointHash ?? null,
+      });
+    }
+    const acquisitionValue = acquisitionAt ?? receiptAt;
+    const timing = {
+      plannedSlotAt,
+      leaseStartedAt,
+      dataCutoffAt,
+      trainingCutoffAt,
+      acquisitionAt: acquisitionValue,
+      receiptAt,
+      evaluationAt,
+      commitAt: null,
+    };
+    const timingFields = {
+      plannedSlotAt,
+      leaseStartedAt,
+      dataCutoff: dataCutoffAt,
+      dataCutoffAt,
+      trainingCutoff: trainingCutoffAt,
+      trainingCutoffAt,
+      acquisitionAt: acquisitionValue,
+      receiptAt,
+      evaluationAt,
+      timing,
+      previousCheckpointHash: baseCheckpoint?.checkpointHash ?? null,
+      checkpointHash: baseCheckpoint?.checkpointHash ?? null,
+    };
+    if (dataCutoffAt !== null && trainingCutoffAt !== null && trainingCutoffAt > dataCutoffAt) {
+      return blockedResult(scope, runId, plannedSlotAt, ["cutoff_extended", "training_cutoff_extended"], timingFields);
+    }
+    if (acquisitionValue > receiptAt) {
+      return blockedResult(scope, runId, plannedSlotAt, ["page_acquired_after_receipt", "acquisition_after_receipt"], timingFields);
+    }
+    if (receiptAt < leaseStartedAt || evaluationAt < receiptAt || evaluationAt < plannedSlotAt) {
+      return blockedResult(scope, runId, plannedSlotAt, ["clock_regressed"], timingFields);
+    }
     const events = Array.isArray(bundle.events) ? bundle.events : [];
     const evidence = isObject(bundle.evidence) ? bundle.evidence : {};
     const cycle = {
       runId,
-      runAt,
-      period: isObject(bundle.period) ? bundle.period : periodFor(runAt, intervalMs),
-      nextPeriod: isObject(bundle.nextPeriod) ? bundle.nextPeriod : periodFor(runAt + intervalMs, intervalMs),
+      runAt: evaluationAt,
+      plannedSlotAt,
+      leaseStartedAt,
+      evaluationAt,
+      period: isObject(bundle.period) ? bundle.period : periodFor(evaluationAt, intervalMs),
+      nextPeriod: isObject(bundle.nextPeriod) ? bundle.nextPeriod : periodFor(evaluationAt + intervalMs, intervalMs),
       holdout: bundle.holdout,
       events,
       evidence,
@@ -562,7 +651,8 @@ export async function runScheduledShadowCycle(options = {}) {
     const nextCheckpoint = shadow.checkpoint ?? null;
     const previousHash = baseCheckpoint?.checkpointHash ?? null;
     if (!report || report.status === "BLOCKED") {
-      return blockedResult(scope, runId, runAt, sortedUnique(["shadow_cycle_blocked", ...(report?.issues ?? [])]), {
+      return blockedResult(scope, runId, plannedSlotAt, sortedUnique(["shadow_cycle_blocked", ...(report?.issues ?? [])]), {
+        ...timingFields,
         previousCheckpointHash: previousHash,
         checkpointHash: previousHash,
         reportStatus: report?.status ?? null,
@@ -591,7 +681,8 @@ export async function runScheduledShadowCycle(options = {}) {
     const reportOk = report.status === "OK";
     const madeProgress = nextCheckpoint !== null && (reportOk || nextEventCount > baseEventCount || idempotent);
     if (!madeProgress || nextCheckpoint === null) {
-      return abstainResult(scope, runId, runAt, sortedUnique([...(report.issues ?? []), "checkpoint_not_advanced"]), {
+      return abstainResult(scope, runId, plannedSlotAt, sortedUnique([...(report.issues ?? []), "checkpoint_not_advanced"]), {
+        ...timingFields,
         previousCheckpointHash: previousHash,
         checkpointHash: previousHash,
         reportStatus: report.status,
@@ -602,8 +693,11 @@ export async function runScheduledShadowCycle(options = {}) {
     }
     if (idempotent) {
       return deepFreeze({
-        ...loopResultBase(scope, runId, runAt),
+        ...loopResultBase(scope, runId, plannedSlotAt),
         ...baseSafety(),
+        ...timingFields,
+        commitAt: null,
+        timing: { ...timing, commitAt: null },
         status: report.status,
         idempotent: true,
         committed: false,
@@ -618,20 +712,35 @@ export async function runScheduledShadowCycle(options = {}) {
         prospective: shadow.prospective ?? null,
       });
     }
+    let commitAt;
+    try {
+      commitAt = await clock();
+    } catch {
+      return blockedResult(scope, runId, plannedSlotAt, ["clock_invalid"], timingFields);
+    }
+    if (commitAt < evaluationAt) {
+      return blockedResult(scope, runId, plannedSlotAt, ["clock_regressed"], timingFields);
+    }
+    releaseNow = commitAt;
+    const finalTiming = { ...timing, commitAt };
+    const finalTimingFields = { ...timingFields, commitAt, timing: finalTiming, previousCheckpointHash: previousHash, checkpointHash: previousHash };
     let commit = await store.commit({
       scope,
       owner,
       runId,
+      runAt: plannedSlotAt,
+      timing: finalTiming,
       expectedRevision: revision,
       checkpoint: nextCheckpoint,
       report,
       status: report.status,
-      now: runAt,
+      now: commitAt,
     });
     if (!commit.ok) {
       return commit.code === "checkpoint_invalid"
-        ? blockedResult(scope, runId, runAt, ["checkpoint_invalid"], { previousCheckpointHash: previousHash })
-        : abstainResult(scope, runId, runAt, [commit.code], {
+        ? blockedResult(scope, runId, plannedSlotAt, ["checkpoint_invalid"], finalTimingFields)
+        : abstainResult(scope, runId, plannedSlotAt, [commit.code], {
+          ...finalTimingFields,
           checkpointPreserved: true,
           previousCheckpointHash: previousHash,
           checkpointHash: previousHash,
@@ -639,14 +748,15 @@ export async function runScheduledShadowCycle(options = {}) {
         });
     }
     return deepFreeze({
-      ...loopResultBase(scope, runId, runAt),
+      ...loopResultBase(scope, runId, plannedSlotAt),
       ...baseSafety(),
+      ...finalTimingFields,
+      checkpointHash: nextCheckpoint.checkpointHash,
+      previousCheckpointHash: previousHash,
       status: report.status,
       committed: commit.idempotent !== true,
       idempotent: commit.idempotent === true,
       checkpointPreserved: false,
-      checkpointHash: nextCheckpoint.checkpointHash,
-      previousCheckpointHash: previousHash,
       revision: commit.revision,
       reportHash: report.reportHash ?? null,
       reportStatus: report.status,
@@ -656,7 +766,7 @@ export async function runScheduledShadowCycle(options = {}) {
       prospective: shadow.prospective ?? null,
     });
   } finally {
-    await store.releaseLease({ scope, owner, expectedRevision: revision, now: runAt });
+    await store.releaseLease({ scope, owner, expectedRevision: revision, now: releaseNow });
   }
 }
 

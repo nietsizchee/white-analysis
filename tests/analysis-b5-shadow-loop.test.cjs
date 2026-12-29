@@ -37,11 +37,13 @@ function baseEvent(type, id) {
 }
 function predictionEvent(options = {}) {
   const decisionTime = options.decisionTime ?? D0 + HOUR;
+  const scanTime = options.scanTime ?? decisionTime;
   const symbol = "BTCUSDT";
   return {
     ...baseEvent("prediction", options.eventId ?? nextId("pred")),
-    K: [EXP, decisionTime, symbol],
+    K: [EXP, scanTime, symbol],
     decisionTime,
+    scanTime,
     symbol,
     horizonHours: 4,
     modelId: "M0",
@@ -75,14 +77,17 @@ function predictionEvent(options = {}) {
 }
 function labelEvent(options = {}) {
   const decisionTime = options.decisionTime ?? D0 + HOUR;
+  const scanTime = options.scanTime ?? decisionTime;
   const symbol = "BTCUSDT";
-  const endAt = decisionTime + 4 * HOUR;
+  const endAt = Math.ceil((decisionTime + 4 * HOUR) / 300_000) * 300_000;
   return {
     ...baseEvent("label", options.eventId ?? nextId("label")),
-    K: [EXP, decisionTime, symbol],
+    K: [EXP, scanTime, symbol],
     decisionTime,
+    scanTime,
     symbol,
     horizonHours: 4,
+    targetTime: decisionTime + 4 * HOUR,
     endAt,
     availableAt: endAt + 1000,
     observedAt: endAt + 500,

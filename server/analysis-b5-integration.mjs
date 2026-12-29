@@ -132,24 +132,52 @@ export function guardProspectiveEvents(state, rawEvents, options = {}) {
       continue;
     }
     if (eventType === "label") {
-      const decisionTime = timeValue(field(raw, "decisionTime", "decision_time", "scanTime", "scan_time"));
+      const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
+      const scanTime = timeValue(field(raw, "scanTime", "scan_time"));
+      const K = Array.isArray(raw.K) ? raw.K : null;
+      const experimentId = text(field(raw, "experimentId", "experiment_id")) ?? text(field(raw.scope, "experimentId", "experiment_id"));
       const symbol = text(field(raw, "symbol", "pair"));
+      const targetTime = timeValue(field(raw, "targetTime", "target_time"));
       const endAt = timeValue(field(raw, "endAt", "end_at"));
       const availableAt = timeValue(field(raw, "availableAt", "available_at", "labelAvailableAt", "label_available_at"));
+      const observedAtRaw = field(raw, "observedAt", "observed_at");
+      const observedAt = observedAtRaw === undefined || observedAtRaw === null ? null : timeValue(observedAtRaw);
       const reasons = [];
-      if (decisionTime !== null && symbol && endAt !== null) {
-        const coreClose = coreTargetClose(decisionTime, 4);
-        if (coreClose !== null && endAt !== coreClose) reasons.push("label_end_at_mismatch_b1_core");
-        if (endAt !== decisionTime + 4 * HOUR_MS) reasons.push("label_horizon_end_mismatch");
+      if (decisionTime === null) reasons.push("decision_time_missing");
+      if (scanTime === null) reasons.push("scan_time_missing");
+      if (!K || K.length !== 3) reasons.push("label_k_missing");
+      else if ((experimentId && text(K[0]) !== experimentId) || (scanTime !== null && timeValue(K[1]) !== scanTime) || (symbol && text(K[2]) !== symbol)) {
+        reasons.push("label_k_mismatch");
       }
+      if (raw.labelVerified !== true) reasons.push("label_unverified");
+      if (decisionTime !== null) {
+        const expectedTargetTime = decisionTime + 4 * HOUR_MS;
+        const coreClose = coreTargetClose(decisionTime, 4);
+        if (targetTime !== null && targetTime !== expectedTargetTime) reasons.push("target_time_mismatch");
+        if (endAt === null) reasons.push("label_end_at_missing");
+        else if (coreClose === null || endAt !== coreClose) {
+          reasons.push("label_end_at_mismatch_b1_core");
+          reasons.push("label_horizon_end_mismatch");
+        }
+      } else if (endAt === null) reasons.push("label_end_at_missing");
+      if (availableAt === null) reasons.push("label_available_at_missing");
       if (endAt !== null && availableAt !== null && availableAt < endAt) reasons.push("label_available_before_end");
+      if (observedAtRaw !== undefined && observedAtRaw !== null && observedAt === null) reasons.push("label_time_order_invalid");
+      if (observedAt !== null && endAt !== null && (observedAt < endAt || (availableAt !== null && observedAt > availableAt))) reasons.push("label_time_order_invalid");
+      if (now === null) reasons.push("now_invalid");
+      if (availableAt !== null && now !== null && availableAt > now) {
+        reasons.push("label_not_available");
+        reasons.push("label_not_available_yet");
+        reasons.push("label_in_future");
+      }
       if (reasons.length) {
-        rejected.push({ eventId, eventType, decisionTime, reasons: sortedUnique(reasons) });
-        entries.push({ eventId, eventType, status: "rejected", reasons: sortedUnique(reasons) });
+        const uniqueReasons = sortedUnique(reasons);
+        rejected.push({ eventId, eventType, decisionTime, scanTime, K, reasons: uniqueReasons });
+        entries.push({ eventId, eventType, decisionTime, scanTime, status: "rejected", reasons: uniqueReasons });
         continue;
       }
       accepted.push(raw);
-      entries.push({ eventId, eventType, status: "accepted", reasons: [] });
+      entries.push({ eventId, eventType, decisionTime, scanTime, status: "accepted", reasons: [] });
       continue;
     }
     if (eventType !== "prediction") {
@@ -159,8 +187,10 @@ export function guardProspectiveEvents(state, rawEvents, options = {}) {
     }
     const reasons = [];
     const K = Array.isArray(raw.K) ? raw.K : null;
-    const decisionTime = timeValue(field(raw, "decisionTime", "decision_time", "scanTime", "scan_time") ?? K?.[1]);
-    const symbol = text(field(raw, "symbol", "pair") ?? K?.[2]);
+    const experimentId = text(field(raw, "experimentId", "experiment_id")) ?? text(field(raw.scope, "experimentId", "experiment_id"));
+    const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
+    const scanTime = timeValue(field(raw, "scanTime", "scan_time"));
+    const symbol = text(field(raw, "symbol", "pair"));
     const modelId = text(field(raw, "modelId", "model_id"));
     const revisionRaw = field(raw, "revision");
     const revision = revisionRaw === undefined ? 1 : integer(revisionRaw);
@@ -172,29 +202,35 @@ export function guardProspectiveEvents(state, rawEvents, options = {}) {
     if (raw.recordingVerified !== true) reasons.push("recording_unverified");
     if (!text(field(raw, "recordingId", "recordingReference", "recording_id", "recording_reference"))) reasons.push("recording_reference_missing");
     if (decisionTime === null) reasons.push("decision_time_missing");
+    if (scanTime === null) reasons.push("scan_time_missing");
+    if (!K || K.length !== 3) reasons.push("k_missing");
+    else if ((experimentId && text(K[0]) !== experimentId) || (scanTime !== null && timeValue(K[1]) !== scanTime) || (symbol && text(K[2]) !== symbol)) {
+      reasons.push("k_mismatch");
+    }
     if (now === null) reasons.push("now_invalid");
     if (recordedAt !== null && decisionTime !== null) {
+      const coreClose = coreTargetClose(decisionTime, 4);
       if (recordedAt < decisionTime) reasons.push("recording_before_decision");
-      if (recordedAt >= decisionTime + 4 * HOUR_MS) reasons.push("historical_backfill_not_prospective");
+      if (recordedAt >= decisionTime + 4 * HOUR_MS || (coreClose !== null && recordedAt >= coreClose)) reasons.push("historical_backfill_not_prospective");
       if (maxDelay === null || maxDelay < 0) reasons.push("recording_delay_invalid");
       else if (recordedAt > decisionTime + maxDelay) reasons.push("recording_late_not_prospective");
     }
     if (recordedAt !== null && now !== null && recordedAt > now) reasons.push("recording_in_future");
     const outcomeAt = timeValue(field(raw, "outcomeAvailableAt", "labelAvailableAt", "firstOutcomeAccessAt", "outcome_available_at", "label_available_at"));
     if (recordedAt !== null && outcomeAt !== null && recordedAt >= outcomeAt) reasons.push("historical_backfill_not_prospective");
-    if (K && modelId && decisionTime !== null && symbol) {
-      const key = `${kString([K[0] ?? text(field(raw, "experimentId", "experiment_id")), decisionTime, symbol])}|${modelId}`;
+    if (K && modelId && decisionTime !== null && scanTime !== null && symbol) {
+      const key = `${kString([K[0] ?? experimentId, scanTime, symbol])}|${modelId}`;
       if (revision === 1 && seenPredictions.has(key) && !existingPredictions.has(key)) reasons.push("prospective_prediction_conflict");
       if (revision === 1 && !reasons.includes("prospective_revision_locked")) seenPredictions.add(key);
     }
     if (reasons.length) {
       const uniqueReasons = sortedUnique(reasons);
-      rejected.push({ eventId, eventType, decisionTime, modelId, recordedAt, reasons: uniqueReasons });
-      entries.push({ eventId, eventType, recordedAt, decisionTime, modelId, status: "rejected", reasons: uniqueReasons });
+      rejected.push({ eventId, eventType, decisionTime, scanTime, modelId, recordedAt, reasons: uniqueReasons });
+      entries.push({ eventId, eventType, recordedAt, decisionTime, scanTime, modelId, status: "rejected", reasons: uniqueReasons });
       continue;
     }
     accepted.push(raw);
-    entries.push({ eventId, eventType, recordedAt, decisionTime, modelId, status: "accepted", reasons: [] });
+    entries.push({ eventId, eventType, recordedAt, decisionTime, scanTime, modelId, status: "accepted", reasons: [] });
   }
   return deepFreeze({
     checked: entries.length,
@@ -239,27 +275,44 @@ export function buildShadowLabelEventsFromLabels(labelsReport, options = {}) {
     if (allowed && !allowed.has(kString(record.K))) continue;
     if (record.labelValid !== true || record.category !== "valid" || record.gross?.status !== "valid") continue;
     const decisionTime = timeValue(record.decisionTime);
+    const scanTime = timeValue(record.scanTime);
     const symbol = text(record.symbol);
+    const targetTime = timeValue(record.targetTime);
     const endAt = timeValue(record.endAt ?? record.targetCandleCloseTime);
     const availableAt = timeValue(record.availableAt);
     const Y = typeof record.Y === "boolean" ? record.Y : null;
     const G = finite(record.G ?? record.value);
+    const nowValue = timeValue(opts.now);
     const eventId = `b5-label-${hash({ K: record.K, horizonHours: 4, revision: 1 }).slice(0, 32)}`;
     const reasons = [];
-    if (decisionTime === null || !symbol || !Array.isArray(record.K)) reasons.push("label_identity_missing");
+    const scopeExperimentId = text(scope.experimentId);
+    const K = Array.isArray(record.K) ? record.K : null;
+    if (decisionTime === null || scanTime === null || !symbol || !K || K.length !== 3) reasons.push("label_identity_missing");
+    else if ((scopeExperimentId && text(K[0]) !== scopeExperimentId) || timeValue(K[1]) !== scanTime || text(K[2]) !== symbol) reasons.push("label_k_mismatch");
     if (endAt === null) reasons.push("label_end_at_missing");
     if (availableAt === null) reasons.push("label_available_at_missing");
     if (Y === null) reasons.push("label_value_missing");
     if (G === null) reasons.push("label_gross_missing");
-    if (decisionTime !== null && endAt !== null) {
+    if (decisionTime !== null) {
+      const expectedTargetTime = decisionTime + 4 * HOUR_MS;
       const coreClose = coreTargetClose(decisionTime, 4);
-      if (coreClose === null || endAt !== coreClose) reasons.push("label_end_at_mismatch_b1_core");
-      if (endAt !== decisionTime + 4 * HOUR_MS) reasons.push("label_horizon_end_mismatch");
+      if (targetTime !== null && targetTime !== expectedTargetTime) reasons.push("target_time_mismatch");
+      if (endAt !== null && (coreClose === null || endAt !== coreClose)) {
+        reasons.push("label_end_at_mismatch_b1_core");
+        reasons.push("label_horizon_end_mismatch");
+      }
     }
     if (endAt !== null && availableAt !== null && availableAt < endAt) reasons.push("label_available_before_end");
+    if (opts.now !== undefined && nowValue === null) reasons.push("now_invalid");
+    if (availableAt !== null && nowValue !== null && availableAt > nowValue) {
+      reasons.push("label_not_available");
+      reasons.push("label_not_available_yet");
+      reasons.push("label_in_future");
+    }
     if (!featureSnapshotId) reasons.push("feature_snapshot_missing");
     if (reasons.length) {
-      rejected.push({ K: record.K ?? null, decisionTime, endAt, availableAt, reasons: sortedUnique(reasons) });
+      const uniqueReasons = sortedUnique(reasons);
+      rejected.push({ K: record.K ?? null, decisionTime, scanTime, endAt, availableAt, reasons: uniqueReasons });
       continue;
     }
     const scopeVerified = labelsReport.status === "OK" &&
@@ -272,8 +325,10 @@ export function buildShadowLabelEventsFromLabels(labelsReport, options = {}) {
       scope: { experimentId: text(scope.experimentId), collectionPeriod: text(scope.collectionPeriod) },
       K: record.K,
       decisionTime,
+      scanTime,
       symbol,
       horizonHours: 4,
+      targetTime: decisionTime + 4 * HOUR_MS,
       endAt,
       availableAt,
       Y,
@@ -337,10 +392,20 @@ export function buildProspectivePredictionEvents(input = {}) {
     const key = kString(prediction.K);
     const record = recordByK.get(key);
     if (!record) continue;
-    const decisionTime = timeValue(prediction.decisionTime ?? record.decisionTime);
-    const symbol = text(prediction.symbol ?? record.symbol);
-    const K = Array.isArray(record.K) ? record.K : prediction.K;
-    if (decisionTime === null || !symbol || !Array.isArray(K)) continue;
+    const decisionTime = timeValue(record.decisionTime);
+    const scanTime = timeValue(record.scanTime);
+    const predictionDecisionTime = timeValue(prediction.decisionTime);
+    const symbol = text(record.symbol);
+    const K = Array.isArray(record.K) ? record.K : null;
+    const identityReasons = [];
+    if (decisionTime === null) identityReasons.push("decision_time_missing");
+    if (scanTime === null) identityReasons.push("scan_time_missing");
+    if (!K || K.length !== 3 || timeValue(K[1]) !== scanTime || (symbol && text(K[2]) !== symbol)) identityReasons.push("k_mismatch");
+    if (predictionDecisionTime !== null && decisionTime !== null && predictionDecisionTime !== decisionTime) identityReasons.push("decision_time_conflict");
+    if (identityReasons.length) {
+      rejected.push({ K: K ?? prediction.K, decisionTime, scanTime, symbol, modelId: "identity", reasons: sortedUnique(identityReasons) });
+      continue;
+    }
     const candidateIds = unique([
       text(field(record, "candidateId", "candidate_id")),
       ...rows(record.candidateIds),
@@ -402,8 +467,10 @@ export function buildProspectivePredictionEvents(input = {}) {
         scope: { experimentId: text(scope.experimentId), collectionPeriod: text(scope.collectionPeriod) },
         K,
         decisionTime,
+        scanTime,
         symbol,
         horizonHours: 4,
+        targetTime: decisionTime + 4 * HOUR_MS,
         modelId,
         modelVersion: text(frozen.modelVersion),
         modelHash: text(frozen.modelHash),
@@ -450,7 +517,9 @@ export function runB5ShadowCycle(state, cycle = {}, options = {}) {
     experimentId: text(field(protocol, "experimentId", "experiment_id") ?? field(cycleObject, "experimentId", "experiment_id")),
     collectionPeriod: text(field(protocol, "collectionPeriod", "collection_period") ?? field(cycleObject, "collectionPeriod", "collection_period")),
   };
-  const now = timeValue(field(cycleObject, "runAt", "run_at") ?? field(protocol, "now", "runAt", "run_at"));
+  const plannedSlotAt = timeValue(field(cycleObject, "plannedSlotAt", "planned_slot_at", "runAt", "run_at") ?? field(protocol, "now", "runAt", "run_at"));
+  const evaluationAt = timeValue(field(cycleObject, "evaluationAt", "evaluation_at", "runAt", "run_at") ?? field(protocol, "now", "runAt", "run_at"));
+  const now = evaluationAt ?? plannedSlotAt;
   const rawEvents = Array.isArray(cycleObject.events) ? cycleObject.events : [];
   const guardOptions = {
     now,
@@ -458,7 +527,16 @@ export function runB5ShadowCycle(state, cycle = {}, options = {}) {
     maxRecordingDelayMs: field(options, "maxRecordingDelayMs", "max_recording_delay_ms") ?? field(cycleObject, "maxRecordingDelayMs", "max_recording_delay_ms"),
   };
   const guard = guardProspectiveEvents(state, rawEvents, guardOptions);
-  const forwarded = { ...cycleObject, events: guard.accepted };
+  const forwarded = { ...cycleObject, runAt: now, plannedSlotAt: plannedSlotAt ?? now, evaluationAt: now, events: guard.accepted };
+  if (now !== null && plannedSlotAt !== null && now < plannedSlotAt) {
+    return deepFreeze({
+      ledger: null,
+      checkpoint: state?.version === "analysis-b4-shadow-checkpoint-v1" ? state : null,
+      report: { status: "BLOCKED", issues: ["clock_regressed"], reasonCodes: ["clock_regressed"], canTrain: false, canTrade: false, canChangePolicy: false, retrainCandidate: { status: "ABSTAIN" } },
+      idempotent: false,
+      prospective: { checked: guard.checked, acceptedCount: 0, rejectedCount: guard.checked, entries: guard.entries, rejected: guard.rejected },
+    });
+  }
   let result;
   try {
     result = runPeriodicShadowCycle(state, forwarded);

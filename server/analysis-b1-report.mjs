@@ -996,6 +996,7 @@ function baseResult(entry, horizon, targetRule, now) {
     candidateId: entry.id ?? entry.computedKey,
     experimentId: entry.experimentId,
     scanTime: entry.scanTime,
+    decisionTime: entry.decisionTime,
     symbol: entry.symbol,
     strategy: entry.strategy,
     horizonHours: horizon,

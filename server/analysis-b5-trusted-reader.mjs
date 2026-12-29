@@ -377,12 +377,15 @@ function validRecordings(rawRecordings, runAt, scope) {
   const rejected = [];
   for (const raw of Array.isArray(rawRecordings) ? rawRecordings : []) {
     const K = Array.isArray(raw?.K) ? raw.K : null;
-    const decisionTime = timeValue(raw?.decisionTime ?? K?.[1]);
+    const decisionTime = timeValue(field(raw ?? {}, "decisionTime", "decision_time"));
+    const scanTime = timeValue(field(raw ?? {}, "scanTime", "scan_time"));
     const recordedAt = timeValue(field(raw ?? {}, "recordedAt", "recordingAt", "recorded_at", "recording_at"));
     const outcomeAt = timeValue(field(raw ?? {}, "outcomeAvailableAt", "labelAvailableAt", "outcome_available_at", "label_available_at"));
     const reasons = [];
     if (!K || K.length < 3) reasons.push("recording_K_missing");
     if (K?.[0] !== undefined && K[0] !== scope.experimentId) reasons.push("recording_scope_mismatch");
+    if (scanTime === null) reasons.push("recording_scan_missing");
+    else if (K?.length >= 3 && timeValue(K[1]) !== scanTime) reasons.push("recording_k_mismatch");
     if (decisionTime === null) reasons.push("recording_decision_missing");
     if (recordedAt === null) reasons.push("recording_time_missing");
     if (raw?.recordingVerified !== true) reasons.push("recording_unverified");
@@ -391,7 +394,7 @@ function validRecordings(rawRecordings, runAt, scope) {
     if (decisionTime !== null && recordedAt !== null && recordedAt < decisionTime) reasons.push("recording_before_decision");
     if (decisionTime !== null && recordedAt !== null && recordedAt >= decisionTime + 4 * 3_600_000) reasons.push("historical_backfill_not_prospective");
     if (recordedAt !== null && outcomeAt !== null && recordedAt >= outcomeAt) reasons.push("outcome_already_known");
-    if (reasons.length) rejected.push({ K, decisionTime, recordedAt, reasons: sortedUnique(reasons) });
+    if (reasons.length) rejected.push({ K, decisionTime, scanTime, recordedAt, reasons: sortedUnique(reasons) });
     else accepted.push(clone(raw));
   }
   return { accepted, rejected };
@@ -459,6 +462,26 @@ export function createTrustedB5ExportReader(options = {}) {
     if (!Array.isArray(responses) || !responses.length) {
       return result({ status: "ABSTAIN", scope, issues: ["export_pages_missing"], extra: { descriptiveOnly: true } });
     }
+    const plannedSlotAt = runAt;
+    const leaseStartedAt = timeValue(field(context, "leaseStartedAt", "lease_started_at") ?? field(opts, "leaseStartedAt", "lease_started_at"));
+    const injectedClock = context.clock ?? opts.clock ?? null;
+    let receiptAt = timeValue(field(context, "receiptAt", "receipt_at") ?? field(opts, "receiptAt", "receipt_at"));
+    if (receiptAt === null && typeof injectedClock === "function") {
+      try {
+        receiptAt = timeValue(await injectedClock());
+      } catch {
+        return result({ status: "BLOCKED", scope, issues: ["clock_invalid"], extra: { descriptiveOnly: false } });
+      }
+    }
+    // Direct callers without a clock use the supplied run time as the
+    // receipt/evaluation clock. The loop always supplies its injected clock.
+    if (receiptAt === null) receiptAt = runAt;
+    const clockIssues = [];
+    if (receiptAt < plannedSlotAt) clockIssues.push("clock_regressed");
+    if (leaseStartedAt !== null && receiptAt < leaseStartedAt) clockIssues.push("clock_regressed");
+    if (clockIssues.length) {
+      return result({ status: "BLOCKED", scope, issues: sortedUnique(clockIssues), extra: { chain: null, verified: false } });
+    }
     const chain = verifyB5ExportChain({
       responses,
       scope,
@@ -479,15 +502,38 @@ export function createTrustedB5ExportReader(options = {}) {
         },
       });
     }
-    for (const item of chain.pageEvidence) {
-      if (item.pageAcquiredAt > runAt) {
-        return result({
-          status: "BLOCKED",
-          scope,
-          issues: ["page_acquired_after_run_time"],
-          extra: { chain, pageEvidence: chain.pageEvidence, verified: false },
-        });
-      }
+    const acquisitionTimes = chain.pageEvidence.map(item => item.pageAcquiredAt).filter(value => Number.isSafeInteger(value));
+    const acquisitionAt = acquisitionTimes.length ? Math.max(...acquisitionTimes) : null;
+    const dataCutoffAt = chain.pageChain?.firstStartedAt ?? chain.audit?.cutoff ?? null;
+    if (acquisitionAt === null) {
+      return result({
+        status: "BLOCKED",
+        scope,
+        issues: ["acquisition_time_missing"],
+        extra: { chain, pageEvidence: chain.pageEvidence, timing: { plannedSlotAt, leaseStartedAt, dataCutoffAt, trainingCutoffAt: null, acquisitionAt: null, receiptAt, evaluationAt: receiptAt, commitAt: null }, verified: false },
+      });
+    }
+    const postReceipt = chain.pageEvidence.some(item => item.pageAcquiredAt > receiptAt);
+    if (postReceipt) {
+      return result({
+        status: "BLOCKED",
+        scope,
+        issues: ["page_acquired_after_receipt", "page_acquired_after_run_time"],
+        extra: {
+          chain,
+          pageEvidence: chain.pageEvidence,
+          timing: { plannedSlotAt, leaseStartedAt, dataCutoffAt, trainingCutoffAt: null, acquisitionAt, receiptAt, evaluationAt: receiptAt, commitAt: null },
+          verified: false,
+        },
+      });
+    }
+    if (acquisitionAt > receiptAt) {
+      return result({
+        status: "BLOCKED",
+        scope,
+        issues: ["page_acquired_after_receipt", "acquisition_after_receipt"],
+        extra: { chain, pageEvidence: chain.pageEvidence, timing: { plannedSlotAt, leaseStartedAt, dataCutoffAt, trainingCutoffAt: null, acquisitionAt, receiptAt, evaluationAt: receiptAt, commitAt: null }, verified: false },
+      });
     }
 
     const integrationProtocol = {
@@ -513,6 +559,14 @@ export function createTrustedB5ExportReader(options = {}) {
       nullControl: suppliedNullControl ?? undefined,
       protocol: integrationProtocol,
     }, {});
+    const trainingCutoffAt = timeValue(integration.labels?.trainingCutoff ?? integration.labels?.cutoff ?? chain.audit?.cutoff ?? dataCutoffAt);
+    const timing = { plannedSlotAt, leaseStartedAt, dataCutoffAt, trainingCutoffAt, acquisitionAt, receiptAt, evaluationAt: receiptAt, commitAt: null };
+    if (dataCutoffAt === null || trainingCutoffAt === null) {
+      return result({ status: "BLOCKED", scope, issues: ["cutoff_missing"], extra: { chain, pageEvidence: chain.pageEvidence, timing, verified: false } });
+    }
+    if (trainingCutoffAt > dataCutoffAt) {
+      return result({ status: "BLOCKED", scope, issues: ["cutoff_extended", "training_cutoff_extended"], extra: { chain, pageEvidence: chain.pageEvidence, timing, verified: false } });
+    }
     const stageIssues = [];
     const blockedStages = [];
     for (const key of REQUIRED_STAGES) {
@@ -526,7 +580,7 @@ export function createTrustedB5ExportReader(options = {}) {
 
     const evidence = buildEvidenceBundle(integration, { nullControl: suppliedNullControl });
     const modelIssues = evidenceIssues(evidence);
-    const recordingCheck = validRecordings(recordings, runAt, scope);
+    const recordingCheck = validRecordings(recordings, receiptAt, scope);
     let events = [];
     let descriptiveOnly = true;
     let predictionCount = 0;
@@ -553,7 +607,7 @@ export function createTrustedB5ExportReader(options = {}) {
         });
         const allowedKeys = new Set(predictions.events.map(event => Array.isArray(event.K) ? event.K.join("|") : String(event.K ?? "")));
         const labels = allowedKeys.size && integration.labels?.status === "OK"
-          ? buildShadowLabelEventsFromLabels(integration.labels, { allowedKeys })
+          ? buildShadowLabelEventsFromLabels(integration.labels, { allowedKeys, now: receiptAt })
           : { events: [], rejected: [], issues: [] };
         predictionCount = predictions.events.length;
         labelCount = labels.events.length;
@@ -581,6 +635,17 @@ export function createTrustedB5ExportReader(options = {}) {
       extra: {
         descriptiveOnly: status !== "OK" ? true : descriptiveOnly,
         verified: status === "OK",
+        plannedSlotAt,
+        leaseStartedAt,
+        dataCutoff: dataCutoffAt,
+        dataCutoffAt,
+        trainingCutoff: trainingCutoffAt,
+        trainingCutoffAt,
+        acquisitionAt,
+        receiptAt,
+        evaluationAt: receiptAt,
+        commitAt: null,
+        timing,
         pages: chain.pages,
         rawPages: chain.rawPages,
         merged: chain.merged,

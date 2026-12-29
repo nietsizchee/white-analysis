@@ -102,11 +102,8 @@ function direction(value) {
   if (!Number.isFinite(value)) return { Y: null, zero: null, direction: null };
   return { Y: value > 0, zero: value === 0, direction: value > 0 ? "positive" : value < 0 ? "negative" : "zero" };
 }
-function decisionTimeFor(result, horizon) {
-  const explicit = timeValue(field(result, "decisionTime", "decision_time"));
-  if (explicit !== null) return explicit;
-  const targetTime = timeValue(field(result, "targetTime", "target_time"));
-  return targetTime === null ? null : targetTime - horizon * HOUR_MS;
+function decisionTimeFor(result) {
+  return timeValue(field(result, "decisionTime", "decision_time"));
 }
 function identityFor(result) {
   const experimentId = text(field(result, "experimentId", "experiment_id"));
@@ -201,6 +198,7 @@ function validateInputs(audit, b1, b3, evidence) {
   if (evidence?.trainingCutoff !== undefined || evidence?.trainingCutoffMs !== undefined) {
     trainingCutoff = timeValue(evidence.trainingCutoff ?? evidence.trainingCutoffMs);
     if (trainingCutoff === null) add("training_cutoff_invalid");
+    else if (cutoff !== null && trainingCutoff > cutoff) add("training_cutoff_extended");
   }
   let reports = { b1, b3 };
   let recomputedAudit = null;
@@ -547,7 +545,7 @@ function buildStrategyRecord(result, context) {
   const horizon = integer(field(result, "horizonHours", "horizon_hours"));
   const identity = identityFor(result);
   const candidateId = text(field(result, "candidateId", "candidate_id"));
-  const decisionTime = decisionTimeFor(result, horizon);
+  const decisionTime = decisionTimeFor(result);
   const target = decisionTime !== null && LABEL_HORIZONS.includes(horizon) ? resolveTargetCandle(decisionTime, horizon, { targetRule: context.targetRule }) : null;
   const endAt = target?.targetCandleCloseTime ?? null;
   const ids = evidenceIds(context.evidence, [candidateId]);

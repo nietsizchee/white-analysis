@@ -226,6 +226,8 @@ function makeRecordings(startScan = 6, endScan = 7) {
     for (const symbol of SYMBOLS) {
       recordings.push({
         K: [EXP, decision, symbol],
+        decisionTime: decision,
+        scanTime: decision,
         recordedAt: decision + 1000,
         recordingVerified: true,
         recordingId: `rec-${decision}-${symbol}`,
