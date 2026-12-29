@@ -111,6 +111,7 @@ const SAFE_MESSAGES = Object.freeze({
   export_rejected: "Export isteği reddedildi.",
   page_access_before_start: "Sayfa erişim zamanı export başlangıcından önce olamaz.",
   late_page_after_cutoff: "Geç sayfa eski cutoff sonrasında gözlenmiş kanıt taşıyor.",
+  clock_regressed: "Enjekte edilen clock geriye gitti; sayfa kanıtı güvenilir değil.",
 });
 
 function safeMessage(code) {
@@ -483,13 +484,14 @@ async function handleRequest(request, options) {
     return configError(503, "db_unavailable");
   }
 
-  // The clock is read once per HTTP request, before any DB call. Page 1 fixes
-  // the export cutoff (startedAt). Later cursor pages are fetched at their own
-  // access time and never move or reuse that cutoff as their observation time.
+  // Three distinct times: requestStartedAt is read before any DB call and fixes
+  // the export cutoff for page 1. pageAcquiredAt is read only after the SELECT
+  // for this page completes. A cursor page may arrive later, but it never moves
+  // or reuses the old cutoff as its own acquisition time.
   const clock = resolveClock(options);
-  let accessedAt;
+  let requestStartedAt;
   try {
-    accessedAt = await clock();
+    requestStartedAt = await clock();
   } catch {
     return configError(503, "invalid_now");
   }
@@ -500,7 +502,7 @@ async function handleRequest(request, options) {
       db: options.db,
       experimentId: requestedScope.experimentId,
       collectionPeriod: requestedScope.collectionPeriod,
-      now: () => accessedAt,
+      now: () => requestStartedAt,
       maxLimit,
       synthetic: options.synthetic === true,
       ...journalOptions,
@@ -530,6 +532,12 @@ async function handleRequest(request, options) {
   }
 
   if (!isObject(page)) return errorResponse(503, "export_interrupted");
+  let pageAcquiredAt;
+  try {
+    pageAcquiredAt = await clock();
+  } catch {
+    return configError(503, "invalid_now");
+  }
   if (page.scope?.experimentId !== requestedScope.experimentId ||
       page.scope?.collectionPeriod !== requestedScope.collectionPeriod ||
       page.experimentId !== requestedScope.experimentId ||
@@ -546,36 +554,59 @@ async function handleRequest(request, options) {
   if (page.consistency?.exactSnapshot !== false) {
     return configError(500, "export_rejected");
   }
-  if (page.page === 1 && page.startedAt !== accessedAt) {
+  if (page.page === 1 && page.startedAt !== requestStartedAt) {
     return configError(500, "export_rejected");
   }
-  if (page.page > 1 && accessedAt < page.startedAt) {
+  if (page.page > 1 && requestStartedAt < page.startedAt) {
     return errorResponse(409, "page_access_before_start", {
       body: {
         exportIncomplete: true,
         discardIncompleteExport: true,
-        acquisition: { exportStartedAt: page.startedAt, pageAccessedAt: accessedAt, clockBackwards: true },
+        acquisition: {
+          requestStartedAt,
+          exportStartedAt: page.startedAt,
+          pageAcquiredAt,
+          clockBackwards: true,
+        },
+      },
+    });
+  }
+  if (pageAcquiredAt < requestStartedAt || pageAcquiredAt < page.startedAt) {
+    return errorResponse(409, "clock_regressed", {
+      body: {
+        exportIncomplete: true,
+        discardIncompleteExport: true,
+        acquisition: {
+          requestStartedAt,
+          exportStartedAt: page.startedAt,
+          pageAcquiredAt,
+          clockMonotonic: false,
+          cutoffExtended: false,
+        },
       },
     });
   }
   const lateEvidence = lateEvidenceViolation(page, page.startedAt);
   if (lateEvidence) {
-    return errorResponse(409, "late_page_after_cutoff", {
+    const acquiredBeforeEvidence = lateEvidence.value > pageAcquiredAt;
+    return errorResponse(409, acquiredBeforeEvidence ? "clock_regressed" : "late_page_after_cutoff", {
       body: {
         exportIncomplete: true,
         discardIncompleteExport: true,
         acquisition: {
+          requestStartedAt,
           exportStartedAt: page.startedAt,
-          pageAccessedAt: accessedAt,
+          pageAcquiredAt,
+          clockMonotonic: !acquiredBeforeEvidence,
           latePage: page.page > 1,
           cutoffExtended: false,
         },
-        lateEvidence,
+        lateEvidence: { ...lateEvidence, afterPageAcquiredAt: acquiredBeforeEvidence },
       },
     });
   }
   const pageLate = page.page > 1;
-  const accessAfterStart = accessedAt >= page.startedAt;
+  const accessAfterStart = pageAcquiredAt >= page.startedAt;
 
   const rawBytesString = JSON.stringify(page);
   if (containsSensitive(page) || containsSensitive(rawBytesString)) {
@@ -591,17 +622,22 @@ async function handleRequest(request, options) {
     cacheControl: "no-store",
     scope: requestedScope,
     acquisition: {
+      requestStartedAt,
+      exportStartedAt: page.startedAt,
+      pageAcquiredAt,
+      pageAccessedAt: pageAcquiredAt,
       acquiredAt: page.startedAt,
       startedAt: page.startedAt,
-      pageAccessedAt: accessedAt,
       clock: "dependency_injected_clock",
-      routeObservedAt: accessedAt,
-      clockOffsetFromStartMs: accessedAt - page.startedAt,
+      routeObservedAt: pageAcquiredAt,
+      pageAccessMs: pageAcquiredAt - requestStartedAt,
+      clockOffsetFromStartMs: pageAcquiredAt - page.startedAt,
+      clockMonotonic: true,
       latePage: pageLate,
       accessAfterStart,
       cutoffExtended: false,
       pageAccessSeparated: true,
-      note: "Export başlangıcı (startedAt) ile bu sayfanın gerçek erişim zamanı (pageAccessedAt) ayrıdır; geç sayfa cutoff'u ilerletmez.",
+      note: "requestStartedAt istek başlangıcı, exportStartedAt sabit cutoff, pageAcquiredAt SELECT sonrası gerçek erişim zamanıdır; geç sayfa cutoff'u ilerletmez.",
     },
     page,
     rawBytes: { bytes: rawBytesString, encoding: "utf8" },
@@ -618,10 +654,13 @@ async function handleRequest(request, options) {
         nextCursor: page.nextCursor,
         done: page.done,
         startedAt: page.startedAt,
+        requestStartedAt,
         exportStartedAt: page.startedAt,
-        pageAccessedAt: accessedAt,
+        pageAcquiredAt,
+        pageAccessedAt: pageAcquiredAt,
         latePage: pageLate,
         accessAfterStart,
+        clockMonotonic: true,
         cutoffExtended: false,
         lateEvidenceChecked: true,
         scanWatermark: page.scanWatermark,

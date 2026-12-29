@@ -57,14 +57,14 @@ Başarılı yanıt:
   "prospectiveEvidence": false,
   "historicalRecordsAreNotProspective": true,
   "scope": { "experimentId": "...", "collectionPeriod": "..." },
-  "acquisition": { "acquiredAt": 0, "clock": "dependency_injected_clock", "routeObservedAt": 0 },
+  "acquisition": { "requestStartedAt": 0, "exportStartedAt": 0, "pageAcquiredAt": 0, "clock": "dependency_injected_clock" },
   "page": { "...": "B2 analysis-b2-export-v1 sayfası" },
   "rawBytes": { "bytes": "...", "encoding": "utf8" },
   "evidence": {
     "algorithm": "SHA-256",
     "rawSha256": "...",
     "canonicalPageSha256": "...",
-    "pageChain": { "page": 1, "cursor": null, "nextCursor": "...", "startedAt": 0, "scanWatermark": 0 },
+    "pageChain": { "page": 1, "cursor": null, "nextCursor": "...", "requestStartedAt": 0, "exportStartedAt": 0, "pageAcquiredAt": 0, "scanWatermark": 0 },
     "exactSnapshot": false,
     "snapshotGuarantee": "none",
     "journalIncluded": false,
@@ -75,9 +75,11 @@ Başarılı yanıt:
 
 - `page`, B2'nin gerçek sayfa çıktısıdır; sabit tablo/kolon allowlist'i, bind `SELECT`, bounded keyset pagination ve deterministic cursor B2'den gelir.
 - `rawBytes.bytes` sayfanın birebir JSON byte'larıdır; `evidence.rawSha256` bu byte'ların SHA-256 değeridir. `evidence.canonicalPageSha256` sıralı anahtarlı canonical JSON hash'idir.
-- `acquisition.acquiredAt` ve `acquisition.startedAt`, enjekte edilen clock ile export başlangıcında belirlenen `startedAt` değeridir. Sayfa zinciri boyunca aynı kalır.
-- `acquisition.pageAccessedAt` her HTTP isteğinde, DB çağrısından önce enjekte edilen clock'tan okunur. İlk sayfada `pageAccessedAt===startedAt` olur. Cursor sayfalarında `pageAccessedAt>=startedAt` zorunludur; bu sayfa gerçek erişim zamanıyla işaretlenir ve eski cutoff'u ilerletmez (`cutoffExtended=false`, `latePage=true`, `pageAccessSeparated=true`).
-- `evidence.pageChain` aynı ayrımı `exportStartedAt`, `pageAccessedAt`, `latePage`, `accessAfterStart`, `cutoffExtended=false` ve `lateEvidenceChecked=true` ile taşır.
+- `acquisition.exportStartedAt` ve `acquisition.startedAt`, ilk istekte sabitlenen export cutoff'udur. Sayfa zinciri boyunca aynı kalır ve hiçbir geç sayfa bunu ileri almaz.
+- `acquisition.requestStartedAt` her HTTP isteğinde DB çağrısından önce okunur.
+- `acquisition.pageAcquiredAt` yalnız SELECT tamamlandıktan sonra okunur. Bu üç zaman ayrıdır: istek başlangıcı, sabit cutoff ve gerçek sayfa erişimi.
+- İlk sayfada `requestStartedAt===exportStartedAt` zorunludur. Cursor sayfalarında `requestStartedAt>=exportStartedAt` ve `pageAcquiredAt>=requestStartedAt` zorunludur. `pageAcquiredAt` cutoff'tan veya istek başlangıcından geriye giderse route `409`, `status:"BLOCKED"`, `code:"clock_regressed"` döner. `cutoffExtended` her zaman `false` kalır.
+- `evidence.pageChain` aynı ayrımı `requestStartedAt`, `exportStartedAt`, `pageAcquiredAt`, `clockMonotonic`, `latePage`, `accessAfterStart`, `cutoffExtended=false` ve `lateEvidenceChecked=true` ile taşır.
 - `pageChain` sayfa numarası, cursor/nextCursor, `done`, `startedAt`, `scanWatermark`, cursor scope ve watermark doğrulama sonucunu taşır. Çok sayfalı export B5.1'de `mergeAnalysisB2ExportPages(rawPages)` ile birleştirilebilir.
 - Route exact snapshot iddia etmez: `exactSnapshot=false`, `snapshotGuarantee="none"`, `consistency.crossTableTransaction=false`, `lateArrivingRowsNotSnapshotGuaranteed=true` korunur.
 - B5.1 manifest bağlaması için istemci, sayfaların `rawBytes.bytes` değerlerini sırayla birleştirip `manifest.rawSha256` yazar; `auditSnapshot` sonucundaki `snapshotId` değerini `manifest.canonicalContentSha256` ve `manifest.rawContentBinding.canonicalContentSha256` alanlarına bağlar. Test bunu 2+ sayfa ile B4 audit ve B5.1 export/audit aşamalarında doğrular.
@@ -93,7 +95,7 @@ Başarılı yanıt:
 - API key, token, access key, secret, private portfolio, workspace, arşiv ve Testnet alanları seçilen kolon allowlist'i dışında kalır; hassas anahtar içeren JSON hücreleri `unsafe_export_field` ile reddedilir. Route log yazmaz, response'u tekrar hassas anahtar taramasından geçirir ve hata mesajlarını sabit güvenli metinlerden üretir.
 - Eksik DB bağlantısı, kesinti veya DB hatası `503` ve `status:"BLOCKED"` ile güvenli biçimde döner; `exportIncomplete=true`, `discardIncompleteExport=true`, `exactSnapshot=false` taşır ve kısmi sonuç kullanılmamalıdır.
 - Değişen follow-up sayfalar arasında sessiz snapshot olarak sunulmaz; B2 consistency `followupsMutableBetweenPages=true`, `exactSnapshot=false` kalır. Çelişkili duplicate sayfalar B2 merge'de `followup_changed_during_export` verir ve B5.1 `BLOCKED` olur.
-- Geç sayfa eski cutoff'a sızamaz. Sayfadaki `analysis_scans`, `analysis_candidates`, `analysis_followups` ve `journal.closed` satırlarında `observed_at`, `candle_close_time` veya journal `scan_time` değeri `startedAt` sonrasındaysa route `409` ve `status:"BLOCKED"`, `code:"late_page_after_cutoff"` döner; `exportIncomplete=true`, `discardIncompleteExport=true` olur. Geç sayfanın erişim zamanı export başlangıcından önceyse `409` ve `code:"page_access_before_start"` döner.
+- Geç sayfa eski cutoff'a sızamaz. Sayfadaki `analysis_scans`, `analysis_candidates`, `analysis_followups` ve `journal.closed` satırlarında `observed_at`, `candle_close_time` veya journal `scan_time` değeri `startedAt` sonrasındaysa route `409` ve `status:"BLOCKED"`, `code:"late_page_after_cutoff"` döner; `exportIncomplete=true`, `discardIncompleteExport=true` olur. Geç sayfanın erişim zamanı export başlangıcından önceyse `409` ve `code:"page_access_before_start"` döner. SELECT sonrası clock geriye giderse veya satırın gözlem zamanı sayfanın `pageAcquiredAt` değerinden sonraysa `409` ve `code:"clock_regressed"` döner.
 - Yanlış scope, aktif olmayan scope, diğer kullanıcı, anonim istek, yanlış method ve cursor scope uyuşmazlığı reddedilir; yetkisiz isteklerde DB sorgu sayısı sıfırdır.
 
 ## Testler

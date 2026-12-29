@@ -55,7 +55,7 @@ Backend sözleşmesi `read(key)` ve `compareAndSwap(key, expectedRevision, nextR
 
 ## Salt okunur durum raporu
 
-`buildShadowLoopStatusReport` yalnız `store.status(scope)` okur. Rapor `status`, `generatedAt`, `storage.revision`, `checkpoint.checkpointHash`, `completedCycles`, `ledgerEvents`, `lastRun`, lease ve güvenlik bayraklarını verir. `readOnly=true`, `canTrade=false`, `canChangePolicy=false`, `canTrain=false` sabittir. Bozuk store `status:"BLOCKED"` döner; rapor hiçbir yazma yapmaz.
+`buildShadowLoopStatusReport` yalnız `store.status(scope)` okur. Rapor `status`, `generatedAt`, `storage.revision`, `checkpoint.checkpointHash`, `completedCycles`, `ledgerEvents`, `lastRun`, lease ve güvenlik bayraklarını verir. Ayrıca `dataQuality` (ledger olayları, prediction/label/risk_veto sayıları, karantina, çakışma ve eksik etiketler), `maturation` (4h olgunlaşma, etiketlenen/bekleyen/gelecek tahminler) ve `modelSuitability` (model kanıtı yeterli mi, yalnız aday mı) alanlarını gösterir. `readOnly=true`, `canTrade=false`, `canChangePolicy=false`, `canTrain=false` sabittir. `modelSuitability.automaticApply=false`, `policyChanged=false`, `thresholdChanged=false`, `holdoutLocked=true` kalır. Bozuk store `status:"BLOCKED"` döner; rapor hiçbir yazma yapmaz.
 
 ## Zamanlayıcı adaptörü
 

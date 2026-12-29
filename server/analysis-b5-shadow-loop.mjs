@@ -327,6 +327,10 @@ export function createShadowCheckpointStore(options = {}) {
         status: text(status) ?? "ABSTAIN",
         reportHash: text(report?.reportHash),
         checkpointHash: nextHash,
+        canTrain: report?.canTrain === true,
+        reportIssues: sortedUnique(report?.issues ?? []),
+        counts: isObject(report?.counts) ? clone(report.counts) : null,
+        evaluationCount: Array.isArray(report?.evaluations) ? report.evaluations.length : 0,
       },
       lease: record?.lease ?? null,
       updatedAt: nowValue,
@@ -513,8 +517,9 @@ export async function runScheduledShadowCycle(options = {}) {
         });
     }
     if (!isObject(bundle) || bundle.status === "ABSTAIN" || bundle.missingData === true) {
-      return abstainResult(scope, runId, runAt, ["export_missing"], {
+      return abstainResult(scope, runId, runAt, ["export_missing", ...(bundle?.issues ?? [])], {
         missingData: true,
+        descriptiveOnly: bundle?.descriptiveOnly === true,
         previousCheckpointHash: baseCheckpoint?.checkpointHash ?? null,
         checkpointHash: baseCheckpoint?.checkpointHash ?? null,
       });
@@ -655,6 +660,112 @@ export async function runScheduledShadowCycle(options = {}) {
   }
 }
 
+const MATURITY_HORIZON_MS = 4 * 3_600_000;
+
+function kString(K) {
+  return Array.isArray(K) ? K.join("|") : String(K ?? "");
+}
+
+function buildDataQuality(record, checkpoint) {
+  const ledger = checkpoint?.ledger ?? null;
+  const events = Array.isArray(ledger?.events) ? ledger.events : [];
+  const quarantined = Array.isArray(ledger?.quarantined) ? ledger.quarantined : [];
+  const predictions = events.filter(event => event?.eventType === "prediction").length;
+  const labels = events.filter(event => event?.eventType === "label").length;
+  const riskVetoes = events.filter(event => event?.eventType === "risk_veto").length;
+  const lastRun = record?.lastRun ?? null;
+  const issues = [];
+  let status = "ABSTAIN";
+  if (!checkpoint) issues.push("no_checkpoint");
+  else if (lastRun?.status === "BLOCKED") {
+    status = "BLOCKED";
+    issues.push("last_run_blocked");
+  } else if (quarantined.length || (lastRun?.counts?.conflicts ?? 0) > 0) {
+    issues.push("quarantined_events");
+  } else {
+    status = "OK";
+  }
+  return {
+    status,
+    issues: sortedUnique(issues),
+    ledgerEvents: events.length,
+    predictions,
+    labels,
+    riskVetoes,
+    quarantined: quarantined.length,
+    conflicts: lastRun?.counts?.conflicts ?? 0,
+    missingLabels: lastRun?.counts?.missingLabels ?? null,
+    pendingLabels: lastRun?.counts?.pendingLabels ?? null,
+    futureLabels: lastRun?.counts?.futureLabels ?? null,
+    holdoutLocked: true,
+  };
+}
+
+function buildMaturation(checkpoint, generatedAt) {
+  const events = Array.isArray(checkpoint?.ledger?.events) ? checkpoint.ledger.events : [];
+  const predictions = events.filter(event => event?.eventType === "prediction");
+  const labelKeys = new Set(events.filter(event => event?.eventType === "label").map(event => kString(event.K)));
+  const seen = new Set();
+  let due = 0;
+  let evaluated = 0;
+  let pending = 0;
+  let missing = 0;
+  let future = 0;
+  for (const prediction of predictions) {
+    const key = kString(prediction.K);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const decisionTime = Number.isSafeInteger(prediction.decisionTime) ? prediction.decisionTime : null;
+    if (decisionTime === null) {
+      missing += 1;
+      continue;
+    }
+    if (decisionTime + MATURITY_HORIZON_MS > generatedAt) {
+      future += 1;
+      continue;
+    }
+    due += 1;
+    if (labelKeys.has(key)) evaluated += 1;
+    else missing += 1;
+  }
+  pending = due - evaluated - missing;
+  return {
+    status: predictions.length === 0 ? "ABSTAIN" : missing > 0 ? "ABSTAIN" : "OK",
+    horizonHours: 4,
+    predictions: predictions.length,
+    uniquePredictions: seen.size,
+    labels: labelKeys.size,
+    due,
+    evaluated,
+    pending,
+    missing,
+    future,
+    evaluateBeforeOutcome: true,
+    historicalBackfill: false,
+    holdoutLocked: true,
+  };
+}
+
+function buildModelSuitability(record, dataQuality) {
+  const lastRun = record?.lastRun ?? null;
+  if (!lastRun) return { status: "ABSTAIN", candidateOnly: true, reasons: ["no_completed_run"] };
+  const reasons = sortedUnique([
+    ...(Array.isArray(lastRun.reportIssues) ? lastRun.reportIssues : []),
+    ...(Array.isArray(dataQuality?.issues) ? dataQuality.issues : []),
+  ]);
+  const eligible = lastRun.status === "OK" && lastRun.canTrain === true && dataQuality?.status === "OK";
+  return {
+    status: eligible ? "OK" : "ABSTAIN",
+    candidateOnly: true,
+    reasons: eligible ? [] : (reasons.length ? reasons : ["insufficient_model_evidence"]),
+    canTrain: lastRun.canTrain === true,
+    automaticApply: false,
+    policyChanged: false,
+    thresholdChanged: false,
+    holdoutLocked: true,
+  };
+}
+
 export async function buildShadowLoopStatusReport(options = {}) {
   const opts = isObject(options) ? options : {};
   const scope = normalizeScope(field(opts, "scope", "scopeInput") ?? opts.protocol);
@@ -708,6 +819,9 @@ export async function buildShadowLoopStatusReport(options = {}) {
   }
   const record = current.record;
   const checkpoint = record?.checkpoint ?? null;
+  const dataQuality = buildDataQuality(record, checkpoint);
+  const maturation = buildMaturation(checkpoint, generatedAt);
+  const modelSuitability = buildModelSuitability(record, dataQuality);
   return deepFreeze({
     version: ANALYSIS_B5_SHADOW_STATUS_VERSION,
     ...baseSafety(),
@@ -715,6 +829,9 @@ export async function buildShadowLoopStatusReport(options = {}) {
     generatedAt,
     scope,
     issues: [],
+    dataQuality,
+    maturation,
+    modelSuitability,
     storage: {
       version: record?.version ?? ANALYSIS_B5_SHADOW_STORE_VERSION,
       revision: record?.revision ?? 0,
