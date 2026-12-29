@@ -109,6 +109,8 @@ const SAFE_MESSAGES = Object.freeze({
   journal_snapshot_rejected: "Doğrulanmamış journal snapshot reddedildi.",
   unsafe_response_blocked: "Güvenli olmayan response engellendi.",
   export_rejected: "Export isteği reddedildi.",
+  page_access_before_start: "Sayfa erişim zamanı export başlangıcından önce olamaz.",
+  late_page_after_cutoff: "Geç sayfa eski cutoff sonrasında gözlenmiş kanıt taşıyor.",
 });
 
 function safeMessage(code) {
@@ -367,6 +369,39 @@ function makeJournalOptions(options) {
   };
 }
 
+// A late page is fetched after the export start. It must not inject rows whose
+// outcome/observation time is after the fixed export cutoff into that cutoff.
+const LATE_EVIDENCE_FIELDS = Object.freeze(["observed_at", "candle_close_time"]);
+
+function lateEvidenceViolation(page, cutoff) {
+  if (!Number.isSafeInteger(cutoff)) return null;
+  for (const tableName of ["analysis_scans", "analysis_candidates", "analysis_followups"]) {
+    const tableRows = page?.[tableName];
+    if (!Array.isArray(tableRows)) continue;
+    for (const row of tableRows) {
+      if (!isObject(row)) continue;
+      for (const fieldName of LATE_EVIDENCE_FIELDS) {
+        const value = row[fieldName];
+        if (Number.isSafeInteger(value) && value > cutoff) {
+          return { table: tableName, field: fieldName, value, cutoff };
+        }
+      }
+    }
+  }
+  if (Array.isArray(page?.journal?.closed)) {
+    for (const row of page.journal.closed) {
+      if (!isObject(row)) continue;
+      for (const fieldName of ["scan_time", "observed_at", "candle_close_time"]) {
+        const value = row[fieldName];
+        if (Number.isSafeInteger(value) && value > cutoff) {
+          return { table: "journal", field: fieldName, value, cutoff };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function mapExportError(error) {
   const code = error instanceof AnalysisB2ExportError ? error.code : null;
   if (code === "invalid_limit") return { httpStatus: 400, code: "invalid_limit" };
@@ -448,13 +483,16 @@ async function handleRequest(request, options) {
     return configError(503, "db_unavailable");
   }
 
-  let acquiredAt = null;
+  // The clock is read once per HTTP request, before any DB call. Page 1 fixes
+  // the export cutoff (startedAt). Later cursor pages are fetched at their own
+  // access time and never move or reuse that cutoff as their observation time.
   const clock = resolveClock(options);
-  const clockWrapper = async () => {
-    const value = await clock();
-    acquiredAt = value;
-    return value;
-  };
+  let accessedAt;
+  try {
+    accessedAt = await clock();
+  } catch {
+    return configError(503, "invalid_now");
+  }
   const journalOptions = makeJournalOptions(options);
   let exporter;
   try {
@@ -462,7 +500,7 @@ async function handleRequest(request, options) {
       db: options.db,
       experimentId: requestedScope.experimentId,
       collectionPeriod: requestedScope.collectionPeriod,
-      now: clockWrapper,
+      now: () => accessedAt,
       maxLimit,
       synthetic: options.synthetic === true,
       ...journalOptions,
@@ -508,9 +546,36 @@ async function handleRequest(request, options) {
   if (page.consistency?.exactSnapshot !== false) {
     return configError(500, "export_rejected");
   }
-  if (acquiredAt !== null && page.startedAt !== acquiredAt) {
+  if (page.page === 1 && page.startedAt !== accessedAt) {
     return configError(500, "export_rejected");
   }
+  if (page.page > 1 && accessedAt < page.startedAt) {
+    return errorResponse(409, "page_access_before_start", {
+      body: {
+        exportIncomplete: true,
+        discardIncompleteExport: true,
+        acquisition: { exportStartedAt: page.startedAt, pageAccessedAt: accessedAt, clockBackwards: true },
+      },
+    });
+  }
+  const lateEvidence = lateEvidenceViolation(page, page.startedAt);
+  if (lateEvidence) {
+    return errorResponse(409, "late_page_after_cutoff", {
+      body: {
+        exportIncomplete: true,
+        discardIncompleteExport: true,
+        acquisition: {
+          exportStartedAt: page.startedAt,
+          pageAccessedAt: accessedAt,
+          latePage: page.page > 1,
+          cutoffExtended: false,
+        },
+        lateEvidence,
+      },
+    });
+  }
+  const pageLate = page.page > 1;
+  const accessAfterStart = accessedAt >= page.startedAt;
 
   const rawBytesString = JSON.stringify(page);
   if (containsSensitive(page) || containsSensitive(rawBytesString)) {
@@ -527,8 +592,16 @@ async function handleRequest(request, options) {
     scope: requestedScope,
     acquisition: {
       acquiredAt: page.startedAt,
+      startedAt: page.startedAt,
+      pageAccessedAt: accessedAt,
       clock: "dependency_injected_clock",
-      routeObservedAt: acquiredAt ?? page.startedAt,
+      routeObservedAt: accessedAt,
+      clockOffsetFromStartMs: accessedAt - page.startedAt,
+      latePage: pageLate,
+      accessAfterStart,
+      cutoffExtended: false,
+      pageAccessSeparated: true,
+      note: "Export başlangıcı (startedAt) ile bu sayfanın gerçek erişim zamanı (pageAccessedAt) ayrıdır; geç sayfa cutoff'u ilerletmez.",
     },
     page,
     rawBytes: { bytes: rawBytesString, encoding: "utf8" },
@@ -545,6 +618,12 @@ async function handleRequest(request, options) {
         nextCursor: page.nextCursor,
         done: page.done,
         startedAt: page.startedAt,
+        exportStartedAt: page.startedAt,
+        pageAccessedAt: accessedAt,
+        latePage: pageLate,
+        accessAfterStart,
+        cutoffExtended: false,
+        lateEvidenceChecked: true,
         scanWatermark: page.scanWatermark,
         previousPageLinked: page.cursor === null ? null : true,
         cursorValidated: cursor !== null,

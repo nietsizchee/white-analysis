@@ -729,3 +729,100 @@ test("B5.2 hassas alanlar, journal.closed doğrulaması ve response güvenliği"
   assert.equal(fake.stats.run, 0);
   assert.equal(fake.stats.batch, 0);
 });
+
+test("B5.2 export başlangıcı ile sayfa erişim zamanı ayrılır; geç sayfa cutoff'u ilerletmez", async t => {
+  const modules = await loadModules();
+  const { fake, db } = createHarness(t);
+  const accessTime = index => NOW + index * 1000;
+  let clockIndex = 0;
+  const route = modules.route.createAnalysisB5ExportRoute(optionsFor(db, {
+    now: () => accessTime(clockIndex),
+  }));
+
+  const bodies = [];
+  let cursor;
+  do {
+    const body = await (await route.handle(request(baseQuery(cursor ? { limit: 3, cursor } : { limit: 3 })))).json();
+    if (body.status !== "OK") break;
+    clockIndex += 1;
+    bodies.push(body);
+    cursor = body.page.nextCursor;
+    if (bodies.length > 50) break;
+  } while (cursor);
+
+  assert.ok(bodies.length >= 2);
+  for (let index = 0; index < bodies.length; index += 1) {
+    const body = bodies[index];
+    const page = body.page;
+    assert.equal(body.acquisition.startedAt, NOW);
+    assert.equal(body.acquisition.acquiredAt, NOW);
+    assert.equal(body.acquisition.pageAccessedAt, accessTime(index));
+    assert.equal(body.acquisition.routeObservedAt, accessTime(index));
+    assert.equal(body.acquisition.clockOffsetFromStartMs, accessTime(index) - NOW);
+    assert.equal(body.acquisition.latePage, index > 0);
+    assert.equal(body.acquisition.accessAfterStart, true);
+    assert.equal(body.acquisition.cutoffExtended, false);
+    assert.equal(body.acquisition.pageAccessSeparated, true);
+    assert.equal(page.startedAt, NOW);
+    assert.equal(body.evidence.pageChain.exportStartedAt, NOW);
+    assert.equal(body.evidence.pageChain.pageAccessedAt, accessTime(index));
+    assert.equal(body.evidence.pageChain.latePage, index > 0);
+    assert.equal(body.evidence.pageChain.cutoffExtended, false);
+    assert.equal(body.evidence.pageChain.lateEvidenceChecked, true);
+    if (index > 0) {
+      assert.ok(body.acquisition.pageAccessedAt > page.startedAt);
+      assert.equal(body.evidence.pageChain.cursorWatermarkVerified, true);
+    }
+  }
+  assert.equal(fake.stats.mutations.length, 0);
+  assert.equal(fake.stats.run, 0);
+  assert.equal(fake.stats.batch, 0);
+});
+
+test("B5.2 geç sayfa eski cutoff sonrası kanıt taşırsa BLOCKED; geri giden clock reddedilir", async t => {
+  const modules = await loadModules();
+  const { raw, fake, db, dataset } = createHarness(t);
+  let current = NOW;
+  const route = modules.route.createAnalysisB5ExportRoute(optionsFor(db, {
+    now: () => current,
+  }));
+
+  const firstBody = await (await route.handle(request(baseQuery({ limit: 3 })))).json();
+  assert.equal(firstBody.status, "OK");
+  assert.ok(firstBody.page.nextCursor);
+  const returned = new Set(firstBody.page.analysis_followups.map(row => row.followup_id));
+  const lateRow = dataset.followups.find(row => !returned.has(row.followup_id));
+  assert.ok(lateRow);
+  raw.prepare("UPDATE analysis_followups SET observed_at = ? WHERE followup_id = ?")
+    .run(NOW + HOUR, lateRow.followup_id);
+
+  current = NOW + 1000;
+  const lateResponse = await route.handle(request(baseQuery({ limit: 3, cursor: firstBody.page.nextCursor })));
+  assert.equal(lateResponse.status, 409);
+  const lateBody = await lateResponse.json();
+  assert.equal(lateBody.status, "BLOCKED");
+  assert.equal(lateBody.code, "late_page_after_cutoff");
+  assert.equal(lateBody.exportIncomplete, true);
+  assert.equal(lateBody.discardIncompleteExport, true);
+  assert.equal(lateBody.acquisition.exportStartedAt, NOW);
+  assert.equal(lateBody.acquisition.pageAccessedAt, NOW + 1000);
+  assert.equal(lateBody.acquisition.cutoffExtended, false);
+  assert.equal(lateBody.lateEvidence.field, "observed_at");
+  assert.equal(lateBody.canTrade, false);
+  assert.equal(lateBody.canChangePolicy, false);
+  assert.equal(fake.stats.mutations.length, 0);
+  assert.equal(fake.stats.run, 0);
+  assert.equal(fake.stats.batch, 0);
+
+  raw.prepare("UPDATE analysis_followups SET observed_at = ? WHERE followup_id = ?")
+    .run(lateRow.target_candle_close_time, lateRow.followup_id);
+  current = NOW - 1000;
+  const backwardsResponse = await route.handle(request(baseQuery({ limit: 3, cursor: firstBody.page.nextCursor })));
+  assert.equal(backwardsResponse.status, 409);
+  const backwardsBody = await backwardsResponse.json();
+  assert.equal(backwardsBody.status, "BLOCKED");
+  assert.equal(backwardsBody.code, "page_access_before_start");
+  assert.equal(backwardsBody.acquisition.clockBackwards, true);
+  assert.equal(backwardsBody.canTrade, false);
+  assert.equal(backwardsBody.canChangePolicy, false);
+});
