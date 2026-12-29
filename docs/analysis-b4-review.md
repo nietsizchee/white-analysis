@@ -33,7 +33,7 @@ Protocol zorunlu alanları:
 
 - `BLOCKED`: sadece hata raporu döner; finding/hypothesis listesi boştur. Audit/label BLOCKED, snapshot/scope/cutoff uyuşmazlığı, doğrulanmış kural ihlali veya conflict identity bu sınıfa girer.
 - `ABSTAIN`: geçerli betimsel kayıtlar ve descriptive özet korunur; katsayı, threshold, trade recommendation ve parameter proposal `null`dır. Eksik recomputed training kanıtı, feature kanıtı veya protocol kanıtı hypothesis açmaz.
-- `HYPOTHESIS`: yalnız yeterli bağımsız blok, hem positive hem negative valid gözlem, feature kanıtı, alternatif açıklamalar ve uygulanabilir karşılaştırıcı varsa üretilir. Bu bir strateji ayarı veya işlem onaycı değildir.
+- `HYPOTHESIS`: yalnız en az iki bağımsız zaman bloğu, hem positive hem negative valid gözlem, feature kanıtı, alternatif açıklamalar ve uygulanabilir karşılaştırıcı varsa üretilir. Bu bir strateji ayarı veya işlem onaycı değildir.
 
 ## Kimlikler ve ufuklar
 
@@ -49,10 +49,10 @@ Her finding ve descriptive özet şu alanları taşır:
 
 - `D`: due kayıt sayısı;
 - `V`: geçerli gross kayıt sayısı;
-- `F`: feature-valid due kayıt sayısı;
+- `F`: yalnız due ve geçerli (`valid`) olan feature-doğrulanmış kayıt sayısı;
 - `W`: positive valid sayısı; ayrıca zero ve negative sayıları;
 - missing, immature, invalid, conflict, mixed, pending ve unknown kalite sayıları;
-- decision/strategy/trade/symbol/time/independent blok sayıları.
+- decision/strategy/trade/symbol/time blok sayıları; `independentBlocks = null` ve `independenceClaimed = false`dır. Zaman blokları gerçek `endAt` ile en az `24h + 5m` aralıklı kayıtlardan sayılır; aynı scan içindeki farklı sembol veya stratejiler ayrı bağımsız gözlem değildir. Yetersiz zamanda `insufficient_time_blocks` deficiency üretilir.
 
 ```text
 V/D = validDueRatio
@@ -88,7 +88,7 @@ Her finding şu kimlik ve kanıt alanlarını taşır:
 
 `findingId`, `hypothesisId` (hypothesis ise), `version`, `evidenceCutoff`, `protocolHash`, `snapshotId`, `labelSnapshotId`, `featureSnapshotId`, `scope`, `target`, `horizonHours`, `comparator`, `decisionGroup`, `regime`, `counts`, `coverage`, `effect`, `unit`, `alternativeExplanations`, `deficiency`, `evidenceIds`, `falsificationCondition`, `reviewAfter`, `supersedesId`, `status`, `parameterProposal=null`, `canTrade=false`, `canChangePolicy=false`.
 
-Eski `previousFindings` immutable olarak korunur. Erken/geç giriş-çıkış karşılaştırması yalnız as-of bağımsız, aynı final valuation, timed ledger, cost, risk, cash, capacity, full path, ranking ve evidence kanıtına sahip alternatif ile yapılır; aksi halde abstain edilir ve hindsight dip/tepe iddiası üretilmez.
+Bilimsel test yapılmadığı için `falsificationCondition` her finding için `null`dır. Eski `previousFindings` immutable olarak korunur. Erken/geç giriş-çıkış karşılaştırması yalnız as-of bağımsız, aynı final valuation, timed ledger, cost, risk, cash, capacity, full path, ranking ve evidence kanıtına sahip alternatif ile yapılır; aksi halde abstain edilir ve hindsight dip/tepe iddiası üretilmez.
 
 ## Yerel CLI
 

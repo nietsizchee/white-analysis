@@ -4,6 +4,7 @@ import { buildLabels } from "./analysis-b4-labels.mjs";
 export const ANALYSIS_B4_REVIEW_VERSION = "analysis-b4-review-v1";
 export const REVIEW_PROTOCOL_VERSION = "analysis-b4-review-protocol-v1";
 export const REVIEW_HORIZONS = Object.freeze([1, 4, 24]);
+export const REVIEW_TIME_BLOCK_GAP_MS = 24 * 3_600_000 + 300_000;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -488,10 +489,32 @@ function positiveShareBounds(D, V, W) {
   if (!Number.isFinite(D) || D <= 0) return null;
   return { lower: W / D, upper: (W + D - V) / D, assumptionFree: true, ci: null };
 }
+function countTimeBlocks(records) {
+  const rows = [];
+  for (const record of records) {
+    if (record.valid !== true) continue;
+    const decisionTime = timeValue(field(record, "decisionTime", "decision_time")) ?? timeValue(field(record, "scanTime", "scan_time"));
+    const endAt = timeValue(field(record, "endAt", "end_at", "targetCandleCloseTime", "target_candle_close_time"));
+    if (decisionTime === null || endAt === null || endAt <= decisionTime) continue;
+    rows.push({ decisionTime, endAt });
+  }
+  rows.sort((left, right) => left.decisionTime - right.decisionTime || left.endAt - right.endAt);
+  let blocks = 0;
+  let currentEnd = null;
+  for (const row of rows) {
+    if (currentEnd === null || row.decisionTime >= currentEnd + REVIEW_TIME_BLOCK_GAP_MS) {
+      blocks += 1;
+      currentEnd = row.endAt;
+    } else if (row.endAt > currentEnd) {
+      currentEnd = row.endAt;
+    }
+  }
+  return blocks;
+}
 function summarize(records, context) {
   const due = records.filter(record => record.due === true);
   const valid = due.filter(record => record.valid === true);
-  const feature = due.filter(record => record.featureValid === true);
+  const feature = valid.filter(record => record.featureValid === true);
   const D = due.length;
   const V = valid.length;
   const F = feature.length;
@@ -517,14 +540,14 @@ function summarize(records, context) {
   const decisionBlocks = new Set(records.map(record => identityKey(record.K)).filter(key => key !== "null" && key !== undefined)).size;
   const strategyBlocks = new Set(records.map(record => record.C ? identityKey(record.C) : null).filter(Boolean)).size;
   const symbolBlocks = new Set(records.map(record => record.symbol).filter(Boolean)).size;
-  const timeBlocks = new Set(records.map(record => record.decisionTime ?? record.scanTime).filter(value => value !== null && value !== undefined)).size;
+  const timeBlocks = countTimeBlocks(records);
   const grossValues = valid.map(grossValue).filter(value => value !== null);
   const meanGrossPct = grossValues.length ? grossValues.reduce((sum, value) => sum + value, 0) / grossValues.length : null;
   const bounds = positiveShareBounds(D, V, positive);
   return {
     D, V, F, W: positive, positive, zero, negative, counts, decisionGroups, regimes, tradeIds, trades, netPnl,
-    decisionBlocks, strategyBlocks, symbolBlocks, timeBlocks, independentBlocks: decisionBlocks,
-    coverage: { D, V, F, validDueRatio: D ? V / D : null, featureDueRatio: D ? F / D : null, positiveShareBounds: bounds, counts, decisionGroups, regimes },
+    decisionBlocks, strategyBlocks, symbolBlocks, timeBlocks, independentBlocks: null, independenceClaimed: false,
+    coverage: { D, V, F, validDueRatio: D ? V / D : null, featureDueRatio: D ? F / D : null, positiveShareBounds: bounds, boundsAreCI: false, counts, decisionGroups, regimes, timeBlocks, independentBlocks: null, independenceClaimed: false },
     effect: { meanGrossPct, netPnl, positiveShareBounds: bounds, path: { ambiguousTpSl: records.filter(record => record.tpSl?.status === "ambiguous" || record.tpSl?.ambiguous === true).length, fillGuaranteed: false } },
     unit: { gross: "percent", net: "USDT", path: "percent/touch" },
   };
@@ -573,7 +596,7 @@ function makeFinding({ kind, target, records, summary, context, decisionGroup, r
   const deficiencies = [];
   if (context.reviewStatus !== "OK") deficiencies.push("audit_or_label_abstain");
   if (summary.D === 0) deficiencies.push("due_denominator_zero");
-  if (summary.independentBlocks < 2) deficiencies.push("insufficient_independent_blocks");
+  if (summary.timeBlocks < 2) deficiencies.push("insufficient_time_blocks");
   if (summary.V === 0) deficiencies.push("no_valid_observations");
   else if (summary.positive === 0 || summary.negative === 0) deficiencies.push("single_class");
   if (summary.F === 0) deficiencies.push("feature_evidence_missing");
@@ -586,7 +609,7 @@ function makeFinding({ kind, target, records, summary, context, decisionGroup, r
     if (!alternatives.length) deficiencies.push("alternative_explanation_missing");
     if (comparator.required && !comparator.applicable) deficiencies.push("alternative_explanation_insufficient");
   }
-  const eligible = kind === "aggregate" && context.reviewStatus === "OK" && deficiencies.length === 0 && summary.independentBlocks >= 2 && summary.V >= 2 && summary.positive > 0 && summary.negative > 0 && summary.F > 0 && comparator.applicable;
+  const eligible = kind === "aggregate" && context.reviewStatus === "OK" && deficiencies.length === 0 && summary.timeBlocks >= 2 && summary.V >= 2 && summary.positive > 0 && summary.negative > 0 && summary.F > 0 && comparator.applicable;
   const status = rule.status === "blocked" ? "BLOCKED" : eligible ? "HYPOTHESIS" : "ABSTAIN";
   const reviewAfter = timeValue(protocol.reviewAfter);
   const base = {
@@ -607,9 +630,9 @@ function makeFinding({ kind, target, records, summary, context, decisionGroup, r
     counts: {
       ...summary.counts,
       decisionBlocks: summary.decisionBlocks, strategyBlocks: summary.strategyBlocks, tradeBlocks: summary.tradeIds.length,
-      symbolBlocks: summary.symbolBlocks, timeBlocks: summary.timeBlocks, independentBlocks: summary.independentBlocks,
+      symbolBlocks: summary.symbolBlocks, timeBlocks: summary.timeBlocks, independentBlocks: null, independenceClaimed: false,
     },
-    coverage: { ...summary.coverage, independentBlocks: summary.independentBlocks, tradeBlocks: summary.tradeIds.length, symbolBlocks: summary.symbolBlocks, timeBlocks: summary.timeBlocks },
+    coverage: { ...summary.coverage, independentBlocks: null, independenceClaimed: false, tradeBlocks: summary.tradeIds.length, symbolBlocks: summary.symbolBlocks, timeBlocks: summary.timeBlocks },
     effect: {
       ...summary.effect,
       gross: { meanPct: summary.effect.meanGrossPct, positive: summary.positive, zero: summary.zero, negative: summary.negative },
@@ -621,7 +644,7 @@ function makeFinding({ kind, target, records, summary, context, decisionGroup, r
     alternativeExplanations: alternatives,
     deficiency: unique(deficiencies).sort(compareText),
     evidenceIds: evidenceForRecords(records, protocol, rule),
-    falsificationCondition: eligible ? "Aynı scope/cutoff ve alternatif açıklamalar korunarak yeni bağımsız bloklarda positive-share bound dışına çıkılması." : null,
+    falsificationCondition: null,
     reviewAfter,
     supersedesId: text(protocol.supersedesId) ?? null,
     status,
@@ -722,7 +745,8 @@ function buildFindings(context) {
       summary.trades = [trade];
       summary.tradeIds = [trade.tradeId];
       summary.effect.netPnl = trade.netPnl;
-      summary.independentBlocks = 1;
+      summary.timeBlocks = 1;
+      summary.independentBlocks = null;
       summary.decisionBlocks = 1;
       findings.push(makeFinding({ kind: "trade", target: { population: "trade", tradeId: trade.tradeId, horizonHours: horizon, K: records[0]?.K ?? null }, records, summary, context, decisionGroup: unique(records.map(record => record.decisionGroup)).length === 1 ? records[0].decisionGroup : "mixed", regime: unique(records.map(record => record.regime)).length === 1 ? records[0].regime : "mixed", comparator }));
     }
@@ -781,7 +805,8 @@ export function reviewDecisions(dataset, protocol = {}) {
     canChangePolicy: false,
     limitations: [
       "Yalnız yerel B4.1 audit ve B4.2 label verisiyle betimsel review üretilir; model fit, portföy replay, strateji ayarı veya otomatik işlem yetkisi yoktur.",
-      "Positive-share bounds varsayımsızdır ve CI/p-değeri değildir; uncertainty/CI/p-value null kalır.",
+      "F yalnız due + geçerli outcome + doğrulanmış feature kayıtlarından sayılır; aynı scan'deki sembol/strateji ve küçük decisionTime jitter'ı bağımsız gözlem sayılmaz. Zaman blokları gerçek endAt ile en az 24h+5m aralıklıdır; independenceClaimed=false ve independentBlocks=null.",
+      "Positive-share bounds varsayımsızdır ve CI/p-değeri değildir; uncertainty/CI/p-value null kalır. Bilimsel test yapılmadığı için falsificationCondition null kalır.",
       "Regime araştırma tabakasıdır; trading filtresi değildir. Loss tek başına sistem hatası, win tek başına doğruluk kanıtı değildir.",
       "Erken/geç giriş-çıkış karşılaştırması yalnız as-of bağımsız tam alternatif kanıtıyla yapılır; aksi halde abstain ve hindsight iddiası yoktur.",
     ],

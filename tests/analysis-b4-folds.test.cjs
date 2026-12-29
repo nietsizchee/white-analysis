@@ -45,6 +45,14 @@ function baseRecord(scanIndex, symbol = "AAA", extra = {}) {
     modelFitEligible: true,
     scoreDefinitionId: "score-v1",
     asOf: decisionTime - HOUR,
+    engine: "engine-a",
+    snapshotId: "snap-1",
+    featureEventAt: decisionTime - 2 * HOUR,
+    featureAvailableAt: decisionTime - HOUR,
+    scoreDefinitionVerified: true,
+    asOfVerified: true,
+    featureVerified: true,
+    snapshotVerified: true,
     candidateId: `cand-${symbol}`,
     ...extra,
   };
@@ -349,9 +357,8 @@ test("B4.4a scoreDefinitionId/as-of doğrulaması", async () => {
   });
   const expectedAsOf = D0 - HOUR;
   const withOptions = makePurgedFolds(withoutFields, { scoreDefinitionId: "score-v1", asOf: expectedAsOf, cutoff: D0 + 40 * STEP, boundaries: BOUNDARIES });
-  assert.equal(withOptions.status, "OK");
-  assert.equal(withOptions.scoreDefinitionId, "score-v1");
-  assert.equal(withOptions.asOf, expectedAsOf);
+  assert.equal(withOptions.status, "ABSTAIN");
+  assert.ok(withOptions.rejected.some(item => item.reasonCodes.includes("score_definition_missing") && item.reasonCodes.includes("asof_missing")));
 
   const mismatch = [...base, baseRecord(1, "CCC", { scoreDefinitionId: "score-v2" })];
   const mismatchReport = makePurgedFolds(mismatch, options);

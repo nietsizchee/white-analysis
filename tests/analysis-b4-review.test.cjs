@@ -148,15 +148,17 @@ test("B4.3 regime sınırları, marketRisk ve loss/win/path yorumları", async (
   assert.equal(marketRisk.ruleEvaluation.status, "unknown");
   assert.equal(marketRisk.interpretation.missedGainFromMfeMaeVsNet, null);
 
-  const hypothesis = report.hypotheses[0];
-  assert.ok(hypothesis);
-  assert.equal(hypothesis.interpretation.lossIsNotSystemError, true);
-  assert.equal(hypothesis.interpretation.winIsNotCorrectnessProof, true);
-  assert.equal(hypothesis.parameterProposal, null);
-  assert.equal(hypothesis.canTrade, false);
-  assert.equal(hypothesis.canChangePolicy, false);
-  assert.ok(hypothesis.falsificationCondition);
-  assert.ok(hypothesis.alternativeExplanations.length > 0);
+  const aggregate = aggregateFinding(report, "strategy", 1);
+  assert.ok(aggregate);
+  assert.equal(report.hypotheses.length, 0);
+  assert.ok(aggregate.deficiency.includes("insufficient_time_blocks"));
+  assert.equal(aggregate.interpretation.lossIsNotSystemError, true);
+  assert.equal(aggregate.interpretation.winIsNotCorrectnessProof, true);
+  assert.equal(aggregate.parameterProposal, null);
+  assert.equal(aggregate.canTrade, false);
+  assert.equal(aggregate.canChangePolicy, false);
+  assert.equal(aggregate.falsificationCondition, null);
+  assert.ok(aggregate.alternativeExplanations.length > 0);
   const negative = report.findings.find(finding => finding.findingKind === "identity" && finding.counts.negative === 1);
   assert.ok(negative);
   assert.notEqual(negative.status, "BLOCKED");
@@ -185,7 +187,7 @@ test("B4.3 yetersiz bağımsız blok ve tek sınıf hypothesis açmaz", async ()
   const report = reviewWith(base, { labels });
   const aggregate = aggregateFinding(report, "strategy", 1);
   assert.ok(aggregate);
-  assert.ok(aggregate.deficiency.includes("insufficient_independent_blocks"));
+  assert.ok(aggregate.deficiency.includes("insufficient_time_blocks"));
   assert.ok(aggregate.deficiency.includes("single_class"));
   assert.equal(aggregate.status, "ABSTAIN");
   assert.equal(report.hypotheses.length, 0);

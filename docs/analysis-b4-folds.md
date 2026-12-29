@@ -10,8 +10,9 @@ Yalnız B4.2 pooled kayıtları kullanılır:
 - `horizonHours = 4`;
 - geçerli gross `Y` ve `G` (yön çatışması reddedilir);
 - `modelFitEligible = true`;
-- doğrulanmış `scoreDefinitionId` ve as-of;
-- `decisionTime`, `endAt`, `availableAt` zorunlu UTC milisaniyedir;
+- `scoreDefinitionId`, `asOf`, `snapshotId` ve `featureEventAt`/`featureAvailableAt` zorunlu; `scoreDefinitionVerified`, `asOfVerified`, `snapshotVerified` ve `featureVerified` açıkça `true` olmalıdır; beklenen spec değerleri eksik kayıt alanlarının yerine geçmez;
+- `decisionTime`, `endAt`, `availableAt`, `featureEventAt`, `featureAvailableAt` zorunlu UTC milisaniyedir; `featureEventAt <= featureAvailableAt <= decisionTime` ve `asOf <= decisionTime` olmalıdır; sınır eşitliğinde `sequenceVerified` gerekir;
+- split, `scanTime` değil `decisionTime` üzerinden hesaplanır;
 - eksik, future, duplicate ve conflict kayıtlar reddedilir; çatışmalı duplicate planı `BLOCKED` yapar;
 - farklı scope kayıtları ayrı planlarda tutulur ve aynı folda karışmaz;
 - aynı scan grubu tek bloktur. 30 sembol tek scan 30 bağımsız blok sayılmaz; `independentBlocks = null` ve `independenceClaimed = false`dır.
@@ -63,7 +64,7 @@ Aynı veri, sınırlar ve provenance aynı `planHash`, `foldsHash` ve fold sıra
 
 ## Train kesiti ve provenance
 
-Train ve test kayıtları B4.4a doğrulanmış 4h pooled gross `Y` ve `modelFitEligible` kayıtlarıdır. Aynı `experimentId`, `collectionPeriod`, motor kolu (`engine`/`motor`), `scoreDefinitionId` ve snapshot-bound `asOf` zorunludur. Snapshot kimliği (`snapshotId` veya feature/label snapshot alanları) eşleşmelidir. Eksik veya çatışmalı provenance `ABSTAIN` döner. Train için verilen `cutoff` sonrası future kayıtlar da `ABSTAIN` yapar.
+Train ve test kayıtları B4.4a doğrulanmış 4h pooled gross `Y` ve `modelFitEligible` kayıtlarıdır. Aynı `experimentId`, `collectionPeriod`, motor kolu (`engine`/`motor`), `scoreDefinitionId` ve snapshot-bound `asOf` zorunludur. Snapshot kimliği (`snapshotId` veya feature/label snapshot alanları) eşleşmelidir. `scoreDefinitionVerified`, `asOfVerified`, `snapshotVerified` ve `featureVerified` açıkça `true` olmalıdır. `featureEventAt` ve `featureAvailableAt` zorunlu UTC milisaniyedir; `featureEventAt <= featureAvailableAt <= decisionTime` ve `asOf <= decisionTime` ihlalleri reddedilir. Eksik, doğrulanmamış veya çatışmalı provenance `ABSTAIN` döner. Train için verilen `cutoff` sonrası future kayıtlar da `ABSTAIN` yapar.
 
 ## Modeller
 
@@ -89,7 +90,7 @@ Rejim kuralları B4.3 sözleşmesiyle aynıdır: BTC15m ve ETH15m ikisi pozitif 
 
 `fitBaseline` deterministik `modelHash`, `modelVersion`, `frozen = true` ve derin dondurulmuş model döndürür. Model hash'i yalnız train kesiti ve provenance'dan türetilir; test verisi fit veya ön işlemeye girmez. Test/label değişimi model hash'ini ve aynı kararların olasılıklarını değiştirmez.
 
-`scoreFrozen(model, test)` modelin donmuş ve hash'i tutarlı olduğunu doğrular; test kayıtlarının provenance'ı modelle eşleşmelidir. M0, M0-R ve M1 aynı test kararları için eşleştirilmiş tahmin üretir. Test verisiyle yeniden fit, eşik seçimi veya ön işleme yapılmaz.
+`fitBaseline` train zaman kanıtını (`trainEvidence`: anahtarlar, kayıtlar, zaman blokları ve en geç karar/bitiş/erişim zamanları) model hash'ine dahil eder. `scoreFrozen(model, test)` modelin donmuş ve hash'i tutarlı olduğunu doğrular; test kayıtlarının provenance'ı modelle eşleşmelidir. Train/test `K` çakışması, train karar/bitiş/erişilebilirlik zamanının test başlangıcına sarkması veya `24h + 5m` embargo ihlali test skorlamasını `ABSTAIN` yapar. M0, M0-R ve M1 aynı test kararları için eşleştirilmiş tahmin üretir. Test verisiyle yeniden fit, eşik seçimi veya ön işleme yapılmaz.
 
 ## Metrikler
 

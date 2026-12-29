@@ -165,6 +165,7 @@ function recordKey(record) {
   return stableStringify({
     K: record.K, horizonHours: record.horizonHours, symbol: record.symbol, candidateId: record.candidateId ?? null,
     decisionTime: record.decisionTime, endAt: record.endAt, availableAt: record.availableAt,
+    featureEventAt: record.featureEventAt, featureAvailableAt: record.featureAvailableAt, snapshotId: record.snapshotId,
     Y: record.Y, G: record.G, scoreDefinitionId: record.scoreDefinitionId, asOf: record.asOf,
   });
 }
@@ -272,23 +273,31 @@ function validateRecord(raw, normalized, config, scope) {
   if (Y === null) reasons.push("missing_gross_label");
 
   const eligible = field(raw, "modelFitEligible") ?? (isObject(raw.training) ? field(raw.training, "modelFitEligible") : undefined);
-  const learnable = field(raw, "learnable", "trainingEligible");
   if (eligible === false) reasons.push("model_fit_ineligible");
-  else if (eligible !== true && learnable !== true) reasons.push("model_fit_missing");
+  else if (eligible !== true) reasons.push("model_fit_missing");
 
-  if (raw.scoreDefinitionVerified === false || (isObject(raw.verification) && raw.verification.scoreDefinition === false)) hard.push("score_definition_unverified");
-  if (raw.asOfVerified === false || raw.asofVerified === false || (isObject(raw.verification) && raw.verification.asOf === false)) hard.push("asof_unverified");
+  const verification = isObject(raw.verification) ? raw.verification : {};
+  const scoreVerified = raw.scoreDefinitionVerified === true || verification.scoreDefinition === true;
+  const asOfVerified = raw.asOfVerified === true || raw.asofVerified === true || verification.asOf === true;
+  const featureVerified = raw.featureVerified === true || raw.featuresVerified === true || verification.feature === true;
+  if (!scoreVerified) reasons.push("score_definition_unverified");
+  if (!asOfVerified) reasons.push("asof_unverified");
+  if (!featureVerified) reasons.push("feature_unverified");
+
+  const snapshotId = text(field(raw, "snapshotId", "snapshot_id", "featureSnapshotId", "feature_snapshot_id") ?? (isObject(raw.snapshot) ? field(raw.snapshot, "id", "snapshotId", "snapshot_id") : undefined) ?? (isObject(raw.feature) ? field(raw.feature, "snapshotId", "snapshot_id") : undefined));
+  const snapshotVerified = raw.snapshotVerified === true || verification.snapshot === true;
+  if (!snapshotId) reasons.push("snapshot_missing");
+  if (!snapshotVerified) reasons.push("snapshot_unverified");
+
   const rawScoreDef = text(field(raw, "scoreDefinitionId", "score_definition_id") ?? (isObject(raw.score) ? field(raw.score, "definitionId", "definition_id") : undefined));
   const rawAsOf = timeValue(field(raw, "asOf", "as_of", "scoreAsOf", "score_as_of") ?? (isObject(raw.score) ? field(raw.score, "asOf", "as_of") : undefined));
-  let scoreDefinitionId = rawScoreDef;
-  let asOf = rawAsOf;
+  const scoreDefinitionId = rawScoreDef;
+  const asOf = rawAsOf;
   if (config.expectedScoreDefinitionId) {
     if (rawScoreDef && rawScoreDef !== config.expectedScoreDefinitionId) hard.push("score_definition_mismatch");
-    scoreDefinitionId = config.expectedScoreDefinitionId;
   }
   if (config.expectedAsOf !== null) {
     if (rawAsOf !== null && rawAsOf !== config.expectedAsOf) hard.push("asof_mismatch");
-    asOf = config.expectedAsOf;
   }
   if (!scoreDefinitionId) reasons.push("score_definition_missing");
   if (asOf === null) reasons.push("asof_missing");
@@ -296,18 +305,31 @@ function validateRecord(raw, normalized, config, scope) {
   const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
   const endAt = timeValue(field(raw, "endAt", "end_at", "targetCandleCloseTime", "target_candle_close_time"));
   const availableAt = timeValue(field(raw, "availableAt", "available_at"));
+  const featureEventAt = timeValue(field(raw, "featureEventAt", "feature_event_at", "eventAt", "event_at") ?? (isObject(raw.feature) ? field(raw.feature, "eventAt", "event_at") : undefined));
+  const featureAvailableAt = timeValue(field(raw, "featureAvailableAt", "feature_available_at") ?? (isObject(raw.feature) ? field(raw.feature, "availableAt", "available_at") : undefined));
+  const sequenceVerified = raw.sequenceVerified === true || raw.featureSequenceVerified === true || raw.orderedEventVerified === true || verification.sequence === true;
   if (decisionTime === null) reasons.push("decision_time_missing");
   if (endAt === null) reasons.push("end_at_missing");
   if (availableAt === null) reasons.push("available_at_missing");
+  if (featureEventAt === null) reasons.push("feature_event_at_missing");
+  if (featureAvailableAt === null) reasons.push("feature_available_at_missing");
   if (decisionTime !== null && endAt !== null) {
     if (endAt <= decisionTime) reasons.push("invalid_time_order");
   }
   if (endAt !== null && availableAt !== null && availableAt < endAt) reasons.push("available_before_end");
+  if (featureEventAt !== null && featureAvailableAt !== null && featureEventAt > featureAvailableAt) reasons.push("feature_time_order_invalid");
+  if (featureAvailableAt !== null && decisionTime !== null) {
+    if (featureAvailableAt > decisionTime) reasons.push("feature_future");
+    else if (featureAvailableAt === decisionTime && !sequenceVerified) reasons.push("feature_sequence_unverified");
+  }
+  if (asOf !== null && decisionTime !== null && asOf > decisionTime) reasons.push("asof_after_decision");
   if (config.cutoff !== null) {
     if (decisionTime !== null && decisionTime > config.cutoff) reasons.push("future_decision_time");
     if (endAt !== null && endAt > config.cutoff) reasons.push("future_end_at");
     if (availableAt !== null && availableAt > config.cutoff) reasons.push("future_available_at");
     if (asOf !== null && asOf > config.cutoff) reasons.push("future_asof");
+    if (featureEventAt !== null && featureEventAt > config.cutoff) reasons.push("future_feature_event_at");
+    if (featureAvailableAt !== null && featureAvailableAt > config.cutoff) reasons.push("future_feature_available_at");
   }
   if (config.declaredScope) {
     if (config.declaredScope.experimentId && normalized.experimentId && normalized.experimentId !== config.declaredScope.experimentId) hard.push("scope_mismatch");
@@ -317,7 +339,8 @@ function validateRecord(raw, normalized, config, scope) {
   if (reasons.length || hard.length) return { invalid: true, K: normalized.K, reasons: [...reasons, ...hard], hard };
   const scanId = text(field(raw, "scanId", "scan_id") ?? (isObject(raw.scan) ? field(raw.scan, "scanId", "scan_id") : undefined));
   const candidateId = text(field(raw, "candidateId", "candidate_id"));
-  const split = splitForScan(normalized.scanTime, config.boundaries);
+  const splitTime = decisionTime ?? normalized.scanTime;
+  const split = splitForScan(splitTime, config.boundaries);
   const normalizedRecord = {
     ...record,
     K: normalized.K,
@@ -332,6 +355,10 @@ function validateRecord(raw, normalized, config, scope) {
     decisionTime,
     endAt,
     availableAt,
+    featureEventAt,
+    featureAvailableAt,
+    snapshotId,
+    sequenceVerified,
     Y,
     G: grossG,
     scoreDefinitionId,
@@ -611,8 +638,10 @@ export function makePurgedFolds(input, options = {}) {
       continue;
     }
     const preliminary = normalizeRawRecord(raw);
-    const rawScanTime = timeValue(field(raw, "scanTime", "scan_time") ?? (Array.isArray(raw.K) ? raw.K[1] : undefined) ?? field(raw, "decisionTime", "decision_time"));
-    if (inHoldoutWindow(rawScanTime ?? preliminary.scanTime, config.boundaries)) {
+    const rawDecisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
+    const rawScanTime = timeValue(field(raw, "scanTime", "scan_time") ?? (Array.isArray(raw.K) ? raw.K[1] : undefined));
+    const holdoutTime = rawDecisionTime ?? rawScanTime ?? preliminary.scanTime;
+    if (inHoldoutWindow(holdoutTime, config.boundaries)) {
       const rawPeriod = text(field(raw, "collectionPeriod", "collection_period"));
       const scope = {
         experimentId: preliminary.experimentId ?? config.declaredScope?.experimentId ?? "unknown",
@@ -667,7 +696,8 @@ export function makePurgedFolds(input, options = {}) {
     kScope.set(kKey, scopeKey);
     ensureBucket(scope);
     if (!config.boundaryError) {
-      const split = splitForScan(normalized.scanTime, config.boundaries);
+      const decisionTime = timeValue(field(raw, "decisionTime", "decision_time")) ?? normalized.scanTime;
+      const split = splitForScan(decisionTime, config.boundaries);
       if (split === "out_of_range") {
         reject(globalRejected, normalized.K, raw, ["out_of_predeclared_range"]);
         continue;

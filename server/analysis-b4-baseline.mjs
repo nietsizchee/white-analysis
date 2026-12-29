@@ -5,6 +5,7 @@ export const ANALYSIS_B4_BASELINE_VERSION = "analysis-b4-baseline-v1";
 export const FROZEN_MODEL_VERSION = "analysis-b4-frozen-baseline-v1";
 export const BASELINE_HORIZON_HOURS = 4;
 export const LOG_LOSS_EPSILON = 1e-6;
+export const BASELINE_PURGE_GAP_MS = 24 * 3_600_000 + 300_000;
 export const REGIME_KEYS = Object.freeze(["positive", "negative", "mixed", "unknown"]);
 export const M1_SCORE_BUCKETS = Object.freeze([
   Object.freeze({ id: "under_70", label: "<70", min: 0, max: 70, minInclusive: true, maxInclusive: false }),
@@ -138,6 +139,42 @@ function recordScoreDefinitionId(raw) {
     (isObject(raw.provenance) ? field(raw.provenance, "scoreDefinitionId", "score_definition_id") : undefined),
   );
 }
+function recordSnapshotId(raw) {
+  return text(
+    field(raw, "snapshotId", "snapshot_id", "featureSnapshotId", "feature_snapshot_id", "labelSnapshotId", "label_snapshot_id") ??
+    (isObject(raw.snapshot) ? field(raw.snapshot, "id", "snapshotId", "snapshot_id") : undefined) ??
+    (isObject(raw.feature) ? field(raw.feature, "snapshotId", "snapshot_id") : undefined) ??
+    (isObject(raw.stores) ? field(raw.stores.feature, "snapshotId", "snapshot_id") ?? field(raw.stores.labels, "snapshotId", "snapshot_id") : undefined),
+  );
+}
+function recordFeatureEvidence(raw) {
+  const feature = isObject(raw.feature) ? raw.feature : {};
+  const verification = isObject(raw.verification) ? raw.verification : {};
+  const eventAt = timeValue(field(raw, "featureEventAt", "feature_event_at", "eventAt", "event_at") ?? field(feature, "eventAt", "event_at"));
+  const availableAt = timeValue(field(raw, "featureAvailableAt", "feature_available_at") ?? field(feature, "availableAt", "available_at"));
+  return {
+    eventAt,
+    availableAt,
+    verified: raw.featureVerified === true || raw.featuresVerified === true || verification.feature === true,
+  };
+}
+function timeBlocksForRecords(records) {
+  const rows = records
+    .filter(record => record.decisionTime !== null && record.endAt !== null)
+    .sort((left, right) => left.decisionTime - right.decisionTime || compareText(stableStringify(left.K), stableStringify(right.K)));
+  const blocks = [];
+  for (const row of rows) {
+    const current = blocks[blocks.length - 1];
+    if (!current || row.decisionTime >= current.endAt + BASELINE_PURGE_GAP_MS) {
+      blocks.push({ startAt: row.decisionTime, endAt: Math.max(row.endAt, row.decisionTime), recordCount: 1, keys: [stableStringify(row.K)] });
+    } else {
+      current.endAt = Math.max(current.endAt, row.endAt);
+      current.recordCount += 1;
+      current.keys.push(stableStringify(row.K));
+    }
+  }
+  return blocks.map(block => ({ ...block, keys: unique(block.keys).sort(compareText) }));
+}
 function recordY(raw) {
   const rawY = field(raw, "Y") ?? field(raw, "label") ?? (isObject(raw.gross) ? field(raw.gross, "Y") : undefined);
   if (typeof rawY === "boolean") return rawY;
@@ -245,11 +282,19 @@ function validateAndResolve(rawRecords, spec, role) {
     const strategy = text(field(raw, "strategy"));
     const Y = recordY(raw);
     const eligible = field(raw, "modelFitEligible") ?? (isObject(raw.training) ? field(raw.training, "modelFitEligible") : undefined);
-    const learnable = field(raw, "learnable", "trainingEligible");
     const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
     const endAt = timeValue(field(raw, "endAt", "end_at", "targetCandleCloseTime", "target_candle_close_time"));
     const availableAt = timeValue(field(raw, "availableAt", "available_at"));
     const rawPeriod = text(field(raw, "collectionPeriod", "collection_period") ?? (isObject(raw.scope) ? field(raw.scope, "collectionPeriod", "collection_period") : undefined));
+    const snapshotId = recordSnapshotId(raw);
+    const rawAsOf = recordAsOf(raw);
+    const rawScoreDef = recordScoreDefinitionId(raw);
+    const verification = isObject(raw.verification) ? raw.verification : {};
+    const snapshotVerified = raw.snapshotVerified === true || verification.snapshot === true;
+    const scoreVerified = raw.scoreDefinitionVerified === true || verification.scoreDefinition === true;
+    const asOfVerified = raw.asOfVerified === true || raw.asofVerified === true || verification.asOf === true;
+    const feature = recordFeatureEvidence(raw);
+    const sequenceVerified = raw.sequenceVerified === true || raw.featureSequenceVerified === true || raw.orderedEventVerified === true || verification.sequence === true;
     const reasons = [];
     if (!K) reasons.push("missing_identity");
     if (horizon !== BASELINE_HORIZON_HOURS) reasons.push(horizon === null ? "horizon_missing" : "horizon_not_4h");
@@ -259,17 +304,34 @@ function validateAndResolve(rawRecords, spec, role) {
     if (raw.category !== undefined && raw.category !== null && raw.category !== "valid") reasons.push("category_not_valid");
     if (Y === null) reasons.push("missing_gross_y");
     if (eligible === false) reasons.push("model_fit_ineligible");
-    else if (eligible !== true && learnable !== true) reasons.push("model_fit_missing");
+    else if (eligible !== true) reasons.push("model_fit_missing");
+    if (!rawPeriod) reasons.push("period_missing");
+    if (!recordEngine(raw)) reasons.push("engine_missing");
+    if (!rawScoreDef) reasons.push("score_definition_missing");
+    if (!scoreVerified) reasons.push("score_definition_unverified");
+    if (rawAsOf === null) reasons.push("asof_missing");
+    if (!asOfVerified) reasons.push("asof_unverified");
+    if (!snapshotId) reasons.push("snapshot_missing");
+    if (!snapshotVerified) reasons.push("snapshot_unverified");
+    if (!feature.verified) reasons.push("feature_unverified");
     if (decisionTime === null) reasons.push("decision_time_missing");
     if (endAt === null) reasons.push("end_at_missing");
     if (availableAt === null) reasons.push("available_at_missing");
+    if (feature.eventAt === null) reasons.push("feature_event_at_missing");
+    if (feature.availableAt === null) reasons.push("feature_available_at_missing");
     if (decisionTime !== null && endAt !== null && endAt <= decisionTime) reasons.push("invalid_time_order");
     if (endAt !== null && availableAt !== null && availableAt < endAt) reasons.push("available_before_end");
+    if (feature.eventAt !== null && feature.availableAt !== null && feature.eventAt > feature.availableAt) reasons.push("feature_time_order_invalid");
+    if (feature.availableAt !== null && decisionTime !== null) {
+      if (feature.availableAt > decisionTime) reasons.push("feature_future");
+      else if (feature.availableAt === decisionTime && !sequenceVerified) reasons.push("feature_sequence_unverified");
+    }
+    if (rawAsOf !== null && decisionTime !== null && rawAsOf > decisionTime) reasons.push("asof_after_decision");
     const specScope = normalizeScope(spec?.scope);
     const expectedExp = text(spec?.experimentId) ?? specScope?.experimentId ?? null;
     const expectedPeriod = text(spec?.collectionPeriod) ?? specScope?.collectionPeriod ?? null;
     const recExp = experimentId;
-    const recPeriod = rawPeriod ?? expectedPeriod ?? null;
+    const recPeriod = rawPeriod ?? null;
     if (expectedExp && experimentId && experimentId !== expectedExp) reasons.push("scope_mismatch");
     if (expectedPeriod && rawPeriod && rawPeriod !== expectedPeriod) reasons.push("scope_mismatch");
     if (reasons.length) {
@@ -280,8 +342,9 @@ function validateAndResolve(rawRecords, spec, role) {
     structural.push({
       raw, K, experimentId: recExp, collectionPeriod: recPeriod, scanTime, symbol,
       decisionTime, endAt, availableAt, Y, score: extractScore(raw), regime: extractRegimeInput(raw),
-      engine: recordEngine(raw), snapshots: recordSnapshots(raw), asOf: recordAsOf(raw),
-      scoreDefinitionId: recordScoreDefinitionId(raw),
+      engine: recordEngine(raw), snapshots: recordSnapshots(raw), asOf: rawAsOf,
+      scoreDefinitionId: rawScoreDef, snapshotId,
+      featureEventAt: feature.eventAt, featureAvailableAt: feature.availableAt, sequenceVerified,
     });
   }
   if (issues.length) return { issues: unique(issues).sort(compareText), rejected, records: [], provenance: null };
@@ -359,7 +422,7 @@ function validateAndResolve(rawRecords, spec, role) {
       if (cutoff === null) issues.push("cutoff_invalid");
       else {
         for (const record of structural) {
-          if ((record.decisionTime !== null && record.decisionTime > cutoff) || (record.endAt !== null && record.endAt > cutoff) || (record.availableAt !== null && record.availableAt > cutoff)) {
+          if ((record.decisionTime !== null && record.decisionTime > cutoff) || (record.endAt !== null && record.endAt > cutoff) || (record.availableAt !== null && record.availableAt > cutoff) || (record.asOf !== null && record.asOf > cutoff) || (record.featureEventAt !== null && record.featureEventAt > cutoff) || (record.featureAvailableAt !== null && record.featureAvailableAt > cutoff)) {
             issues.push("future_train_record");
           }
         }
@@ -502,9 +565,23 @@ export function fitBaseline(train, spec = {}) {
     scoreBuckets: M1_SCORE_BUCKETS,
     reliabilityBins: RELIABILITY_BINS,
   };
+  const trainRows = records.map(record => ({
+    K: record.K, decisionTime: record.decisionTime, endAt: record.endAt, availableAt: record.availableAt,
+  })).sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)));
+  const trainBlocks = timeBlocksForRecords(trainRows);
+  const trainEvidence = {
+    keys: unique(trainRows.map(row => stableStringify(row.K))).sort(compareText),
+    recordCount: trainRows.length,
+    records: trainRows,
+    blocks: trainBlocks,
+    maxDecisionTime: Math.max(...trainRows.map(row => row.decisionTime)),
+    maxEndAt: Math.max(...trainRows.map(row => row.endAt)),
+    maxAvailableAt: Math.max(...trainRows.map(row => row.availableAt)),
+  };
   const modelPayload = {
     version: FROZEN_MODEL_VERSION,
     provenance: provenancePayload,
+    trainEvidence,
     counts: { n, positive: w, negative: n - w, scanGroups: scanGroups.length },
     p0,
     models: {
@@ -524,6 +601,7 @@ export function fitBaseline(train, spec = {}) {
     hash: modelHash,
     hashPayload: modelPayload,
     provenance: provenancePayload,
+    trainEvidence,
     spec: provenancePayload,
     scope: provenance.scope,
     experimentId: provenance.scope.experimentId,
@@ -669,6 +747,58 @@ export function scoreFrozen(model, test) {
     };
   }
   const records = [...resolved.records].sort((left, right) => compareText(stableStringify(left.K), stableStringify(right.K)));
+  const trainEvidence = model.trainEvidence;
+  if (!isObject(trainEvidence) || !Array.isArray(trainEvidence.records) || !trainEvidence.records.length || !Array.isArray(trainEvidence.keys)) {
+    return {
+      version: ANALYSIS_B4_BASELINE_VERSION,
+      status: "ABSTAIN",
+      frozen: true,
+      modelVersion: model.modelVersion,
+      modelHash: model.modelHash,
+      issues: ["train_evidence_missing"],
+      reasonCodes: ["train_evidence_missing"],
+      predictions: null,
+      metrics: null,
+      canTrade: false,
+      canChangePolicy: false,
+    };
+  }
+  const overlapIssues = [];
+  const trainKeySet = new Set(trainEvidence.keys);
+  const minTestDecisionTime = Math.min(...records.map(record => record.decisionTime));
+  for (const record of records) {
+    if (trainKeySet.has(stableStringify(record.K))) overlapIssues.push("train_test_k_overlap");
+  }
+  const testBlocks = timeBlocksForRecords(records);
+  const trainBlocks = Array.isArray(trainEvidence.blocks) && trainEvidence.blocks.length ? trainEvidence.blocks : timeBlocksForRecords(trainEvidence.records);
+  for (const trainRecord of trainEvidence.records) {
+    if (trainRecord.decisionTime >= minTestDecisionTime) overlapIssues.push("train_test_time_block_overlap");
+    if (trainRecord.endAt >= minTestDecisionTime) overlapIssues.push("training_label_after_test");
+    if (trainRecord.availableAt >= minTestDecisionTime) overlapIssues.push("training_available_after_test");
+    if (trainRecord.decisionTime >= minTestDecisionTime - BASELINE_PURGE_GAP_MS) overlapIssues.push("purge_embargo_violation");
+  }
+  for (const trainBlock of trainBlocks) {
+    for (const testBlock of testBlocks) {
+      if (trainBlock.startAt >= testBlock.startAt || trainBlock.endAt >= testBlock.startAt) overlapIssues.push("train_test_time_block_overlap");
+    }
+  }
+  if (overlapIssues.length) {
+    const sortedOverlap = unique(overlapIssues).sort(compareText);
+    return {
+      version: ANALYSIS_B4_BASELINE_VERSION,
+      status: "ABSTAIN",
+      frozen: true,
+      modelVersion: model.modelVersion,
+      modelHash: model.modelHash,
+      issues: sortedOverlap,
+      reasonCodes: sortedOverlap,
+      predictions: null,
+      metrics: null,
+      counts: { trainRecords: trainEvidence.recordCount, testRecords: records.length },
+      canTrade: false,
+      canChangePolicy: false,
+    };
+  }
   const p0 = model.p0;
   const regimeGroups = model.models["M0-R"].groups;
   const scoreGroups = model.models.M1.groups;
