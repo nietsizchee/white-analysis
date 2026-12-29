@@ -309,8 +309,17 @@ export function createShadowCheckpointStore(options = {}) {
     const current = await read(scope);
     if (!current.ok) return current;
     const record = current.record;
-    if (record && record.lease?.owner !== ownerText) {
+    if (!record || !isObject(record.lease)) {
+      return { ok: false, code: "lease_lost", issues: ["lease_lost"], checkpoint: record?.checkpoint ?? null, revision: record?.revision ?? 0 };
+    }
+    if (record.lease.owner !== ownerText) {
       return { ok: false, code: "lease_lost", issues: ["lease_lost"], checkpoint: record.checkpoint, revision: record.revision };
+    }
+    if (record.lease.runId !== runText) {
+      return { ok: false, code: "lease_run_mismatch", issues: ["lease_run_mismatch"], checkpoint: record.checkpoint, revision: record.revision };
+    }
+    if (!Number.isSafeInteger(record.lease.expiresAt) || record.lease.expiresAt <= nowValue) {
+      return { ok: false, code: "lease_expired", issues: ["lease_expired"], checkpoint: record.checkpoint, revision: record.revision };
     }
     if ((record?.revision ?? 0) !== revision) {
       return { ok: false, code: "commit_conflict", issues: ["commit_conflict"], checkpoint: record?.checkpoint ?? null, revision: record?.revision ?? 0 };

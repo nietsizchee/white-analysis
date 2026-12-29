@@ -512,3 +512,49 @@ test("B5.3 zamanlayıcı adaptörü çakışmayı önler ve durum raporu yazma y
   assert.equal(emptyStatus.canTrade, false);
   assert.equal(emptyStatus.canChangePolicy, false);
 });
+
+test("B5.5b checkpoint commit lease expiry ve runId uyuşmazlığını reddeder", async () => {
+  const modules = await loop();
+  const backend = modules.createInMemoryShadowStorage();
+  let now = D0 + 12 * HOUR;
+  const store = makeStore(modules, backend, () => now);
+  const lease = await store.acquireLease({
+    scope: SCOPE,
+    owner: "worker-a",
+    runId: "run-a",
+    now,
+    ttlMs: 1000,
+  });
+  assert.equal(lease.ok, true);
+  assert.equal(lease.record.lease.runId, "run-a");
+  assert.equal(lease.record.lease.expiresAt, now + 1000);
+
+  const wrongRun = await store.commit({
+    scope: SCOPE,
+    owner: "worker-a",
+    runId: "run-b",
+    expectedRevision: lease.revision,
+    checkpoint: null,
+    report: { status: "ABSTAIN", canTrain: false, issues: [] },
+    status: "ABSTAIN",
+    now,
+  });
+  assert.equal(wrongRun.ok, false);
+  assert.equal(wrongRun.code, "lease_run_mismatch");
+  assert.equal((await store.read(SCOPE)).record.revision, lease.revision);
+
+  const expired = await store.commit({
+    scope: SCOPE,
+    owner: "worker-a",
+    runId: "run-a",
+    expectedRevision: lease.revision,
+    checkpoint: null,
+    report: { status: "ABSTAIN", canTrain: false, issues: [] },
+    status: "ABSTAIN",
+    now: now + 1000,
+  });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.code, "lease_expired");
+  assert.equal((await store.read(SCOPE)).record.revision, lease.revision);
+  assert.equal((await store.read(SCOPE)).record.lease.runId, "run-a");
+});
