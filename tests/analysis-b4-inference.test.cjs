@@ -141,7 +141,10 @@ test("B4.5a aynı frozen tahminlerden eşleştirilmiş M0/M0-R/M1 farkları ve d
   assert.equal(first.counts.eligibleRecords, rows.length);
   assert.equal(first.results.record.tests.length, 4);
   assert.equal(first.results.scanEqual.tests.length, 4);
-  assert.equal(first.results.record.familySize, 4);
+  assert.equal(first.results.familySize, 8);
+  assert.equal(first.results.record.familySize, 8);
+  assert.equal(first.results.scanEqual.familySize, 8);
+  assert.equal(first.results.family, "all_comparisons_metrics_weightings");
   for (const comparison of ["M0-R_vs_M0", "M1_vs_M0"]) {
     const model = comparison.startsWith("M0-R") ? "M0-R" : "M1";
     for (const metric of ["brier", "logLoss"]) {
@@ -176,73 +179,122 @@ test("B4.5a scan eşit ağırlık kayıt ağırlığından ayrı hesaplanır", a
   );
 });
 
-test("B4.5a Holm ve Bonferroni düzeltmeleri, alpha ve effect threshold", async () => {
+test("B4.5a tek aile Holm ve Bonferroni, tek taraflı sınır ve effect threshold", async () => {
   const { runInference } = await inference();
   const rows = makeDataset();
   const result = runInference(rows, protocol());
   assert.equal(result.status, "OK");
-  for (const weighting of ["record", "scanEqual"]) {
-    const tests = result.results[weighting].tests;
-    for (const item of tests) {
-      assert.ok(item.pValue >= 0 && item.pValue <= 1);
-      assert.ok(item.pValueHolm >= item.pValue - 1e-12);
-      assert.ok(item.pValueBonferroni >= item.pValue - 1e-12);
-      assert.ok(item.pValueHolm <= item.pValueBonferroni + 1e-12);
-      assert.equal(item.ci.level, 0.95);
-      assert.ok(item.ci.lower <= item.ci.upper);
-    }
-    const minP = Math.min(...tests.map(item => item.pValue));
-    const firstHolm = Math.min(1, 4 * minP);
-    assert.ok(Math.abs(Math.min(...tests.map(item => item.pValueHolm)) - firstHolm) <= 1e-12);
+  const allTests = [...result.results.record.tests, ...result.results.scanEqual.tests];
+  assert.equal(allTests.length, 8);
+  for (const item of allTests) {
+    assert.ok(item.pValue >= 0 && item.pValue <= 1);
+    assert.ok(item.pValueHolm >= item.pValue - 1e-12);
+    assert.ok(item.pValueBonferroni >= item.pValue - 1e-12);
+    assert.ok(item.pValueHolm <= item.pValueBonferroni + 1e-12);
+    assert.equal(item.direction, "improvement_lower");
+    assert.equal(item.nullBootstrap.sided, "one");
+    assert.equal(item.nullBootstrap.center, 0);
+    assert.equal(item.ci.sided, "upper");
+    assert.equal(item.ci.lower, null);
+    assert.equal(item.ci.upper, item.oneSidedUpperBound);
+    assert.equal(item.ci.level, 0.95);
+    assert.ok(item.oneSidedUpperBoundBonferroni >= item.oneSidedUpperBound - 1e-12);
+    assert.ok(item.oneSidedUpperBoundHolm >= item.oneSidedUpperBound - 1e-12);
   }
+  const minP = Math.min(...allTests.map(item => item.pValue));
+  const firstHolm = Math.min(1, 8 * minP);
+  assert.ok(Math.abs(Math.min(...allTests.map(item => item.pValueHolm)) - firstHolm) <= 1e-12);
   const strict = runInference(rows, protocol({ effectThreshold: 10 }));
   assert.equal(strict.status, "OK");
   for (const weighting of ["record", "scanEqual"]) {
     for (const item of strict.results[weighting].tests) {
+      assert.equal(item.meetsImprovementDirection, false);
       assert.equal(item.meetsEffectThreshold, false);
       assert.equal(item.significant, false);
     }
   }
 });
 
-test("B4.5a gerçek zaman blokları en az 25h, tüm semboller birlikte, boşluklar sıkıştırılmaz", async () => {
+test("B4.5a gerçek zaman blokları en az 25h, veri boşluğu ve ayrı dönemler sıkıştırılmaz", async () => {
   const { runInference } = await inference();
-  const periods = [
-    { startAt: D0, endAt: D0 + 30 * HOUR },
-    { startAt: D0 + 150 * HOUR, endAt: D0 + 180 * HOUR },
-  ];
-  const config = protocol({ testPeriods: periods, minSamples: 4, minBlocks: 2 });
-  const rows = [
+  const singlePeriod = protocol({ testPeriods: [{ startAt: D0, endAt: D0 + 200 * HOUR }], minSamples: 4, minBlocks: 2 });
+  const gapRows = [
     makeRecord(0, "AAA", true, { M0: 0.5, "M0-R": 0.6, M1: 0.7 }, { decisionTime: D0 + HOUR, K: ["exp-b4", D0 + HOUR, "AAA"] }),
     makeRecord(0, "BBB", false, { M0: 0.5, "M0-R": 0.4, M1: 0.3 }, { decisionTime: D0 + HOUR, K: ["exp-b4", D0 + HOUR, "BBB"] }),
     makeRecord(0, "AAA", true, { M0: 0.55, "M0-R": 0.6, M1: 0.65 }, { decisionTime: D0 + 160 * HOUR, K: ["exp-b4", D0 + 160 * HOUR, "AAA"] }),
     makeRecord(0, "BBB", false, { M0: 0.45, "M0-R": 0.4, M1: 0.35 }, { decisionTime: D0 + 160 * HOUR, K: ["exp-b4", D0 + 160 * HOUR, "BBB"] }),
   ];
-  const result = runInference(rows, config);
+  const gapResult = runInference(gapRows, singlePeriod);
+  assert.equal(gapResult.status, "OK");
+  assert.equal(gapResult.counts.timeBlocks, 2);
+  assert.equal(gapResult.counts.segments, 1);
+  assert.equal(gapResult.counts.blockSlots, 7);
+  assert.equal(gapResult.counts.emptyBlockSlots, 5);
+  assert.equal(gapResult.blocks.length, 7);
+  assert.equal(gapResult.blocks[0].recordCount, 2);
+  assert.equal(gapResult.blocks[6].recordCount, 2);
+  for (let index = 1; index < 6; index += 1) assert.equal(gapResult.blocks[index].recordCount, 0);
+  assert.equal(gapResult.blocks[1].startAt - gapResult.blocks[0].startAt, 25 * HOUR);
+  assert.equal(gapResult.blocks[2].startAt - gapResult.blocks[1].startAt, 25 * HOUR);
+  assert.equal(gapResult.blocks[0].startAt + 25 * HOUR, gapResult.blocks[1].startAt);
+  assert.ok(gapResult.counts.invalidReplicasL > 0);
+  assert.ok(gapResult.counts.invalidReplicas2L > 0);
+  assert.equal(gapResult.counts.validReplicasL + gapResult.counts.invalidReplicasL, 10000);
+  assert.equal(gapResult.counts.validReplicas2L + gapResult.counts.invalidReplicas2L, 10000);
+
+  const insufficientReplicas = runInference(gapRows, protocol({
+    testPeriods: [{ startAt: D0, endAt: D0 + 200 * HOUR }],
+    minSamples: 4,
+    minBlocks: 2,
+    minValidReplicas: 10000,
+  }));
+  assert.equal(insufficientReplicas.status, "ABSTAIN");
+  assert.ok(insufficientReplicas.issues.includes("insufficient_valid_replicas"));
+  assert.equal(insufficientReplicas.results, null);
+  assert.equal(insufficientReplicas.ci, null);
+  assert.equal(insufficientReplicas.pValue, null);
+  assert.ok(insufficientReplicas.counts.invalidReplicasL > 0);
+  assert.ok(insufficientReplicas.counts.invalidReplicas2L > 0);
+
+  const periods = [
+    { startAt: D0, endAt: D0 + 30 * HOUR },
+    { startAt: D0 + 150 * HOUR, endAt: D0 + 180 * HOUR },
+  ];
+  const periodConfig = protocol({ testPeriods: periods, minSamples: 4, minBlocks: 2 });
+  const periodRows = [
+    makeRecord(0, "AAA", true, { M0: 0.5, "M0-R": 0.6, M1: 0.7 }, { decisionTime: D0 + HOUR, K: ["exp-b4", D0 + HOUR, "AAA"] }),
+    makeRecord(0, "BBB", false, { M0: 0.5, "M0-R": 0.4, M1: 0.3 }, { decisionTime: D0 + HOUR, K: ["exp-b4", D0 + HOUR, "BBB"] }),
+    makeRecord(0, "AAA", true, { M0: 0.55, "M0-R": 0.6, M1: 0.65 }, { decisionTime: D0 + 160 * HOUR, K: ["exp-b4", D0 + 160 * HOUR, "AAA"] }),
+    makeRecord(0, "BBB", false, { M0: 0.45, "M0-R": 0.4, M1: 0.35 }, { decisionTime: D0 + 160 * HOUR, K: ["exp-b4", D0 + 160 * HOUR, "BBB"] }),
+  ];
+  const result = runInference(periodRows, periodConfig);
   assert.equal(result.status, "OK");
   assert.equal(result.counts.timeBlocks, 2);
-  assert.equal(result.counts.blockSlots, 7);
-  assert.equal(result.counts.emptyBlockSlots, 5);
-  assert.equal(result.blocks.length, 7);
-  assert.equal(result.blocks[0].recordCount, 2);
-  assert.equal(result.blocks[6].recordCount, 2);
-  for (let index = 1; index < 6; index += 1) assert.equal(result.blocks[index].recordCount, 0);
-  assert.equal(result.blocks[1].startAt - result.blocks[0].startAt, 25 * HOUR);
-  assert.equal(result.blocks[2].startAt - result.blocks[1].startAt, 25 * HOUR);
-  assert.equal(result.blocks[0].startAt + 25 * HOUR, result.blocks[1].startAt);
+  assert.equal(result.counts.segments, 2);
+  assert.equal(result.counts.blockSlots, 2);
+  assert.equal(result.counts.emptyBlockSlots, 0);
+  assert.equal(result.blocks.length, 2);
+  assert.equal(result.blocks[0].periodIndex, 0);
+  assert.equal(result.blocks[1].periodIndex, 1);
+  assert.equal(result.blocks[0].startAt, D0);
+  assert.equal(result.blocks[1].startAt, D0 + 150 * HOUR);
+  assert.equal(result.bootstrap.L.windowCount, 2);
+  assert.equal(result.bootstrap.L.maxWindowLength, 1);
+  assert.equal(result.bootstrap["2L"].windowCount, 2);
+  assert.equal(result.bootstrap["2L"].maxWindowLength, 1);
 
-  const outside = [...rows, makeRecord(0, "OUT", true, { M0: 0.5, "M0-R": 0.5, M1: 0.5 }, {
+  const outside = [...periodRows, makeRecord(0, "OUT", true, { M0: 0.5, "M0-R": 0.5, M1: 0.5 }, {
     decisionTime: D0 + 80 * HOUR,
     K: ["exp-b4", D0 + 80 * HOUR, "OUT"],
   })];
-  const filtered = runInference(outside, config);
+  const filtered = runInference(outside, periodConfig);
   assert.equal(filtered.status, "OK");
   assert.equal(filtered.counts.excludedOutsideTestPeriods, 1);
   assert.deepEqual(filtered.results, result.results);
   assert.equal(filtered.counts.eligibleRecords, 4);
   assert.equal(filtered.results.record.tests[0].n, 4);
 
-  const shortBlocks = runInference(rows, protocol({ testPeriods: periods, minSamples: 4, minBlocks: 2, blockHours: 24 }));
+  const shortBlocks = runInference(periodRows, protocol({ testPeriods: periods, minSamples: 4, minBlocks: 2, blockHours: 24 }));
   assert.equal(shortBlocks.status, "ABSTAIN");
   assert.ok(shortBlocks.issues.includes("invalid_block_hours"));
   assert.equal(shortBlocks.ci, null);
@@ -397,4 +449,86 @@ test("B4.5a yanlış frozen skorlama çıktısı ABSTAIN", async () => {
   assert.ok(unpaired.issues.includes("unpaired_predictions"));
   assert.equal(unpaired.ci, null);
   assert.equal(unpaired.pValue, null);
+});
+
+test("B4.5b kötüleşme başarı sayılmaz ve iyileşme yönü tek taraflıdır", async () => {
+  const { runInference } = await inference();
+  const rows = makeDataset();
+  const improving = rows.map(row => ({
+    ...row,
+    pM0: 0.5,
+    pM0R: 0.5,
+    pM1: row.Y ? 0.95 : 0.05,
+  }));
+  const good = runInference(improving, protocol());
+  assert.equal(good.status, "OK");
+  for (const weighting of ["record", "scanEqual"]) {
+    for (const metric of ["brier", "logLoss"]) {
+      const test = findTest(good, weighting, "M1_vs_M0", metric);
+      assert.ok(test.difference < -0.01);
+      assert.equal(test.direction, "improvement_lower");
+      assert.equal(test.improvementBoundary, -0.01);
+      assert.equal(test.meetsImprovementDirection, true);
+      assert.equal(test.significant, true);
+      assert.ok(test.pValue <= 0.05);
+      assert.ok(test.oneSidedUpperBoundHolm < -0.01);
+    }
+  }
+
+  const worsening = rows.map(row => ({
+    ...row,
+    pM0: 0.5,
+    pM0R: 0.5,
+    pM1: row.Y ? 0.05 : 0.95,
+  }));
+  const bad = runInference(worsening, protocol());
+  assert.equal(bad.status, "OK");
+  for (const weighting of ["record", "scanEqual"]) {
+    for (const metric of ["brier", "logLoss"]) {
+      const test = findTest(bad, weighting, "M1_vs_M0", metric);
+      assert.ok(test.difference > 0.01);
+      assert.equal(test.meetsImprovementDirection, false);
+      assert.equal(test.meetsEffectThreshold, false);
+      assert.equal(test.significant, false);
+      assert.ok(test.pValue > 0.5);
+      assert.ok(test.oneSidedUpperBound > 0);
+    }
+  }
+});
+
+test("B4.5b geçersiz valid replica eşiği ABSTAIN", async () => {
+  const { runInference } = await inference();
+  const rows = makeDataset();
+  for (const value of [0, -1, 10001, 1.5, "abc"]) {
+    const result = runInference(rows, protocol({ minValidReplicas: value }));
+    assert.equal(result.status, "ABSTAIN");
+    assert.ok(result.issues.includes("min_valid_replicas_invalid"));
+    assert.equal(result.results, null);
+    assert.equal(result.ci, null);
+    assert.equal(result.pValue, null);
+  }
+});
+
+test("B4.5b scan eşit ağırlıkta her resampling occurrence ayrı sayılır", async () => {
+  const { runInference } = await inference();
+  const rows = [
+    makeRecord(0, "AAA", true, { M0: 0.5, "M0-R": 0.6, M1: 0.8 }),
+    makeRecord(1, "AAA", false, { M0: 0.5, "M0-R": 0.4, M1: 0.2 }),
+    makeRecord(2, "AAA", true, { M0: 0.5, "M0-R": 0.55, M1: 0.7 }),
+  ];
+  const result = runInference(rows, protocol({ minSamples: 3, minBlocks: 3, blockLength: 1, minValidReplicas: 1000 }));
+  assert.equal(result.status, "OK");
+  const recordTests = result.results.record.tests;
+  const scanTests = result.results.scanEqual.tests;
+  for (let index = 0; index < recordTests.length; index += 1) {
+    approx(scanTests[index].pValue, recordTests[index].pValue);
+    approx(scanTests[index].oneSidedUpperBound, recordTests[index].oneSidedUpperBound);
+    approx(scanTests[index].difference, recordTests[index].difference);
+  }
+  const record2L = result.sensitivity["2L"].results.record.tests;
+  const scan2L = result.sensitivity["2L"].results.scanEqual.tests;
+  for (let index = 0; index < record2L.length; index += 1) {
+    approx(scan2L[index].pValue, record2L[index].pValue);
+    approx(scan2L[index].oneSidedUpperBound, record2L[index].oneSidedUpperBound);
+  }
 });

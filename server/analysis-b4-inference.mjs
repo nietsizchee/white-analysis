@@ -166,12 +166,15 @@ function parseProtocol(protocol) {
   if (blockLength === null || blockLength < 1) issues.push("block_length_invalid");
   const seed = integer(field(protocol, "seed", "bootstrapSeed", "bootstrap_seed"));
   if (seed === null) issues.push("seed_invalid");
+  const rawMinValid = field(protocol, "minValidReplicas", "min_valid_replicas");
+  const minValidReplicas = rawMinValid === undefined ? Math.ceil(BOOTSTRAP_ITERATIONS / 2) : integer(rawMinValid);
+  if (minValidReplicas === null || minValidReplicas < 1 || minValidReplicas > BOOTSTRAP_ITERATIONS) issues.push("min_valid_replicas_invalid");
   return {
     issues: unique(issues).sort(compareText),
     config: {
       alpha, minSamples, minBlocks,
       effectThreshold: { brier: brierEffect, logLoss: logLossEffect },
-      periods, blockHours, blockLength, seed,
+      periods, blockHours, blockLength, seed, minValidReplicas,
     },
   };
 }
@@ -271,27 +274,51 @@ function observeAll(slots) {
   };
 }
 
-function bootstrapDistributions(slots, blockLength, iterations, seed) {
-  const size = slots.length;
-  const rng = createRng(seed);
+function buildMovingBlocks(segments, slots, blockLength) {
+  const windows = [];
+  for (const segment of segments) {
+    const length = segment.slotIndices.length;
+    if (!length) continue;
+    const effectiveLength = Math.min(blockLength, length);
+    const maxStart = length - effectiveLength;
+    for (let start = 0; start <= maxStart; start += 1) {
+      windows.push(segment.slotIndices.slice(start, start + effectiveLength));
+    }
+  }
+  const maxWindowLength = windows.reduce((max, window) => Math.max(max, window.length), 0);
+  return { windows, maxWindowLength };
+}
+
+function bootstrapDistributions(slots, segments, blockLength, iterations, seed) {
+  const targetSlots = slots.length;
+  const { windows, maxWindowLength } = buildMovingBlocks(segments, slots, blockLength);
   const makeBucket = () => {
     const comparisons = {};
     for (const comparison of COMPARISONS) comparisons[comparison.id] = { brier: [], logLoss: [] };
     return comparisons;
   };
   const dist = { record: makeBucket(), scanEqual: makeBucket() };
+  if (!windows.length) {
+    return { dist, validReplicas: 0, invalidReplicas: iterations, windowCount: 0, maxWindowLength: 0, targetSlots };
+  }
+  const rng = createRng(seed);
+  let validReplicas = 0;
+  let invalidReplicas = 0;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     const sample = [];
-    while (sample.length < size) {
-      const start = Math.floor(rng() * size);
-      for (let offset = 0; offset < blockLength && sample.length < size; offset += 1) {
-        sample.push((start + offset) % size);
+    while (sample.length < targetSlots) {
+      const window = windows[Math.floor(rng() * windows.length)];
+      for (const slotIndex of window) {
+        if (sample.length >= targetSlots) break;
+        sample.push(slotIndex);
       }
     }
     let n = 0;
     const recordBrier = [0, 0, 0];
     const recordLogLoss = [0, 0, 0];
-    const scanMap = new Map();
+    let scanOccurrences = 0;
+    const scanSums = {};
+    for (const comparison of COMPARISONS) scanSums[comparison.id] = { brier: 0, logLoss: 0 };
     for (const slotIndex of sample) {
       const slot = slots[slotIndex];
       if (slot.totals.n) {
@@ -302,70 +329,55 @@ function bootstrapDistributions(slots, blockLength, iterations, seed) {
         }
       }
       for (const scan of slot.scans) {
-        let current = scanMap.get(scan.key);
-        if (!current) {
-          current = { ...emptyTotals(), key: scan.key };
-          scanMap.set(scan.key, current);
-        }
-        current.n += scan.n;
-        for (let index = 0; index < 3; index += 1) {
-          current.brier[index] += scan.brier[index];
-          current.logLoss[index] += scan.logLoss[index];
+        if (!scan.n) continue;
+        scanOccurrences += 1;
+        for (const comparison of COMPARISONS) {
+          const { modelIndex, baselineIndex, id } = comparison;
+          scanSums[id].brier += (scan.brier[modelIndex] - scan.brier[baselineIndex]) / scan.n;
+          scanSums[id].logLoss += (scan.logLoss[modelIndex] - scan.logLoss[baselineIndex]) / scan.n;
         }
       }
     }
+    if (n === 0 || scanOccurrences === 0) {
+      invalidReplicas += 1;
+      continue;
+    }
+    validReplicas += 1;
     for (const comparison of COMPARISONS) {
       const { modelIndex, baselineIndex, id } = comparison;
-      dist.record[id].brier.push(n ? (recordBrier[modelIndex] - recordBrier[baselineIndex]) / n : 0);
-      dist.record[id].logLoss.push(n ? (recordLogLoss[modelIndex] - recordLogLoss[baselineIndex]) / n : 0);
-    }
-    let scanCount = 0;
-    const scanSums = {};
-    for (const comparison of COMPARISONS) scanSums[comparison.id] = { brier: 0, logLoss: 0 };
-    for (const scan of scanMap.values()) {
-      if (!scan.n) continue;
-      scanCount += 1;
-      for (const comparison of COMPARISONS) {
-        const { modelIndex, baselineIndex, id } = comparison;
-        scanSums[id].brier += (scan.brier[modelIndex] - scan.brier[baselineIndex]) / scan.n;
-        scanSums[id].logLoss += (scan.logLoss[modelIndex] - scan.logLoss[baselineIndex]) / scan.n;
-      }
-    }
-    for (const comparison of COMPARISONS) {
-      const { id } = comparison;
-      dist.scanEqual[id].brier.push(scanCount ? scanSums[id].brier / scanCount : 0);
-      dist.scanEqual[id].logLoss.push(scanCount ? scanSums[id].logLoss / scanCount : 0);
+      dist.record[id].brier.push((recordBrier[modelIndex] - recordBrier[baselineIndex]) / n);
+      dist.record[id].logLoss.push((recordLogLoss[modelIndex] - recordLogLoss[baselineIndex]) / n);
+      dist.scanEqual[id].brier.push(scanSums[id].brier / scanOccurrences);
+      dist.scanEqual[id].logLoss.push(scanSums[id].logLoss / scanOccurrences);
     }
   }
-  return dist;
+  return { dist, validReplicas, invalidReplicas, windowCount: windows.length, maxWindowLength, targetSlots };
 }
 
 function summarize(dist, observed, config) {
-  const output = {};
-  const meansFor = weighting => (weighting === "record" ? observed.recordMeans : observed.scanMeans);
-  const diffsFor = weighting => (weighting === "record" ? observed.recordDiffs : observed.scanDiffs);
+  const rawTests = [];
+  const sortedValues = [];
   for (const weighting of WEIGHTINGS) {
-    const means = meansFor(weighting);
-    const diffs = diffsFor(weighting);
-    const tests = [];
+    const means = weighting === "record" ? observed.recordMeans : observed.scanMeans;
+    const diffs = weighting === "record" ? observed.recordDiffs : observed.scanDiffs;
     for (const comparison of COMPARISONS) {
       for (const metric of METRICS) {
         const values = dist[weighting][comparison.id][metric];
         const sorted = [...values].sort((left, right) => left - right);
-        const lower = quantile(sorted, config.alpha / 2);
-        const upper = quantile(sorted, 1 - config.alpha / 2);
         const iterations = values.length;
-        let belowOrZero = 0;
-        let aboveOrZero = 0;
-        for (const value of values) {
-          if (value <= 0) belowOrZero += 1;
-          if (value >= 0) aboveOrZero += 1;
-        }
-        const pValue = iterations
-          ? Math.min(1, 2 * Math.min((belowOrZero + 1) / (iterations + 1), (aboveOrZero + 1) / (iterations + 1)))
-          : 1;
         const difference = diffs[comparison.id][metric];
-        tests.push({
+        const delta = config.effectThreshold[metric];
+        const improvementBoundary = -delta;
+        const improvementCondition = difference !== null && difference < improvementBoundary;
+        let extremeCount = 0;
+        for (const value of values) {
+          const centeredNullError = value - difference;
+          if (centeredNullError <= difference + delta) extremeCount += 1;
+        }
+        const pValue = iterations ? (extremeCount + 1) / (iterations + 1) : 1;
+        const upper = quantile(sorted, 1 - config.alpha);
+        sortedValues.push(sorted);
+        rawTests.push({
           comparison: comparison.id,
           model: comparison.model,
           baseline: comparison.baseline,
@@ -378,44 +390,68 @@ function summarize(dist, observed, config) {
             difference,
           },
           difference,
-          ci: {
-            lower,
-            upper,
-            level: 1 - config.alpha,
-            method: "percentile",
-          },
+          direction: "improvement_lower",
+          improvementBoundary,
+          improvementCondition,
           pValue,
+          nullBootstrap: {
+            method: "centered-error-one-sided-lower",
+            center: 0,
+            boundary: improvementBoundary,
+            sided: "one",
+          },
           pValueHolm: null,
           pValueBonferroni: null,
-          ciExcludesZero: lower !== null && upper !== null && (lower > 0 || upper < 0),
-          effectThreshold: null,
-          meetsEffectThreshold: false,
+          ci: {
+            lower: null,
+            upper,
+            level: 1 - config.alpha,
+            sided: "upper",
+            method: "one-sided-percentile-upper",
+          },
+          oneSidedUpperBound: upper,
+          oneSidedUpperBoundBonferroni: null,
+          oneSidedUpperBoundHolm: null,
+          alphaHolm: null,
+          effectThreshold: delta,
+          meetsEffectThreshold: improvementCondition,
+          meetsImprovementDirection: improvementCondition,
           significant: false,
         });
       }
     }
-    const familySize = tests.length;
-    const order = tests.map((_, index) => index).sort((left, right) => tests[left].pValue - tests[right].pValue || left - right);
-    let running = 0;
-    const holm = new Array(familySize);
-    for (let rank = 0; rank < familySize; rank += 1) {
-      const index = order[rank];
-      const adjusted = Math.min(1, (familySize - rank) * tests[index].pValue);
-      running = Math.max(running, adjusted);
-      holm[index] = running;
-    }
-    for (let index = 0; index < familySize; index += 1) {
-      const test = tests[index];
-      test.pValueHolm = holm[index];
-      test.pValueBonferroni = Math.min(1, familySize * test.pValue);
-      const threshold = config.effectThreshold[test.metric];
-      test.effectThreshold = threshold;
-      test.meetsEffectThreshold = test.difference !== null && Math.abs(test.difference) >= threshold;
-      test.significant = test.pValueHolm <= config.alpha && test.pValueBonferroni <= config.alpha && test.meetsEffectThreshold;
-    }
-    output[weighting] = { familySize, tests };
   }
-  return output;
+  const familySize = rawTests.length;
+  const order = rawTests.map((_, index) => index).sort((left, right) => rawTests[left].pValue - rawTests[right].pValue || left - right);
+  const rankByIndex = new Array(familySize);
+  let running = 0;
+  for (let rank = 0; rank < familySize; rank += 1) {
+    const index = order[rank];
+    rankByIndex[index] = rank;
+    const adjusted = Math.min(1, (familySize - rank) * rawTests[index].pValue);
+    running = Math.max(running, adjusted);
+    rawTests[index].pValueHolm = running;
+  }
+  for (let index = 0; index < familySize; index += 1) {
+    const test = rawTests[index];
+    test.pValueBonferroni = Math.min(1, familySize * test.pValue);
+    const alphaHolm = config.alpha / (familySize - rankByIndex[index]);
+    test.alphaHolm = alphaHolm;
+    test.oneSidedUpperBoundHolm = quantile(sortedValues[index], 1 - alphaHolm);
+    test.oneSidedUpperBoundBonferroni = quantile(sortedValues[index], 1 - config.alpha / familySize);
+    test.meetsEffectThreshold = test.meetsImprovementDirection;
+    test.significant = test.meetsImprovementDirection &&
+      test.pValueHolm <= config.alpha &&
+      test.pValueBonferroni <= config.alpha &&
+      test.oneSidedUpperBoundHolm < -test.effectThreshold &&
+      test.oneSidedUpperBoundBonferroni < -test.effectThreshold;
+  }
+  return {
+    familySize,
+    family: "all_comparisons_metrics_weightings",
+    record: { familySize, tests: rawTests.filter(test => test.weighting === "record") },
+    scanEqual: { familySize, tests: rawTests.filter(test => test.weighting === "scanEqual") },
+  };
 }
 
 function makeAbstain(issues, protocol, extra = {}) {
@@ -576,23 +612,36 @@ export function runInference(input, protocol = {}) {
       },
     });
   }
-  const anchor = Math.min(...periods.map(period => period.startAt));
   const blockMs = Math.round(config.blockHours * HOUR_MS);
-  const blockMap = new Map();
-  for (const record of records) {
-    const index = Math.floor((record.decisionTime - anchor) / blockMs);
-    if (!blockMap.has(index)) blockMap.set(index, []);
-    blockMap.get(index).push(record);
-  }
-  const minIndex = Math.min(...blockMap.keys());
-  const maxIndex = Math.max(...blockMap.keys());
-  const slotCount = maxIndex - minIndex + 1;
   const slots = [];
-  for (let index = minIndex; index <= maxIndex; index += 1) {
-    const startAt = anchor + index * blockMs;
-    const endAt = startAt + blockMs;
-    const slotRecords = blockMap.get(index) ?? [];
-    slots.push(buildSlot(index, startAt, endAt, slotRecords));
+  const segments = [];
+  let slotCount = 0;
+  for (let periodIndex = 0; periodIndex < periods.length; periodIndex += 1) {
+    const period = periods[periodIndex];
+    const periodRecords = records.filter(record => record.decisionTime >= period.startAt && record.decisionTime < period.endAt);
+    if (!periodRecords.length) continue;
+    const blockMap = new Map();
+    for (const record of periodRecords) {
+      const index = Math.floor((record.decisionTime - period.startAt) / blockMs);
+      if (!blockMap.has(index)) blockMap.set(index, []);
+      blockMap.get(index).push(record);
+    }
+    const minIndex = Math.min(...blockMap.keys());
+    const maxIndex = Math.max(...blockMap.keys());
+    const slotIndices = [];
+    for (let index = minIndex; index <= maxIndex; index += 1) {
+      const startAt = period.startAt + index * blockMs;
+      const endAt = startAt + blockMs;
+      const slotRecords = blockMap.get(index) ?? [];
+      const globalIndex = slots.length;
+      const slot = buildSlot(index, startAt, endAt, slotRecords);
+      slot.periodIndex = periodIndex;
+      slot.globalIndex = globalIndex;
+      slots.push(slot);
+      slotIndices.push(globalIndex);
+    }
+    segments.push({ periodIndex, startAt: period.startAt, endAt: period.endAt, slotIndices });
+    slotCount += slotIndices.length;
   }
   const nonEmptyBlocks = slots.filter(slot => slot.recordCount > 0).length;
   const blockIssues = [];
@@ -612,15 +661,38 @@ export function runInference(input, protocol = {}) {
         timeBlocks: nonEmptyBlocks,
         blockSlots: slotCount,
         emptyBlockSlots: slotCount - nonEmptyBlocks,
+        segments: segments.length,
       },
     });
   }
   const observed = observeAll(slots);
-  const distL = bootstrapDistributions(slots, config.blockLength, BOOTSTRAP_ITERATIONS, config.seed);
-  const resultsL = summarize(distL, observed, config);
+  const bootL = bootstrapDistributions(slots, segments, config.blockLength, BOOTSTRAP_ITERATIONS, config.seed);
   const blockLength2 = config.blockLength * 2;
-  const dist2L = bootstrapDistributions(slots, blockLength2, BOOTSTRAP_ITERATIONS, config.seed);
-  const results2L = summarize(dist2L, observed, config);
+  const boot2L = bootstrapDistributions(slots, segments, blockLength2, BOOTSTRAP_ITERATIONS, config.seed);
+  if (bootL.validReplicas < config.minValidReplicas || boot2L.validReplicas < config.minValidReplicas) {
+    return makeAbstain(["insufficient_valid_replicas"], protocol, {
+      counts: {
+        inputRecords: rows.length,
+        eligibleRecords: n,
+        excludedOutsideTestPeriods: excludedOutside,
+        excludedHoldout,
+        positive: w,
+        negative: n - w,
+        scans: scanCount,
+        timeBlocks: nonEmptyBlocks,
+        blockSlots: slotCount,
+        emptyBlockSlots: slotCount - nonEmptyBlocks,
+        segments: segments.length,
+        validReplicasL: bootL.validReplicas,
+        invalidReplicasL: bootL.invalidReplicas,
+        validReplicas2L: boot2L.validReplicas,
+        invalidReplicas2L: boot2L.invalidReplicas,
+        minValidReplicas: config.minValidReplicas,
+      },
+    });
+  }
+  const resultsL = summarize(bootL.dist, observed, config);
+  const results2L = summarize(boot2L.dist, observed, config);
   const result = {
     version: ANALYSIS_B4_INFERENCE_VERSION,
     status: "OK",
@@ -632,6 +704,7 @@ export function runInference(input, protocol = {}) {
       alpha: config.alpha,
       minSamples: config.minSamples,
       minBlocks: config.minBlocks,
+      minValidReplicas: config.minValidReplicas,
       effectThreshold: {
         brier: config.effectThreshold.brier,
         logLoss: config.effectThreshold.logLoss,
@@ -653,10 +726,16 @@ export function runInference(input, protocol = {}) {
       timeBlocks: nonEmptyBlocks,
       blockSlots: slotCount,
       emptyBlockSlots: slotCount - nonEmptyBlocks,
+      segments: segments.length,
       bootstrapIterations: BOOTSTRAP_ITERATIONS,
       sensitivityBlockLength: blockLength2,
+      validReplicasL: bootL.validReplicas,
+      invalidReplicasL: bootL.invalidReplicas,
+      validReplicas2L: boot2L.validReplicas,
+      invalidReplicas2L: boot2L.invalidReplicas,
     },
     blocks: slots.map(slot => ({
+      periodIndex: slot.periodIndex,
       index: slot.index,
       startAt: slot.startAt,
       endAt: slot.endAt,
@@ -675,11 +754,26 @@ export function runInference(input, protocol = {}) {
     bootstrap: {
       iterations: BOOTSTRAP_ITERATIONS,
       seed: config.seed,
-      method: "seeded-circular-moving-block",
+      method: "seeded-moving-block",
       resamplingUnit: "real-time-block",
       blockHours: config.blockHours,
       blockLength: config.blockLength,
       blockLengths: [config.blockLength, blockLength2],
+      minValidReplicas: config.minValidReplicas,
+      L: {
+        blockLength: config.blockLength,
+        windowCount: bootL.windowCount,
+        maxWindowLength: bootL.maxWindowLength,
+        validReplicas: bootL.validReplicas,
+        invalidReplicas: bootL.invalidReplicas,
+      },
+      "2L": {
+        blockLength: blockLength2,
+        windowCount: boot2L.windowCount,
+        maxWindowLength: boot2L.maxWindowLength,
+        validReplicas: boot2L.validReplicas,
+        invalidReplicas: boot2L.invalidReplicas,
+      },
     },
     issues: [],
     reasonCodes: [],
@@ -690,11 +784,12 @@ export function runInference(input, protocol = {}) {
     canTrade: false,
     canChangePolicy: false,
     limitations: [
-      "Yalnız 4h pooled K eşleştirilmiş donmuş M0/M0-R/M1 tahminleri kullanılır; eşik, strateji veya model seçimi yoktur.",
-      "Test dönemleri, alpha, minimum örnek/block ve effect threshold önceden sabittir; holdout verisi okunmaz.",
-      "Zaman blokları en az 25h gerçek UTC aralığıdır; tüm semboller aynı bloktadır ve gerçek zaman boşlukları sıkıştırılmaz.",
-      "Moving-block bootstrap tohumlanmış 10000 tekrardır; L ve 2L duyarlılığı ayrı raporlanır; çoklu test Holm ve Bonferroni ile düzeltilir.",
-      "Yetersiz, tek sınıf veya çelişkili veri ABSTAIN döner ve CI/pValue null olur. canTrade ve canChangePolicy false'tur.",
+      "Yalnız 4h pooled K eşleştirilmiş donmuş M0/M0-R/M1 tahminleri kullanılır; iyileşme yönü model kaybı − baseline kaybı < −delta'dır; kötüleşme başarı sayılmaz.",
+      "Test dönemleri, alpha, minimum örnek/block, valid replica ve effect threshold önceden sabittir; holdout verisi okunmaz.",
+      "Zaman blokları en az 25h gerçek UTC aralığıdır; tüm semboller aynı bloktadır; ayrı test dönemleri veya veri boşlukları üzerinden yapay kesintisiz blok kurulmaz.",
+      "Scan eşit ağırlıkta her resampling occurrence ayrı ağırlık taşır; tamamen boş replica fark 0 sayılmaz, geçersiz replica olarak raporlanır.",
+      "Merkezlenmiş null bootstrap tek taraflıdır; M0-R/M1, iki metrik ve iki ağırlıklandırma tek aile (8 test) olarak Holm ve Bonferroni ile düzeltilir; L/2L ayrı duyarlılıktır.",
+      "Yetersiz, tek sınıf, çelişkili veri veya yetersiz geçerli replica ABSTAIN döner ve CI/pValue null olur. canTrade ve canChangePolicy false'tur.",
     ],
   };
   result.inferenceHash = hash(result);
