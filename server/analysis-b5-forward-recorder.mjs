@@ -14,6 +14,7 @@ import {
 export const ANALYSIS_B5_FORWARD_RECORDER_VERSION = "analysis-b5-forward-recorder-v1";
 export const ANALYSIS_B5_FORWARD_PREDICTION_VERSION = "analysis-b5-forward-prediction-v1";
 export const ANALYSIS_B5_FORWARD_EVALUATION_VERSION = "analysis-b5-forward-evaluation-v1";
+export const ANALYSIS_B5_FORWARD_CONFIRMATION_VERSION = "analysis-b5-forward-confirmation-v1";
 export const ANALYSIS_B5_FORWARD_STORE_VERSION = "analysis-b5-forward-store-v1";
 export const FORWARD_HORIZON_HOURS = 4;
 export const FORWARD_FIVE_MIN_MS = 300_000;
@@ -676,6 +677,24 @@ function validateStoredRepresentation(record, expectedKind, expectedVersion, exp
     }
     if (record.Y !== null && record.Y !== undefined) issues.push("store_prediction_has_outcome");
     if (record.G !== null && record.G !== undefined) issues.push("store_prediction_has_outcome");
+  } else if (expectedKind === "forward_confirmation") {
+    const confirmedAt = timeValue(record.confirmedAt);
+    const recordedAt = timeValue(record.recordedAt);
+    const decisionTime = timeValue(record.decisionTime);
+    const captureWindowMs = integer(record.captureWindowMs);
+    if (confirmedAt === null) issues.push("store_confirmed_at_invalid");
+    if (recordedAt === null) issues.push("store_recorded_at_invalid");
+    if (decisionTime === null) issues.push("store_decision_time_invalid");
+    if (!/^[0-9a-f]{64}$/.test(text(record.predictionPayloadHash) ?? "")) issues.push("store_prediction_reference_missing");
+    if (!/^[0-9a-f]{64}$/.test(text(record.observedPayloadHash) ?? "")) issues.push("store_readback_hash_missing");
+    if (captureWindowMs === null || !(captureWindowMs > 0) || captureWindowMs > FORWARD_CAPTURE_WINDOW_MS) issues.push("store_capture_window_invalid");
+    if (confirmedAt !== null && recordedAt !== null) {
+      if (confirmedAt < recordedAt) issues.push("store_confirmation_before_record");
+      if (integer(record.commitLatencyMs) !== confirmedAt - recordedAt) issues.push("store_commit_latency_mismatch");
+    }
+    if (confirmedAt !== null && decisionTime !== null && captureWindowMs !== null &&
+      confirmedAt > decisionTime + captureWindowMs) issues.push("store_confirmation_outside_window");
+    if (record.readbackVerified !== true) issues.push("store_readback_unverified");
   } else if (expectedKind === "forward_evaluation") {
     if (timeValue(record.evaluatedAt) === null) issues.push("store_evaluated_at_invalid");
     if (!text(record.predictionPayloadHash)) issues.push("store_prediction_reference_missing");
@@ -688,8 +707,67 @@ function validateStoredRepresentation(record, expectedKind, expectedVersion, exp
   return { ok: uniqueIssues.length === 0, issues: uniqueIssues };
 }
 
+export function verifyForwardConfirmation(confirmation, prediction) {
+  const blocked = [];
+  const abstain = [];
+  if (!isObject(prediction)) return outcomeFor("ABSTAIN", ["prediction_missing"], { confirmation: null });
+  if (!isObject(confirmation)) return outcomeFor("ABSTAIN", ["prediction_not_confirmed"], { confirmation: null });
+  const predictionPayloadHash = text(prediction.payloadHash);
+  const recordedAt = timeValue(prediction.recordedAt);
+  const decisionTime = timeValue(prediction.decisionTime);
+  const confirmedAt = timeValue(confirmation.confirmedAt);
+  const confirmationRecordedAt = timeValue(confirmation.recordedAt);
+  const captureWindowMs = integer(confirmation.captureWindowMs) ?? FORWARD_CAPTURE_WINDOW_MS;
+  const recordedHashCheck = validateStoredRepresentation(confirmation, "forward_confirmation", ANALYSIS_B5_FORWARD_CONFIRMATION_VERSION, prediction.K);
+  if (!recordedHashCheck.ok) blocked.push(...recordedHashCheck.issues);
+  if (!predictionPayloadHash || !/^[0-9a-f]{64}$/.test(predictionPayloadHash)) blocked.push("prediction_payload_hash_missing");
+  if (text(confirmation.predictionPayloadHash) !== predictionPayloadHash) blocked.push("confirmation_prediction_mismatch");
+  if (text(confirmation.observedPayloadHash) !== predictionPayloadHash) blocked.push("confirmation_readback_mismatch");
+  if (confirmation.readbackVerified !== true) abstain.push("confirmation_readback_unverified");
+  if (stableStringify(confirmation.K) !== stableStringify(prediction.K)) blocked.push("confirmation_k_mismatch");
+  const confirmationScope = normalizeScope(confirmation.scope);
+  const predictionScope = normalizeScope(prediction.scope);
+  if (!scopeComplete(confirmationScope)) abstain.push("confirmation_scope_missing");
+  else if (confirmationScope.experimentId !== predictionScope.experimentId ||
+    confirmationScope.collectionPeriod !== predictionScope.collectionPeriod) {
+    blocked.push("confirmation_scope_mismatch");
+  }
+  if (recordedAt === null || decisionTime === null) blocked.push("prediction_time_invalid");
+  if (confirmationRecordedAt !== recordedAt) blocked.push("confirmation_recorded_at_mismatch");
+  if (timeValue(confirmation.decisionTime) !== decisionTime) blocked.push("confirmation_decision_time_mismatch");
+  if (timeValue(confirmation.scanTime) !== timeValue(prediction.scanTime)) blocked.push("confirmation_scan_time_mismatch");
+  if (timeValue(confirmation.targetTime) !== timeValue(prediction.targetTime)) blocked.push("confirmation_target_time_mismatch");
+  if (timeValue(confirmation.endAt) !== timeValue(prediction.endAt)) blocked.push("confirmation_end_at_mismatch");
+  if (confirmedAt === null) blocked.push("confirmation_time_missing");
+  else if (recordedAt !== null && confirmedAt < recordedAt) blocked.push("confirmation_before_record");
+  if (confirmedAt !== null && decisionTime !== null) {
+    const windowEndAt = decisionTime + captureWindowMs;
+    if (confirmedAt > windowEndAt) blocked.push("confirmation_outside_capture_window");
+    const targetTime = coreTargetTime(decisionTime);
+    const endAt = coreEndAt(decisionTime);
+    if (confirmedAt >= targetTime || confirmedAt >= endAt) blocked.push("confirmation_after_outcome");
+  }
+  const status = statusFromIssues(blocked, abstain);
+  return Object.freeze({
+    ...outcomeFor(status, [...blocked, ...abstain], {
+      confirmation: clone(confirmation),
+      confirmationHash: text(confirmation.payloadHash),
+      predictionPayloadHash,
+      confirmedAt,
+      commitLatencyMs: confirmation.commitLatencyMs ?? null,
+      captureWindowEndAt: decisionTime !== null ? decisionTime + captureWindowMs : null,
+    }),
+    status,
+    issues: sortedUnique([...blocked, ...abstain]),
+    blockedIssues: sortedUnique(blocked),
+    abstainIssues: sortedUnique(abstain),
+    verified: status === "OK",
+  });
+}
+
 export function createInMemoryForwardStorage() {
   const map = new Map();
+  const confirmations = new Map();
   return {
     async read(key) {
       return map.has(key) ? clone(map.get(key)) : null;
@@ -701,6 +779,19 @@ export function createInMemoryForwardStorage() {
       map.set(key, clone(record));
       return { ok: true, created: true, conflict: false, record: clone(record) };
     },
+    async readConfirmation(predictionPayloadHash) {
+      return confirmations.has(predictionPayloadHash) ? clone(confirmations.get(predictionPayloadHash)) : null;
+    },
+    async createConfirmationIfAbsent(predictionPayloadHash, record) {
+      if (confirmations.has(predictionPayloadHash)) {
+        return { ok: false, created: false, conflict: true, record: clone(confirmations.get(predictionPayloadHash)) };
+      }
+      confirmations.set(predictionPayloadHash, clone(record));
+      return { ok: true, created: true, conflict: false, record: clone(record) };
+    },
+    async listConfirmations() {
+      return [...confirmations.values()].map(clone);
+    },
     async list(prefix = "") {
       const items = [];
       for (const [key, value] of map.entries()) {
@@ -711,6 +802,9 @@ export function createInMemoryForwardStorage() {
     async close() {},
     snapshot() {
       return Object.fromEntries([...map.entries()].map(([key, value]) => [key, clone(value)]));
+    },
+    confirmationSnapshot() {
+      return Object.fromEntries([...confirmations.entries()].map(([key, value]) => [key, clone(value)]));
     },
   };
 }
@@ -731,10 +825,19 @@ export function createSqliteForwardStorage(options = {}) {
       payload_hash TEXT NOT NULL,
       created_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS forward_confirmations (
+      prediction_payload_hash TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      created_at INTEGER
+    );
   `);
   const selectStmt = db.prepare("SELECT record_key, record_version, kind, payload_json, payload_hash FROM forward_records WHERE record_key = ?");
   const insertStmt = db.prepare("INSERT OR IGNORE INTO forward_records (record_key, record_version, kind, payload_json, payload_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)");
   const listStmt = db.prepare("SELECT record_key, record_version, kind, payload_json, payload_hash FROM forward_records");
+  const selectConfirmationStmt = db.prepare("SELECT prediction_payload_hash, payload_json, payload_hash FROM forward_confirmations WHERE prediction_payload_hash = ?");
+  const insertConfirmationStmt = db.prepare("INSERT OR IGNORE INTO forward_confirmations (prediction_payload_hash, payload_json, payload_hash, created_at) VALUES (?, ?, ?, ?)");
+  const listConfirmationsStmt = db.prepare("SELECT prediction_payload_hash, payload_json, payload_hash FROM forward_confirmations");
   function rowToRecord(row) {
     if (!row) return null;
     let record;
@@ -743,6 +846,15 @@ export function createSqliteForwardStorage(options = {}) {
     // The stored JSON already contains payloadHash. The column is kept in
     // sync so a direct tamper of either field is visible on read.
     if (record.payloadHash !== row.payload_hash) return { ...record, __storageTamper: true };
+    return record;
+  }
+  function confirmationRowToRecord(row) {
+    if (!row) return null;
+    let record;
+    try { record = JSON.parse(row.payload_json); } catch { record = null; }
+    if (!isObject(record)) return null;
+    if (record.payloadHash !== row.payload_hash) return { ...record, __storageTamper: true };
+    if (record.predictionPayloadHash !== row.prediction_payload_hash) return { ...record, __storageTamper: true };
     return record;
   }
   return {
@@ -757,6 +869,20 @@ export function createSqliteForwardStorage(options = {}) {
         return { ok: true, created: true, conflict: false, record: rowToRecord(selectStmt.get(key)) };
       }
       return { ok: false, created: false, conflict: true, record: rowToRecord(selectStmt.get(key)) };
+    },
+    async readConfirmation(predictionPayloadHash) {
+      return confirmationRowToRecord(selectConfirmationStmt.get(predictionPayloadHash));
+    },
+    async createConfirmationIfAbsent(predictionPayloadHash, record) {
+      const recordJson = stableStringify(record);
+      const result = insertConfirmationStmt.run(predictionPayloadHash, recordJson, record.payloadHash ?? null, Date.now());
+      if (result.changes === 1) {
+        return { ok: true, created: true, conflict: false, record: confirmationRowToRecord(selectConfirmationStmt.get(predictionPayloadHash)) };
+      }
+      return { ok: false, created: false, conflict: true, record: confirmationRowToRecord(selectConfirmationStmt.get(predictionPayloadHash)) };
+    },
+    async listConfirmations() {
+      return listConfirmationsStmt.all().map(confirmationRowToRecord).filter(Boolean);
     },
     async list(prefix = "") {
       const rows = listStmt.all();
@@ -778,14 +904,18 @@ export function createSqliteForwardStorage(options = {}) {
 export function createForwardPredictionStore(options = {}) {
   const opts = isObject(options) ? options : {};
   const backend = opts.backend;
-  if (!backend || typeof backend.read !== "function" || typeof backend.createIfAbsent !== "function" || typeof backend.list !== "function") {
-    throw new Error("forward prediction store requires read/createIfAbsent/list backend");
+  if (!backend || typeof backend.read !== "function" || typeof backend.createIfAbsent !== "function" || typeof backend.list !== "function" ||
+    typeof backend.readConfirmation !== "function" || typeof backend.createConfirmationIfAbsent !== "function") {
+    throw new Error("forward prediction store requires read/createIfAbsent/list and readConfirmation/createConfirmationIfAbsent backend");
   }
   function predictionKey(K) {
     return `pred:${stableStringify(K)}`;
   }
   function evaluationKey(K) {
     return `eval:${stableStringify(K)}`;
+  }
+  function confirmationKey(payloadHash) {
+    return `confirm:${payloadHash}`;
   }
   async function readPrediction(K) {
     const raw = await backend.read(predictionKey(K));
@@ -838,8 +968,11 @@ export function createForwardPredictionStore(options = {}) {
   }
   async function latestTimestamp() {
     let items;
-    try { items = await backend.list(""); }
-    catch { return { ok: false, issues: ["store_unavailable"] }; }
+    try {
+      items = await backend.list("");
+    } catch {
+      return { ok: false, issues: ["store_unavailable"] };
+    }
     let max = null;
     for (const record of Array.isArray(items) ? items : []) {
       for (const fieldName of ["recordedAt", "evaluatedAt"]) {
@@ -847,6 +980,9 @@ export function createForwardPredictionStore(options = {}) {
         if (value !== null && (max === null || value > max)) max = value;
       }
     }
+    // Confirmation commit times are deliberately not part of the monotonic
+    // baseline: they are validated against their own prediction window, and
+    // including them would make an identical idempotent retry impossible.
     return { ok: true, max };
   }
   async function listPredictions() {
@@ -857,18 +993,68 @@ export function createForwardPredictionStore(options = {}) {
     const items = await backend.list("eval:");
     return items.map(item => clone(item));
   }
+  async function readConfirmation(predictionPayloadHash) {
+    const reference = text(predictionPayloadHash);
+    if (!reference || !/^[0-9a-f]{64}$/.test(reference)) {
+      return { ok: false, found: false, code: "confirmation_reference_invalid", issues: ["confirmation_reference_invalid"], record: null };
+    }
+    let raw;
+    try { raw = await backend.readConfirmation(reference); }
+    catch (error) { return { ok: false, found: false, code: "store_unavailable", issues: ["store_unavailable"], errorCode: text(error?.code), record: null }; }
+    if (raw === null || raw === undefined) return { ok: true, found: false, code: "NOT_FOUND", issues: [], record: null };
+    if (raw.__storageTamper === true) return { ok: false, found: true, code: "store_corrupt", issues: ["store_hash_mismatch"], record: null };
+    const check = validateStoredRepresentation(raw, "forward_confirmation", ANALYSIS_B5_FORWARD_CONFIRMATION_VERSION, null);
+    if (!check.ok) return { ok: false, found: true, code: "store_corrupt", issues: check.issues, record: null };
+    if (raw.predictionPayloadHash !== reference) {
+      return { ok: false, found: true, code: "store_corrupt", issues: ["confirmation_prediction_mismatch"], record: null };
+    }
+    return { ok: true, found: true, code: "OK", issues: [], record: raw, payloadHash: raw.payloadHash };
+  }
+  async function createConfirmation(record) {
+    const reference = text(record?.predictionPayloadHash);
+    if (!reference || !/^[0-9a-f]{64}$/.test(reference)) {
+      return { ok: false, code: "confirmation_reference_invalid", issues: ["confirmation_reference_invalid"], record: null };
+    }
+    let stored;
+    try { stored = await backend.createConfirmationIfAbsent(reference, record); }
+    catch (error) { return { ok: false, code: "store_unavailable", issues: ["store_unavailable"], errorCode: text(error?.code), record: null }; }
+    const existingRaw = stored.record ?? await backend.readConfirmation(reference);
+    if (existingRaw?.__storageTamper === true) return { ok: false, code: "store_corrupt", issues: ["store_hash_mismatch"], record: null };
+    const check = validateStoredRepresentation(existingRaw, "forward_confirmation", ANALYSIS_B5_FORWARD_CONFIRMATION_VERSION, record.K);
+    if (!check.ok) return { ok: false, code: "store_corrupt", issues: check.issues, record: null };
+    if (existingRaw.predictionPayloadHash !== reference) {
+      return { ok: false, code: "conflicting_confirmation", issues: ["conflicting_confirmation"], record: null };
+    }
+    // The first stored confirmation stays authoritative; a retry never replaces it.
+    return {
+      ok: true,
+      created: stored.ok === true,
+      idempotent: stored.ok !== true,
+      code: "OK",
+      issues: [],
+      record: existingRaw,
+    };
+  }
+  async function listConfirmations() {
+    const items = typeof backend.listConfirmations === "function" ? await backend.listConfirmations() : [];
+    return items.map(item => clone(item));
+  }
   return {
     version: ANALYSIS_B5_FORWARD_STORE_VERSION,
     backend,
     predictionKey,
     evaluationKey,
+    confirmationKey,
     readPrediction,
     readEvaluation,
+    readConfirmation,
     createPrediction,
     createEvaluation,
+    createConfirmation,
     latestTimestamp,
     listPredictions,
     listEvaluations,
+    listConfirmations,
   };
 }
 
@@ -880,7 +1066,9 @@ export async function recordForwardPrediction(options = {}) {
     return outcomeFor("BLOCKED", ["scope_invalid"], baseExtra);
   }
   const store = opts.store;
-  if (!store || typeof store.readPrediction !== "function" || typeof store.createPrediction !== "function" || typeof store.latestTimestamp !== "function") {
+  if (!store || typeof store.readPrediction !== "function" || typeof store.createPrediction !== "function" ||
+    typeof store.readConfirmation !== "function" || typeof store.createConfirmation !== "function" ||
+    typeof store.latestTimestamp !== "function") {
     return outcomeFor("BLOCKED", ["store_unavailable"], baseExtra);
   }
   const clock = normalizeClock(opts.clock);
@@ -985,21 +1173,122 @@ export async function recordForwardPrediction(options = {}) {
   const readBack = await store.readPrediction(K);
   if (!readBack.ok || !readBack.found || readBack.record?.payloadHash !== record.payloadHash ||
     stableStringify(stripPayloadHash(readBack.record)) !== stableStringify(payload)) {
-    return outcomeFor("BLOCKED", ["commit_not_confirmed"], {
+    return outcomeFor("BLOCKED", readBack.ok ? ["commit_not_confirmed"] : (readBack.issues ?? ["commit_not_confirmed"]), {
       ...baseExtra,
       K,
       payloadHash: record.payloadHash,
-      issues: readBack.ok ? ["commit_not_confirmed"] : readBack.issues,
+      commitConfirmed: false,
     });
   }
-  let commitConfirmedAt;
-  try { commitConfirmedAt = await clock(); }
-  catch { return outcomeFor("BLOCKED", ["clock_invalid"], { ...baseExtra, K, payloadHash: record.payloadHash }); }
-  if (commitConfirmedAt < record.recordedAt) {
-    return outcomeFor("BLOCKED", ["clock_regressed"], { ...baseExtra, K, payloadHash: record.payloadHash, recordedAt: record.recordedAt, commitConfirmedAt });
+  // The confirmation is written only after the canonical readback matched, and
+  // it is bound to the committed payloadHash. A late or partial commit, a failed
+  // readback or a regressed clock therefore never leaves an evaluable record.
+  const captureWindowEndAt = candidate.decisionTime + captureWindowMs;
+  const confirmationReference = text(record.payloadHash);
+  const existingConfirmation = await store.readConfirmation(confirmationReference);
+  if (!existingConfirmation.ok) {
+    return outcomeFor("BLOCKED", existingConfirmation.issues ?? ["store_corrupt"], {
+      ...baseExtra,
+      K,
+      payloadHash: record.payloadHash,
+      commitConfirmed: false,
+    });
   }
-  if (commitConfirmedAt >= targetTime || commitConfirmedAt >= endAt) {
-    return outcomeFor("BLOCKED", ["prediction_after_outcome"], { ...baseExtra, K, payloadHash: record.payloadHash, recordedAt: record.recordedAt, commitConfirmedAt });
+  let confirmation;
+  if (existingConfirmation.found && existingConfirmation.record) {
+    // An idempotent retry always reuses the first valid confirmation unchanged.
+    confirmation = { ok: true, created: false, idempotent: true, code: "OK", issues: [], record: existingConfirmation.record };
+  } else {
+    let confirmedAt;
+    try { confirmedAt = await clock(); }
+    catch { return outcomeFor("BLOCKED", ["clock_invalid"], { ...baseExtra, K, payloadHash: record.payloadHash, commitConfirmed: false }); }
+    if (confirmedAt < record.recordedAt) {
+      return outcomeFor("BLOCKED", ["clock_regressed"], {
+        ...baseExtra,
+        K,
+        payloadHash: record.payloadHash,
+        recordedAt: record.recordedAt,
+        commitConfirmedAt: confirmedAt,
+        commitConfirmed: false,
+      });
+    }
+    if (confirmedAt >= targetTime || confirmedAt >= endAt) {
+      return outcomeFor("BLOCKED", ["prediction_after_outcome", "commit_not_confirmed"], {
+        ...baseExtra,
+        K,
+        payloadHash: record.payloadHash,
+        recordedAt: record.recordedAt,
+        commitConfirmedAt: confirmedAt,
+        commitConfirmed: false,
+      });
+    }
+    if (confirmedAt > captureWindowEndAt) {
+      return outcomeFor("BLOCKED", ["confirmation_outside_capture_window", "capture_window_closed", "commit_not_confirmed"], {
+        ...baseExtra,
+        K,
+        payloadHash: record.payloadHash,
+        recordedAt: record.recordedAt,
+        commitConfirmedAt: confirmedAt,
+        captureWindowEndAt,
+        commitConfirmed: false,
+      });
+    }
+    const confirmationPayload = {
+      version: ANALYSIS_B5_FORWARD_CONFIRMATION_VERSION,
+      kind: "forward_confirmation",
+      scope,
+      K: clone(K),
+      predictionPayloadHash: record.payloadHash,
+      observedPayloadHash: readBack.record.payloadHash,
+      readbackVerified: true,
+      recordedAt: record.recordedAt,
+      observedRecordedAt: readBack.record.recordedAt,
+      decisionTime: candidate.decisionTime,
+      scanTime: candidate.scanTime,
+      targetTime,
+      endAt,
+      captureWindowMs,
+      captureWindowEndAt,
+      confirmedAt,
+      commitLatencyMs: confirmedAt - record.recordedAt,
+      modelHash: record.modelHash,
+      revision: 1,
+      modelPromotion: false,
+      ...baseSafety(),
+    };
+    const confirmationRecord = { ...confirmationPayload, payloadHash: hash(confirmationPayload) };
+    const created = await store.createConfirmation(confirmationRecord);
+    if (!created.ok) {
+      return outcomeFor(created.code === "store_corrupt" || created.code === "conflicting_confirmation" ? "BLOCKED" : "ABSTAIN",
+        created.issues ?? [created.code], {
+          ...baseExtra,
+          K,
+          payloadHash: record.payloadHash,
+          commitConfirmed: false,
+        });
+    }
+    confirmation = created;
+  }
+  const confirmationCheck = verifyForwardConfirmation(confirmation.record, record);
+  if (confirmationCheck.status !== "OK") {
+    return outcomeFor(confirmationCheck.status, confirmationCheck.issues, {
+      ...baseExtra,
+      K,
+      payloadHash: record.payloadHash,
+      confirmedAt: confirmationCheck.confirmedAt ?? null,
+      commitConfirmed: false,
+    });
+  }
+  const confirmationReadBack = await store.readConfirmation(confirmationReference);
+  if (!confirmationReadBack.ok || !confirmationReadBack.found ||
+    confirmationReadBack.record?.payloadHash !== confirmation.record.payloadHash) {
+    return outcomeFor("BLOCKED", confirmationReadBack.ok ? ["confirmation_not_confirmed"] : (confirmationReadBack.issues ?? ["confirmation_not_confirmed"]), {
+      ...baseExtra,
+      K,
+      payloadHash: record.payloadHash,
+      confirmedAt: confirmationCheck.confirmedAt,
+      commitConfirmed: false,
+    });
   }
   return Object.freeze({
     ...outcomeFor("OK", [], {
@@ -1011,11 +1300,19 @@ export async function recordForwardPrediction(options = {}) {
       idempotent: created.idempotent === true,
       created: created.created === true,
       commitConfirmed: true,
+      confirmationVerified: true,
+      confirmationCreated: confirmation.created === true,
+      confirmationIdempotent: confirmation.idempotent === true,
       payloadHash: record.payloadHash,
       payload: clone(payload),
       record: clone(readBack.record),
+      confirmation: clone(confirmationReadBack.record),
+      confirmationHash: confirmationReadBack.record.payloadHash,
       recordedAt: record.recordedAt,
-      commitConfirmedAt,
+      confirmedAt: confirmationReadBack.record.confirmedAt,
+      commitConfirmedAt: confirmationReadBack.record.confirmedAt,
+      commitLatencyMs: confirmationReadBack.record.commitLatencyMs,
+      captureWindowEndAt,
       probabilities: clone(record.probabilities),
       modelHash: record.modelHash,
       targetTime,
@@ -1080,6 +1377,8 @@ export function verifyForwardLabelEvidence(evidence, options = {}) {
     const availableAt = timeValue(field(label, "availableAt", "available_at", "verifiedAccessAt", "verified_access_at"));
     const Y = typeof label.Y === "boolean" ? label.Y : null;
     const G = finite(field(label, "G", "gross", "value"));
+    const close = finite(field(label, "close", "closePrice", "close_price"));
+    const closeAt = timeValue(field(label, "closeAt", "close_at", "closeTime", "close_time", "targetCandleCloseTime", "target_candle_close_time"));
     const labelValid = label.labelValid === true || label.status === "valid";
     const grossStatus = text(field(label, "grossStatus", "gross_status")) ?? (label.status === "valid" ? "valid" : null);
     if (!K || K.length !== 3 || !experimentId || !collectionPeriod || scanTime === null || decisionTime === null || !symbol) {
@@ -1118,7 +1417,31 @@ export function verifyForwardLabelEvidence(evidence, options = {}) {
     if (grossStatus !== "valid") abstain.push("label_gross_not_valid");
     if (Y === null) abstain.push("label_y_missing");
     if (G === null) abstain.push("label_gross_missing");
-    if (prediction && labelValid && Y !== null && G !== null) {
+    // The gross label is not accepted as declared: it is re-derived from the
+    // verified 4h close and the reference price stored with the prediction.
+    if (close === null || !(close > 0)) abstain.push("label_close_missing");
+    if (closeAt === null) abstain.push("label_close_time_missing");
+    else if (endAt !== null && closeAt !== endAt) blocked.push("label_close_time_mismatch");
+    let computedG = null;
+    let computedY = null;
+    let referencePrice = null;
+    if (prediction) {
+      referencePrice = finite(prediction.referencePrice);
+      if (referencePrice === null || !(referencePrice > 0)) blocked.push("prediction_reference_price_invalid");
+      else if (close !== null && close > 0) {
+        // G = 100*(close/referencePrice-1), evaluated in the cancellation-free
+        // form so an exact tick difference stays exact.
+        computedG = ((close - referencePrice) / referencePrice) * 100;
+        computedY = computedG > 0;
+      }
+    }
+    if (computedG !== null && computedY !== null) {
+      if (Y !== null && Y !== computedY) blocked.push("label_y_mismatch");
+      if (G !== null && !(Math.abs(G - computedG) <= 1e-9 * Math.max(1, Math.abs(computedG)))) blocked.push("label_g_mismatch");
+    }
+    const effectiveY = computedY ?? Y;
+    const effectiveG = computedG ?? G;
+    if (prediction && labelValid && effectiveY !== null && effectiveG !== null) {
       const recordedAt = timeValue(prediction.recordedAt);
       const predTarget = timeValue(prediction.targetTime);
       const predEnd = timeValue(prediction.endAt);
@@ -1131,7 +1454,11 @@ export function verifyForwardLabelEvidence(evidence, options = {}) {
     }
     labelOut = {
       K, experimentId, collectionPeriod, scanTime, decisionTime, symbol,
-      horizonHours, targetTime, endAt, availableAt, Y, G, labelValid, grossStatus,
+      horizonHours, targetTime, endAt, availableAt, Y: effectiveY, G: effectiveG, labelValid, grossStatus,
+      close, closeAt, referencePrice,
+      declaredY: Y, declaredG: G,
+      computedY, computedG,
+      grossFormula: "100*(close/referencePrice-1)",
     };
   }
   const status = statusFromIssues(blocked, abstain);
@@ -1176,7 +1503,8 @@ export async function evaluateForwardLabel(options = {}) {
   if (!scopeComplete(scope)) return outcomeFor("BLOCKED", ["scope_invalid"], baseExtra);
   const store = opts.store;
   if (!store || typeof store.readPrediction !== "function" || typeof store.createEvaluation !== "function" ||
-    typeof store.readEvaluation !== "function" || typeof store.latestTimestamp !== "function") {
+    typeof store.readEvaluation !== "function" || typeof store.readConfirmation !== "function" ||
+    typeof store.latestTimestamp !== "function") {
     return outcomeFor("BLOCKED", ["store_unavailable"], baseExtra);
   }
   const evidenceLabel = isObject(opts.labelEvidence) ? opts.labelEvidence.label : null;
@@ -1209,18 +1537,60 @@ export async function evaluateForwardLabel(options = {}) {
   if (predScope.experimentId !== scope.experimentId || predScope.collectionPeriod !== scope.collectionPeriod) {
     return outcomeFor("BLOCKED", ["scope_mismatch"], { ...baseExtra, K });
   }
+  // Only a prediction whose commit was confirmed inside the 5 minute capture
+  // window, bound to its payloadHash, may ever be evaluated. A record left by a
+  // late, partial or unreadable commit is not evaluable.
+  const confirmationRead = await store.readConfirmation(text(prediction.payloadHash));
+  if (!confirmationRead.ok) {
+    return outcomeFor("BLOCKED", confirmationRead.issues ?? ["store_corrupt"], {
+      ...baseExtra,
+      K,
+      payloadHash: prediction.payloadHash,
+      confirmationMissing: true,
+    });
+  }
+  if (!confirmationRead.found || !confirmationRead.record) {
+    return outcomeFor("ABSTAIN", ["prediction_not_confirmed", "confirmation_missing"], {
+      ...baseExtra,
+      K,
+      payloadHash: prediction.payloadHash,
+      confirmationMissing: true,
+    });
+  }
+  const confirmationCheck = verifyForwardConfirmation(confirmationRead.record, prediction);
+  if (confirmationCheck.status !== "OK") {
+    return outcomeFor(confirmationCheck.status, confirmationCheck.issues, {
+      ...baseExtra,
+      K,
+      payloadHash: prediction.payloadHash,
+      confirmationHash: confirmationCheck.confirmationHash,
+      confirmationCheck,
+    });
+  }
+  if (now < confirmationCheck.confirmedAt) {
+    return outcomeFor("BLOCKED", ["confirmation_in_future"], {
+      ...baseExtra,
+      K,
+      payloadHash: prediction.payloadHash,
+      confirmedAt: confirmationCheck.confirmedAt,
+      clockAt: now,
+    });
+  }
+  const confirmationHash = confirmationCheck.confirmationHash;
   const labelCheck = verifyForwardLabelEvidence(opts.labelEvidence, { scope, now, prediction });
   if (labelCheck.status !== "OK") {
     return outcomeFor(labelCheck.status, labelCheck.issues, {
       ...baseExtra,
       K,
       payloadHash: prediction.payloadHash,
+      confirmationHash,
       labelCheck,
     });
   }
   const label = labelCheck.label;
   const evaluationSignature = hash({
     predictionPayloadHash: prediction.payloadHash,
+    confirmationHash,
     labelEvidenceHash: labelCheck.labelEvidenceHash,
     Y: label.Y,
     G: label.G,
@@ -1243,6 +1613,8 @@ export async function evaluateForwardLabel(options = {}) {
           evaluation: clone(existing.record),
           evaluationHash: existing.record.payloadHash,
           predictionPayloadHash: prediction.payloadHash,
+          confirmationHash,
+          confirmedAt: confirmationCheck.confirmedAt,
           probabilities: clone(prediction.probabilities),
           Y: label.Y,
           G: label.G,
@@ -1276,10 +1648,17 @@ export async function evaluateForwardLabel(options = {}) {
     featureHash: prediction.featureHash,
     predictionPayloadHash: prediction.payloadHash,
     predictionRecordedAt: prediction.recordedAt,
+    predictionConfirmedAt: confirmationCheck.confirmedAt,
+    confirmationHash,
+    commitLatencyMs: confirmationCheck.commitLatencyMs,
     labelEvidenceHash: labelCheck.labelEvidenceHash,
     labelRawSha256: labelCheck.rawSha256,
     labelSnapshotId: text(field(labelCheck.provenance, "labelSnapshotId", "label_snapshot_id")),
     labelAvailableAt: label.availableAt,
+    labelClose: label.close ?? null,
+    labelCloseAt: label.closeAt ?? null,
+    labelReferencePrice: label.referencePrice ?? null,
+    labelGrossFormula: label.grossFormula ?? null,
     labelSource: text(field(labelCheck.provenance, "source")),
     Y: label.Y,
     G: label.G,
@@ -1322,6 +1701,9 @@ export async function evaluateForwardLabel(options = {}) {
       evaluation: clone(readBack.record),
       evaluationHash: record.payloadHash,
       predictionPayloadHash: prediction.payloadHash,
+      confirmationHash,
+      confirmedAt: confirmationCheck.confirmedAt,
+      commitLatencyMs: confirmationCheck.commitLatencyMs,
       probabilities: clone(prediction.probabilities),
       Y: label.Y,
       G: label.G,

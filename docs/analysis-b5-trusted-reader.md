@@ -6,7 +6,9 @@
 
 - `verifyB5ExportChain({ responses, scope, manifest, featureEvents })` → sayfa/hash/manifest/audit doğrulaması
 - `createTrustedB5ExportReader(options)` → `{ read, exportReader }`
+- `verifyRecomputedB4B5Evidence({ chain, integration, scope })` → yeniden hesaplanan zincirden aday/feature/model readyAt/scope/K kanıtı
 - `ANALYSIS_B5_TRUSTED_READER_VERSION = "analysis-b5-trusted-reader-v1"`
+- `ANALYSIS_B5_CHAIN_EVIDENCE_VERSION = "analysis-b5-chain-evidence-v1"`
 
 ```js
 const reader = createTrustedB5ExportReader({
@@ -23,7 +25,7 @@ const reader = createTrustedB5ExportReader({
 const bundle = await reader.read({ scope, runAt });
 ```
 
-`bundle.status="OK"` yalnızca tüm sayfa zinciri, raw byte hash'i, manifest bağlaması, B4 audit'i ve B5.1 model kanıtları doğrulandığında döner. Hazır `evidenceValid=true` veya benzeri bir bayrak tek başına kabul edilmez.
+`bundle.status="OK"` yalnızca tüm sayfa zinciri, raw byte hash'i, manifest bağlaması, B4 audit'i, B5.1 model kanıtları ve yeniden hesaplanan zincir kanıtı doğrulandığında döner. Hazır `evidenceValid=true`, `recordingVerified=true` veya benzeri bir bayrak tek başına kabul edilmez. Bundle ayrıca `chainEvidence` özetini (`modelHash`, `modelVersion`, `modelReadyAt`, `trainingCutoffAt`, `candidateCount`, `featureCount`, `snapshotId`, `scoreDefinitionId`) ve `recordings.chainBound=true` ile zincire bağlı kabul edilen kayıtların `chainEvidenceHash` değerlerini taşır. Regresyon: `tests/analysis-b5-timefix.test.cjs`.
 
 ## Sayfa ve zaman doğrulaması
 
@@ -46,6 +48,9 @@ const bundle = await reader.read({ scope, runAt });
 ## Prospective tahmin sözleşmesi
 
 - Tahmin yalnız doğrulanmış fold test kayıtları, dondurulmuş baseline, doğrulanmış feature snapshot ve gerçek kayıt zamanı ile üretilir.
+- **Yeniden hesaplanan zincir kanıtı**: Aday, feature, model hazır olma zamanı, scope ve K kanıtı `verifyRecomputedB4B5Evidence` ile B4 audit ve B5.1 baseline çıktısından yeniden türetilir. Adaylar `merged.analysis_candidates` satırlarından (scope/K/scanTime/decisionTime/symbol), feature'lar audit'in `accepted` feature olaylarından (candidateId, `availableAt <= decisionTime`, snapshot eşleşmesi) alınır. Model kanıtı `verifyFrozenBaselineModel` ile yeniden doğrulanır: `hashPayload` hash'i, train kayıtlarının K/zaman alanları ve `modelReadyAt = max(maxEndAt, maxAvailableAt)` yeniden hesaplanır ve `labelSnapshot`/`trainingCutoff` değerleriyle karşılaştırılır. `scored.modelHash`/`modelVersion` recomputed değerlerle eşleşmelidir.
+- **Caller flag veya self-seal yeterli değil**: Kayıtlar yalnız `recordingVerified=true` ve `recordingId` taşıdığı için kabul edilmez; kaydın `K` değeri yeniden hesaplanan zincirde bir adayla eşleşmeli, `decisionTime`/`scanTime`/`symbol` zincirle aynı olmalı ve adayın doğrulanmış feature olayları `availableAt <= decisionTime` sağlamalıdır. Aksi halde `recording_candidate_unknown`, `recording_decision_mismatch`, `recording_feature_evidence_missing`, `model_not_ready` gibi nedenlerle reddedilir. Eksik kanıtta olay üretilmez, sonuç `ABSTAIN` ve `descriptiveOnly=true` olur.
+- Her tahmin olayı `modelReadyAt`, `chainModelHash`, `chainFeatureSnapshotId`, `chainEvidenceHash` ve `chainVerified=true` taşır; kararı `modelReadyAt` sonrasında olmayan olay `model_not_ready` ile reddedilir.
 - Her kayıt `recordingVerified=true`, `recordingId` ve gerçek `recordedAt` taşımalıdır. `recordedAt` karar zamanından önce, sonuçtan sonra veya `runAt` sonrasında olamaz.
 - `recordedAt >= decisionTime + 4h` olan kayıt geriye dönük backfill sayılır ve reddedilir. Tahmin sonucu görmeden, kayıt zamanıyla ledger'a yazılır.
 - Etiket olayları yalnız tahmin anahtarları için üretilir. Etiketin `availableAt` değeri hedef kapanıştan önce olamaz.

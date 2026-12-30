@@ -191,6 +191,8 @@ function makeLabelEvidence(forward, overrides = {}) {
     targetTime: TARGET,
     endAt: END_AT,
     availableAt: ACCESS,
+    close: 102,
+    closeAt: END_AT,
     Y: true,
     G: 2.0,
     status: "valid",
@@ -625,7 +627,7 @@ test("B5.5b etiket yanlış K, yanlış target, eksik provenance ve duplicate ç
   assert.equal(first.status, "OK");
   assert.equal((await store.listEvaluations()).length, 1);
 
-  const conflicting = makeLabelEvidence(forward, { label: { Y: false, G: -2.0 } });
+  const conflicting = makeLabelEvidence(forward, { label: { Y: false, G: -2.0, close: 98 } });
   const conflictResult = await forward.evaluateForwardLabel({
     scope: SCOPE, store, clock: () => ACCESS + 60_000, labelEvidence: conflicting,
   });

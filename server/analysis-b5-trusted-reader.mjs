@@ -9,12 +9,15 @@ import {
   runAnalysisB5Integration,
   buildProspectivePredictionEvents,
   buildShadowLabelEventsFromLabels,
+  PROSPECTIVE_RECORDING_MAX_DELAY_MS,
 } from "./analysis-b5-integration.mjs";
 import {
   ANALYSIS_B5_EXPORT_ROUTE_VERSION,
 } from "./analysis-b5-export-route.mjs";
+import { verifyFrozenBaselineModel } from "./analysis-b5-forward-recorder.mjs";
 
 export const ANALYSIS_B5_TRUSTED_READER_VERSION = "analysis-b5-trusted-reader-v1";
+export const ANALYSIS_B5_CHAIN_EVIDENCE_VERSION = "analysis-b5-chain-evidence-v1";
 export const TRUSTED_READER_MAX_PAGES = 10_000;
 
 const TEXT_ENCODER = new TextEncoder();
@@ -39,6 +42,14 @@ function integer(value) {
   if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+function finite(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
 }
@@ -372,30 +383,235 @@ export function verifyB5ExportChain(options = {}) {
   });
 }
 
-function validRecordings(rawRecordings, runAt, scope) {
+export function verifyRecomputedB4B5Evidence(options = {}) {
+  const opts = isObject(options) ? options : {};
+  const scope = normalizeScope(opts.scope);
+  const chain = isObject(opts.chain) ? opts.chain : {};
+  const integration = isObject(opts.integration) ? opts.integration : {};
+  const blocked = [];
+  const abstain = [];
+  if (!scopeComplete(scope)) {
+    return result({ status: "BLOCKED", scope, issues: ["scope_invalid"], extra: { descriptiveOnly: true } });
+  }
+  const audit = isObject(integration.audit) ? integration.audit : null;
+  if (!audit) abstain.push("recomputed_audit_missing");
+  else if (audit.status === "BLOCKED") blocked.push(...((audit.issues ?? []).length ? audit.issues.map(issue => `audit_${issue}`) : ["recomputed_audit_blocked"]));
+  else if (audit.status !== "OK") abstain.push(...((audit.issues ?? []).length ? audit.issues.map(issue => `audit_${issue}`) : ["recomputed_audit_not_ok"]));
+  const auditScope = normalizeScope(audit?.coverage?.scope);
+  if (!scopeComplete(auditScope)) abstain.push("audit_scope_missing");
+  else if (!sameScope(auditScope, scope)) blocked.push("audit_scope_mismatch");
+
+  // Model evidence comes from the recomputed frozen B4 baseline, never from a
+  // caller supplied "verified" flag. The payload hash and every train record is
+  // re-checked locally, and the readiness time is rebuilt from those records.
+  const baseline = isObject(integration.baseline) ? integration.baseline : null;
+  const model = isObject(baseline?.model) ? baseline.model : null;
+  const scored = isObject(baseline?.scored) ? baseline.scored : null;
+  const modelCheck = verifyFrozenBaselineModel(model);
+  if (!model) abstain.push("model_evidence_missing");
+  if (!scored) abstain.push("model_score_evidence_missing");
+  let modelHash = null;
+  let modelVersion = null;
+  let modelReadyAt = null;
+  let trainKeys = new Set();
+  if (model) {
+    if (modelCheck.status === "BLOCKED") blocked.push(...modelCheck.blockedIssues);
+    else if (modelCheck.status !== "OK") abstain.push(...modelCheck.abstainIssues);
+    if (modelCheck.status === "OK") {
+      modelHash = modelCheck.modelHash;
+      modelVersion = modelCheck.modelVersion;
+      modelReadyAt = modelCheck.modelReadyAt;
+      trainKeys = modelCheck.trainKeys instanceof Set ? modelCheck.trainKeys : new Set();
+      if (modelReadyAt === null) abstain.push("model_ready_evidence_missing");
+      const modelScope = normalizeScope(modelCheck.provenance?.scope);
+      if (!scopeComplete(modelScope)) abstain.push("model_scope_missing");
+      else if (!sameScope(modelScope, scope)) blocked.push("model_scope_mismatch");
+      if (!scored) {
+        abstain.push("model_score_evidence_missing");
+      } else {
+        if (scored.status !== "OK") abstain.push(...((scored.issues ?? []).length ? scored.issues : ["model_score_not_ok"]));
+        if (scored.frozen !== true) blocked.push("model_score_not_frozen");
+        if (text(scored.modelHash) !== modelHash) blocked.push("model_score_hash_mismatch");
+        if (text(scored.modelVersion) !== modelVersion) blocked.push("model_score_version_mismatch");
+        if (text(scored.scoreDefinitionId) !== text(modelCheck.provenance?.scoreDefinitionId)) blocked.push("model_score_definition_mismatch");
+      }
+    }
+  }
+  const trainingCutoffAt = timeValue(integration.labels?.trainingCutoff);
+  if (trainingCutoffAt === null) abstain.push("training_cutoff_missing");
+  else if (modelReadyAt !== null && modelReadyAt > trainingCutoffAt) blocked.push("model_ready_after_training_cutoff");
+
+  const candidateRows = Array.isArray(chain.merged?.analysis_candidates)
+    ? chain.merged.analysis_candidates
+    : Array.isArray(chain.merged?.analysisCandidates)
+      ? chain.merged.analysisCandidates
+      : Array.isArray(chain.merged?.candidates) ? chain.merged.candidates : [];
+  const candidateByKey = new Map();
+  const candidateById = new Map();
+  for (const row of candidateRows) {
+    if (!isObject(row)) { blocked.push("candidate_row_invalid"); continue; }
+    const experimentId = text(field(row, "experiment_id", "experimentId"));
+    const scanTime = timeValue(field(row, "scan_time", "scanTime"));
+    const symbol = text(field(row, "symbol"));
+    const decisionTime = timeValue(field(row, "decision_time", "decisionTime"));
+    if (!experimentId || scanTime === null || !symbol || decisionTime === null) {
+      blocked.push("candidate_identity_missing");
+      continue;
+    }
+    if (experimentId !== scope.experimentId) { blocked.push("candidate_scope_mismatch"); continue; }
+    const K = [experimentId, scanTime, symbol];
+    const key = stableStringify(K);
+    const entry = {
+      candidateId: text(field(row, "candidate_id", "candidateId")),
+      K,
+      experimentId,
+      collectionPeriod: text(field(row, "collection_period", "collectionPeriod")) ?? scope.collectionPeriod,
+      scanTime,
+      decisionTime,
+      symbol,
+      score: finite(field(row, "score")),
+      entryPrice: finite(field(row, "entry_price", "entryPrice")),
+    };
+    if (entry.collectionPeriod !== scope.collectionPeriod) { blocked.push("candidate_scope_mismatch"); continue; }
+    if (!candidateByKey.has(key)) candidateByKey.set(key, entry);
+    if (entry.candidateId && !candidateById.has(entry.candidateId)) candidateById.set(entry.candidateId, entry);
+  }
+  if (!candidateByKey.size) abstain.push("candidate_evidence_missing");
+
+  const featureEvents = [];
+  for (const event of Array.isArray(audit?.features?.events) ? audit.features.events : []) {
+    if (!isObject(event) || event.status !== "accepted") continue;
+    const candidateId = text(event.candidateId);
+    const eventAt = timeValue(field(event, "eventAt", "event_at"));
+    const availableAt = timeValue(field(event, "availableAt", "available_at"));
+    if (!candidateId || eventAt === null || availableAt === null) continue;
+    featureEvents.push({
+      id: text(event.id),
+      candidateId,
+      eventAt,
+      availableAt,
+      snapshotId: text(field(event, "snapshotId", "snapshot_id")),
+      verified: true,
+    });
+  }
+  const featuresByCandidate = new Map();
+  for (const event of featureEvents) {
+    if (!featuresByCandidate.has(event.candidateId)) featuresByCandidate.set(event.candidateId, []);
+    featuresByCandidate.get(event.candidateId).push(event);
+  }
+  if (!featureEvents.length) abstain.push("feature_evidence_missing");
+  const snapshotId = text(integration.labels?.featureSnapshotId);
+  if (!snapshotId) abstain.push("feature_snapshot_id_missing");
+  else {
+    for (const event of featureEvents) {
+      if (event.snapshotId && event.snapshotId !== snapshotId) blocked.push("feature_snapshot_mismatch");
+    }
+  }
+  const scoreDefinitionId = text(integration.folds?.folds?.[0]?.scoreDefinitionId ?? modelCheck.provenance?.scoreDefinitionId);
+  if (!scoreDefinitionId) abstain.push("score_definition_missing");
+
+  const status = statusFromIssues(blocked, abstain);
+  const evidenceIds = [...candidateByKey.keys()].sort(compareText);
+  return deepFreeze({
+    version: ANALYSIS_B5_CHAIN_EVIDENCE_VERSION,
+    ...baseSafety(),
+    status,
+    offline: true,
+    scope,
+    issues: sortedUnique([...blocked, ...abstain]),
+    blockedIssues: sortedUnique(blocked),
+    abstainIssues: sortedUnique(abstain),
+    verified: status === "OK",
+    descriptiveOnly: status !== "OK",
+    canTrain: false,
+    modelHash,
+    modelVersion,
+    modelReadyAt,
+    trainKeyCount: trainKeys.size,
+    trainKeys,
+    trainingCutoffAt,
+    snapshotId,
+    scoreDefinitionId,
+    candidateByKey,
+    candidateById,
+    candidateCount: candidateByKey.size,
+    candidateIds: evidenceIds,
+    featureEvents,
+    featuresByCandidate,
+    featureCount: featureEvents.length,
+  });
+}
+
+function chainBoundRecordings(rawRecordings, evidence, runAt, scope) {
   const accepted = [];
   const rejected = [];
+  const candidateByKey = evidence?.candidateByKey instanceof Map ? evidence.candidateByKey : new Map();
+  const featuresByCandidate = evidence?.featuresByCandidate instanceof Map ? evidence.featuresByCandidate : new Map();
   for (const raw of Array.isArray(rawRecordings) ? rawRecordings : []) {
     const K = Array.isArray(raw?.K) ? raw.K : null;
-    const decisionTime = timeValue(field(raw ?? {}, "decisionTime", "decision_time"));
-    const scanTime = timeValue(field(raw ?? {}, "scanTime", "scan_time"));
+    const declaredDecisionTime = timeValue(field(raw ?? {}, "decisionTime", "decision_time"));
+    const declaredScanTime = timeValue(field(raw ?? {}, "scanTime", "scan_time"));
     const recordedAt = timeValue(field(raw ?? {}, "recordedAt", "recordingAt", "recorded_at", "recording_at"));
     const outcomeAt = timeValue(field(raw ?? {}, "outcomeAvailableAt", "labelAvailableAt", "outcome_available_at", "label_available_at"));
     const reasons = [];
     if (!K || K.length < 3) reasons.push("recording_K_missing");
-    if (K?.[0] !== undefined && K[0] !== scope.experimentId) reasons.push("recording_scope_mismatch");
-    if (scanTime === null) reasons.push("recording_scan_missing");
-    else if (K?.length >= 3 && timeValue(K[1]) !== scanTime) reasons.push("recording_k_mismatch");
-    if (decisionTime === null) reasons.push("recording_decision_missing");
+    const key = K && K.length >= 3 ? stableStringify([text(K[0]), timeValue(K[1]), text(K[2])]) : null;
+    // The recording must point at a candidate that the recomputed chain really
+    // contains; a self declared verified flag alone is not evidence.
+    const candidate = key ? candidateByKey.get(key) ?? null : null;
+    if (!candidate) reasons.push("recording_candidate_unknown");
+    if (K?.[0] !== undefined && text(K[0]) !== scope.experimentId) reasons.push("recording_scope_mismatch");
+    if (declaredScanTime !== null && candidate && declaredScanTime !== candidate.scanTime) reasons.push("recording_k_mismatch");
+    if (declaredDecisionTime !== null && candidate && declaredDecisionTime !== candidate.decisionTime) reasons.push("recording_decision_mismatch");
+    const decisionTime = candidate ? candidate.decisionTime : declaredDecisionTime;
+    const scanTime = candidate ? candidate.scanTime : declaredScanTime;
+    const symbol = candidate ? candidate.symbol : text(K?.[2]);
     if (recordedAt === null) reasons.push("recording_time_missing");
     if (raw?.recordingVerified !== true) reasons.push("recording_unverified");
     if (!text(field(raw ?? {}, "recordingId", "recordingReference", "recording_id", "recording_reference"))) reasons.push("recording_reference_missing");
+    if (decisionTime !== null && recordedAt !== null) {
+      if (recordedAt < decisionTime) reasons.push("recording_before_decision");
+      if (recordedAt > decisionTime + PROSPECTIVE_RECORDING_MAX_DELAY_MS) reasons.push("recording_late_not_prospective");
+      if (recordedAt >= decisionTime + 4 * 3_600_000) reasons.push("historical_backfill_not_prospective");
+    }
     if (runAt !== null && recordedAt !== null && recordedAt > runAt) reasons.push("recording_in_future");
-    if (decisionTime !== null && recordedAt !== null && recordedAt < decisionTime) reasons.push("recording_before_decision");
-    if (decisionTime !== null && recordedAt !== null && recordedAt >= decisionTime + 4 * 3_600_000) reasons.push("historical_backfill_not_prospective");
     if (recordedAt !== null && outcomeAt !== null && recordedAt >= outcomeAt) reasons.push("outcome_already_known");
-    if (reasons.length) rejected.push({ K, decisionTime, scanTime, recordedAt, reasons: sortedUnique(reasons) });
-    else accepted.push(clone(raw));
+    let featureEvents = [];
+    if (candidate) {
+      featureEvents = featuresByCandidate.get(candidate.candidateId) ?? [];
+      if (!featureEvents.length) reasons.push("recording_feature_evidence_missing");
+      else if (!featureEvents.every(event => decisionTime === null || event.availableAt <= decisionTime)) {
+        reasons.push("recording_feature_future");
+      }
+      if (evidence.modelReadyAt !== null && decisionTime !== null && decisionTime <= evidence.modelReadyAt) {
+        reasons.push("model_not_ready");
+      }
+    }
+    if (reasons.length) {
+      rejected.push({ K, decisionTime, scanTime, recordedAt, reasons: sortedUnique(reasons) });
+      continue;
+    }
+    const featureAvailableAt = featureEvents.length ? Math.max(...featureEvents.map(event => event.availableAt)) : null;
+    accepted.push({
+      ...clone(raw),
+      decisionTime,
+      scanTime,
+      symbol,
+      candidateId: candidate.candidateId,
+      chainCandidateVerified: true,
+      chainFeatureSnapshotId: evidence.snapshotId,
+      chainFeatureAvailableAt: featureAvailableAt,
+      chainModelHash: evidence.modelHash,
+      chainModelReadyAt: evidence.modelReadyAt,
+      chainEvidenceHash: sha256(stableStringify({
+        K: candidate.K,
+        decisionTime,
+        featureAvailableAt,
+        modelHash: evidence.modelHash,
+        modelReadyAt: evidence.modelReadyAt,
+        snapshotId: evidence.snapshotId,
+      })),
+    });
   }
   return { accepted, rejected };
 }
@@ -580,13 +796,19 @@ export function createTrustedB5ExportReader(options = {}) {
 
     const evidence = buildEvidenceBundle(integration, { nullControl: suppliedNullControl });
     const modelIssues = evidenceIssues(evidence);
-    const recordingCheck = validRecordings(recordings, receiptAt, scope);
+    const chainEvidence = verifyRecomputedB4B5Evidence({ chain, integration, scope });
+    const chainBlocked = chainEvidence.blockedIssues ?? [];
+    const chainAbstain = chainEvidence.abstainIssues ?? [];
+    if (chainBlocked.length) blockedStages.push(...chainBlocked);
+    if (chainAbstain.length) stageIssues.push(...chainAbstain);
+    const recordingCheck = chainBoundRecordings(recordings, chainEvidence, receiptAt, scope);
     let events = [];
     let descriptiveOnly = true;
     let predictionCount = 0;
     let labelCount = 0;
     const buildIssues = [];
-    if (!modelIssues.length && integration.baseline?.scored?.status === "OK" && recordingCheck.accepted.length) {
+    if (!modelIssues.length && integration.baseline?.scored?.status === "OK" &&
+      chainEvidence.verified === true && recordingCheck.accepted.length) {
       const fold = Array.isArray(integration.folds?.folds) ? integration.folds.folds[0] : null;
       const policy = isObject(protocol.policyPin) ? protocol.policyPin : isObject(chain.manifest?.policy) ? chain.manifest.policy : {};
       try {
@@ -605,15 +827,36 @@ export function createTrustedB5ExportReader(options = {}) {
           scope,
           candidates: chain.merged?.analysis_candidates ?? chain.merged?.analysisCandidates ?? chain.merged?.candidates,
         });
-        const allowedKeys = new Set(predictions.events.map(event => Array.isArray(event.K) ? event.K.join("|") : String(event.K ?? "")));
+        // Every prediction is stamped with the recomputed chain evidence and a
+        // decision taken before the model was ready is rejected, not kept.
+        const builtPredictionEvents = [];
+        const modelRejected = [];
+        for (const event of predictions.events) {
+          const decisionTime = timeValue(event?.decisionTime);
+          if (chainEvidence.modelReadyAt !== null && decisionTime !== null && decisionTime <= chainEvidence.modelReadyAt) {
+            modelRejected.push({ eventId: event.eventId ?? null, K: event.K ?? null, decisionTime, reasons: ["model_not_ready"] });
+            continue;
+          }
+          builtPredictionEvents.push({
+            ...event,
+            modelReadyAt: chainEvidence.modelReadyAt,
+            chainModelHash: chainEvidence.modelHash,
+            chainFeatureSnapshotId: chainEvidence.snapshotId,
+            chainEvidenceHash: recordingCheck.accepted
+              .find(item => stableStringify(item.K) === stableStringify(event.K))?.chainEvidenceHash ?? null,
+            chainVerified: true,
+          });
+        }
+        const allowedKeys = new Set(builtPredictionEvents.map(event => Array.isArray(event.K) ? event.K.join("|") : String(event.K ?? "")));
         const labels = allowedKeys.size && integration.labels?.status === "OK"
           ? buildShadowLabelEventsFromLabels(integration.labels, { allowedKeys, now: receiptAt })
           : { events: [], rejected: [], issues: [] };
-        predictionCount = predictions.events.length;
+        predictionCount = builtPredictionEvents.length;
         labelCount = labels.events.length;
-        events = [...predictions.events, ...labels.events];
+        events = [...builtPredictionEvents, ...labels.events];
         descriptiveOnly = predictionCount === 0;
         if (predictions.rejected.length) buildIssues.push(...predictions.rejected.flatMap(item => item.reasons ?? []));
+        if (modelRejected.length) buildIssues.push(...modelRejected.flatMap(item => item.reasons ?? []));
         if (labels.rejected?.length) buildIssues.push(...labels.rejected.flatMap(item => item.reasons ?? []));
       } catch (error) {
         buildIssues.push("prospective_event_build_failed");
@@ -664,6 +907,29 @@ export function createTrustedB5ExportReader(options = {}) {
         recordings: {
           accepted: recordingCheck.accepted.length,
           rejected: recordingCheck.rejected,
+          chainBound: true,
+          acceptedEvidence: recordingCheck.accepted.map(item => ({
+            K: item.K,
+            candidateId: item.candidateId ?? null,
+            recordedAt: item.recordedAt,
+            chainEvidenceHash: item.chainEvidenceHash ?? null,
+          })),
+        },
+        chainEvidence: {
+          version: chainEvidence.version,
+          status: chainEvidence.status,
+          issues: chainEvidence.issues,
+          scope: chainEvidence.scope,
+          modelHash: chainEvidence.modelHash,
+          modelVersion: chainEvidence.modelVersion,
+          modelReadyAt: chainEvidence.modelReadyAt,
+          trainKeyCount: chainEvidence.trainKeyCount,
+          trainingCutoffAt: chainEvidence.trainingCutoffAt,
+          snapshotId: chainEvidence.snapshotId,
+          scoreDefinitionId: chainEvidence.scoreDefinitionId,
+          candidateCount: chainEvidence.candidateCount,
+          featureCount: chainEvidence.featureCount,
+          verified: chainEvidence.verified,
         },
         holdout: {
           ...(isObject(protocol.holdout)
