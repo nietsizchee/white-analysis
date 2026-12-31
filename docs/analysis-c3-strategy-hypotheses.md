@@ -105,7 +105,7 @@ Her gözlem `experimentId`, `collectionPeriod`, `scoreDefinitionId`, `scanTime`,
 - `eventTime <= asOf <= availableAt <= decisionTime <= cutoff`,
 - registry kaynağıyla eşleşen `sourceVersion` (ve varsa `source`).
 
-Kurallara uymayan gösterge kanıtı geçersizdir. Aynı gösterge için çelişkili/çift kayıt geçersiz sayılır. Gözlem `decisionTime` için doğrulanmış C2.1 rejimi olmalı ve gözlem rejimi bu rejimle aynı olmalıdır. Kapsam uyuşmazlığı, `scanTime != decisionTime`, bilinmeyen rejim, eksik rejim veya rejim çelişkisi gözlemi dışlar; eksik veri tahmin edilmez.
+Kurallara uymayan gösterge kanıtı geçersizdir. Aynı gösterge için çelişkili/çift kayıt geçersiz sayılır. Gözlem `decisionTime` için doğrulanmış C2.1 rejimi olmalı ve gözlem rejimi bu rejimle aynı olmalıdır. `scanTime` zorunludur ve `scanTime <= decisionTime` olmalıdır (örnek: 10:00 UTC tarama, 10:02 UTC karar); eksik `scanTime` `scanTimeMissing`, gelecekteki `scanTime` `scanTimeFuture` olarak sayılır ve gözlem dışlanır. Kapsam uyuşmazlığı, bilinmeyen rejim, eksik rejim veya rejim çelişkisi gözlemi dışlar; eksik veri tahmin edilmez.
 
 Bir şablon için uygun gözlemler izin verilen rejimde olan ve tüm gerekli göstergeleri geçerli olan gözlemlerdir. En az 10 uygun gözlem ve en az 2 bağımsız zaman bloğu gerekir; aksi halde o hipotez ve rapor `ABSTAIN` olur. Aynı karar anındaki farklı semboller bağımsız zaman bloğu sayılmaz.
 

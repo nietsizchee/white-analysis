@@ -944,7 +944,7 @@ function normalizeObservations(rawObservations, context) {
   const counts = {
     supplied: 0,
     valid: 0,
-    rejected: { scopeMismatch: 0, outsideDiscovery: 0, holdout: 0, afterCutoff: 0, timeInvalid: 0, scanTimeMismatch: 0, regimeUnknown: 0, regimeMissing: 0, regimeConflict: 0, indicatorInvalid: 0 },
+    rejected: { scopeMismatch: 0, outsideDiscovery: 0, holdout: 0, afterCutoff: 0, timeInvalid: 0, scanTimeMissing: 0, scanTimeFuture: 0, regimeUnknown: 0, regimeMissing: 0, regimeConflict: 0, indicatorInvalid: 0 },
   };
   const observations = [];
   const list = Array.isArray(rawObservations) ? rawObservations : [];
@@ -956,7 +956,8 @@ function normalizeObservations(rawObservations, context) {
     const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
     const scanTime = timeValue(field(raw, "scanTime", "scan_time"));
     if (decisionTime === null) { counts.rejected.timeInvalid += 1; continue; }
-    if (scanTime !== null && scanTime !== decisionTime) { counts.rejected.scanTimeMismatch += 1; continue; }
+    if (scanTime === null) { counts.rejected.scanTimeMissing += 1; continue; }
+    if (scanTime > decisionTime) { counts.rejected.scanTimeFuture += 1; continue; }
     if (decisionTime > context.cutoff) { counts.rejected.afterCutoff += 1; continue; }
     if (decisionTime >= context.boundaries.holdoutStartAt && decisionTime <= context.boundaries.holdoutEndAt) {
       counts.rejected.holdout += 1;
@@ -1012,7 +1013,7 @@ function normalizeObservations(rawObservations, context) {
       experimentId: scope.experimentId,
       collectionPeriod: scope.collectionPeriod,
       scoreDefinitionId: scope.scoreDefinitionId,
-      scanTime: scanTime ?? decisionTime,
+      scanTime,
       decisionTime,
       symbol,
       regime,
