@@ -1,9 +1,12 @@
 // C1.2b: independent predictive contribution of indicators on the C1.2a
-// matched pooled panel. Offline only. Deterministic synthetic-friendly.
-// No trading, no policy/weight/threshold change, no model promotion, no D1,
-// no network, no paid service. Holdout is locked and never read.
+// matched pooled panel. Offline only. No trading, no policy/weight/threshold
+// change, no model promotion, no D1, no network, no paid service. Holdout is
+// locked and never read. Raw rows are accepted only as explicitly synthetic
+// test data; research/production input must carry a re-verified A00/B4/C1.2a
+// chain-bound panel.
 import { createHash } from "node:crypto";
 import { weightedSpearman, resolveTarget4h } from "./analysis-c1-information.mjs";
+import { buildC1InformationPanelFromB4 } from "./analysis-c1-label-transfer.mjs";
 
 export const ANALYSIS_C1_PREDICTIVE_VERSION = "analysis-c1-predictive-v1";
 export const ANALYSIS_C1_PREDICTIVE_SCHEMA_VERSION = "analysis-c1-predictive-v1";
@@ -303,6 +306,10 @@ function makeAbstain(issues, config, protocol, extra = {}) {
     status: "ABSTAIN",
     blocked: false,
     abstain: true,
+    synthetic: extra.synthetic ?? config?.synthetic ?? false,
+    scientificEvidence: extra.scientificEvidence ?? config?.scientificEvidence ?? false,
+    evidenceStatus: extra.evidenceStatus ?? config?.evidenceStatus ?? "UNVERIFIED",
+    evidenceBinding: extra.evidenceBinding ?? config?.evidenceBinding ?? null,
     issues: sorted,
     reasons: sorted,
     protocolHash: config?.protocolHash ?? protocolHash(protocol),
@@ -812,13 +819,106 @@ function descriptiveSpearmanRows(evalRecords, indicatorIds) {
   return output;
 }
 
+function verifyPanelEvidence(input, config) {
+  const bundle = isObject(input?.evidenceChain)
+    ? input.evidenceChain
+    : isObject(input?.verifiedPanelEvidence)
+      ? input.verifiedPanelEvidence
+      : null;
+  if (!bundle) return { ok: false, issues: ["verified_chain_missing"] };
+  if (bundle.verified !== true || bundle.status !== "OK" || bundle.channelComplete !== true) {
+    return { ok: false, issues: ["verified_chain_not_ok"] };
+  }
+  if (!text(bundle.snapshotId) || !text(bundle.featureSnapshotId) || !text(bundle.scoreDefinitionId)) {
+    return { ok: false, issues: ["verified_chain_binding_missing"] };
+  }
+  const transferInput = isObject(bundle.transferInput) ? bundle.transferInput : {};
+  const rebuilt = buildC1InformationPanelFromB4({
+    ...transferInput,
+    observations: Array.isArray(bundle.observations) ? bundle.observations : [],
+    features: Array.isArray(bundle.features) ? bundle.features : undefined,
+    boundaries: isObject(bundle.boundaries) ? bundle.boundaries : input?.boundaries,
+    cutoff: bundle.cutoff ?? input?.cutoff,
+    panelOptions: isObject(bundle.panelOptions) ? bundle.panelOptions : {},
+  });
+  const transfer = isObject(rebuilt?.transfer) ? rebuilt.transfer : {};
+  if (rebuilt?.status !== "OK" || transfer.status !== "OK" || transfer.verified !== true || transfer.channelComplete !== true) {
+    return {
+      ok: false,
+      issues: unique(["verified_chain_not_ok", ...(Array.isArray(transfer.issues) ? transfer.issues : []), ...(Array.isArray(rebuilt?.reasons) ? rebuilt.reasons : [])]).sort(compareText),
+    };
+  }
+  if (text(transfer.snapshotId) !== text(bundle.snapshotId)) return { ok: false, issues: ["verified_chain_snapshot_mismatch"] };
+  if (text(transfer.featureSnapshotId) !== text(bundle.featureSnapshotId)) return { ok: false, issues: ["verified_chain_feature_snapshot_mismatch"] };
+  if (text(transfer.scoreDefinitionId) !== text(bundle.scoreDefinitionId) || text(transfer.scoreDefinitionId) !== config.scoreDefinitionId) {
+    return { ok: false, issues: ["verified_chain_score_mismatch"] };
+  }
+  if (text(rebuilt.scope?.experimentId) !== config.experimentId || text(rebuilt.scope?.collectionPeriod) !== config.collectionPeriod) {
+    return { ok: false, issues: ["verified_chain_scope_mismatch"] };
+  }
+  if (!text(bundle.panelHash) || text(rebuilt.panel?.hash) !== text(bundle.panelHash)) {
+    return { ok: false, issues: ["verified_chain_panel_hash_mismatch"] };
+  }
+  if (!text(bundle.labelEvidenceHash) || text(transfer.labelEvidenceHash) !== text(bundle.labelEvidenceHash)) {
+    return { ok: false, issues: ["verified_chain_evidence_hash_mismatch"] };
+  }
+  const inputRows = Array.isArray(input?.panel?.rows) ? input.panel.rows : null;
+  if (inputRows) {
+    if (stableStringify(inputRows) !== stableStringify(rebuilt.panel?.rows ?? [])) {
+      return { ok: false, issues: ["verified_chain_panel_rows_mismatch"] };
+    }
+    if (text(input?.panel?.hash) && text(input.panel.hash) !== text(rebuilt.panel?.hash)) {
+      return { ok: false, issues: ["verified_chain_panel_hash_mismatch"] };
+    }
+  }
+  return {
+    ok: true,
+    rows: rebuilt.panel?.rows ?? [],
+    binding: {
+      verified: true,
+      snapshotId: text(transfer.snapshotId),
+      featureSnapshotId: text(transfer.featureSnapshotId),
+      scoreDefinitionId: text(transfer.scoreDefinitionId),
+      panelHash: text(rebuilt.panel?.hash),
+      labelEvidenceHash: text(transfer.labelEvidenceHash),
+      channelComplete: true,
+    },
+  };
+}
+
 export function runPredictiveContribution(input = {}, protocol = {}) {
+  const syntheticRequested = (isObject(input) && input.synthetic === true) || (isObject(protocol) && protocol.synthetic === true);
   const parsed = parseProtocol(input, protocol);
   if (parsed.issues.length || !parsed.config) {
-    return makeAbstain(parsed.issues.length ? parsed.issues : ["protocol_missing"], null, protocol);
+    return makeAbstain(parsed.issues.length ? parsed.issues : ["protocol_missing"], null, protocol, {
+      synthetic: syntheticRequested,
+      scientificEvidence: !syntheticRequested,
+      evidenceStatus: syntheticRequested ? "SYNTHETIC_NOT_SCIENTIFIC_EVIDENCE" : "UNVERIFIED",
+    });
   }
   const config = parsed.config;
-  const rawRows = Array.isArray(input) ? input : (Array.isArray(input?.panel?.rows) ? input.panel.rows : Array.isArray(input?.rows) ? input.rows : Array.isArray(input?.panelRows) ? input.panelRows : []);
+  config.synthetic = syntheticRequested;
+  config.scientificEvidence = !syntheticRequested;
+  config.evidenceStatus = syntheticRequested ? "SYNTHETIC_NOT_SCIENTIFIC_EVIDENCE" : "VERIFIED_CHAIN_BOUND";
+  config.evidenceBinding = null;
+  let rawRows;
+  if (syntheticRequested) {
+    rawRows = Array.isArray(input) ? input : (Array.isArray(input?.panel?.rows) ? input.panel.rows : Array.isArray(input?.rows) ? input.rows : Array.isArray(input?.panelRows) ? input.panelRows : []);
+  } else {
+    const verification = verifyPanelEvidence(input, config);
+    if (!verification.ok) {
+      config.scientificEvidence = false;
+      config.evidenceStatus = "UNVERIFIED";
+      return makeAbstain(verification.issues, config, protocol, {
+        synthetic: false,
+        scientificEvidence: false,
+        evidenceStatus: "UNVERIFIED",
+        evidenceBinding: null,
+      });
+    }
+    config.evidenceBinding = verification.binding;
+    rawRows = verification.rows;
+  }
   if (!rawRows.length) return makeAbstain(["panel_rows_missing"], config, protocol);
 
   const blocked = [];
@@ -867,6 +967,9 @@ export function runPredictiveContribution(input = {}, protocol = {}) {
       else excludedNotValid += 1;
       continue;
     }
+    if (raw.featureValid !== true) { abstain.push("row_feature_valid_invalid"); continue; }
+    if (raw.paired !== true) { abstain.push("row_paired_invalid"); continue; }
+    if (raw.validOutcome !== true) { abstain.push("row_valid_outcome_invalid"); continue; }
     const decisionTime = timeValue(field(raw, "decisionTime", "decision_time"));
     const endAt = timeValue(field(raw, "endAt", "end_at"));
     const availableAt = timeValue(field(raw, "availableAt", "available_at"));
@@ -874,9 +977,12 @@ export function runPredictiveContribution(input = {}, protocol = {}) {
     if (decisionTime > config.cutoff || endAt > config.cutoff || availableAt > config.cutoff) { abstain.push("future_evidence_after_cutoff"); continue; }
     const target = targetFor(decisionTime);
     if (endAt !== target.endAt) { blocked.push("target_end_conflict"); continue; }
+    const targetTime = timeValue(field(raw, "targetTime", "target_time"));
+    if (targetTime !== null && targetTime !== target.targetTime) { blocked.push("target_time_conflict"); continue; }
     if (availableAt < endAt) { blocked.push("access_before_target_close"); continue; }
     const rowPeriod = text(field(raw, "collectionPeriod", "collection_period") ?? (isObject(raw.scope) ? field(raw.scope, "collectionPeriod", "collection_period") : undefined));
-    if (rowPeriod && rowPeriod !== config.collectionPeriod) { blocked.push("collection_period_mismatch"); continue; }
+    if (!rowPeriod) { abstain.push("row_collection_period_missing"); continue; }
+    if (rowPeriod !== config.collectionPeriod) { blocked.push("collection_period_mismatch"); continue; }
     const rowScore = text(field(raw, "scoreDefinitionId", "score_definition_id") ?? (isObject(raw.scope) ? field(raw.scope, "scoreDefinitionId", "score_definition_id") : undefined));
     if (!rowScore) { abstain.push("row_score_definition_missing"); continue; }
     if (rowScore !== config.scoreDefinitionId) { blocked.push("score_definition_mismatch"); continue; }
@@ -887,6 +993,10 @@ export function runPredictiveContribution(input = {}, protocol = {}) {
     if (y === null) { excludedNotValid += 1; continue; }
     const G = finite(field(raw, "G"));
     if (G === null) { excludedNotValid += 1; continue; }
+    const expectedY = G > 0;
+    if (y !== expectedY) { blocked.push("conflicting_g_y"); continue; }
+    if (raw.zero === true && G !== 0) { blocked.push("conflicting_g_zero"); continue; }
+    if (raw.zero === false && G === 0) { blocked.push("conflicting_g_zero"); continue; }
     const featuresRaw = isObject(raw.features) ? raw.features : {};
     const features = {};
     for (const id of config.indicators) {
@@ -999,6 +1109,10 @@ export function runPredictiveContribution(input = {}, protocol = {}) {
     status: "OK",
     blocked: false,
     abstain: false,
+    synthetic: config.synthetic === true,
+    scientificEvidence: config.scientificEvidence === true,
+    evidenceStatus: config.evidenceStatus,
+    evidenceBinding: config.evidenceBinding ?? null,
     issues: [],
     reasons: [],
     protocolHash: config.protocolHash,
@@ -1076,6 +1190,9 @@ export function runPredictiveContribution(input = {}, protocol = {}) {
       "Brier/log-loss farkı model − baseline'dır; negatif değer iyileşme yönüdür. Holm/Bonferroni tüm comparison x metrik x ağırlıklandırma ailesine uygulanır; anlamlılık model seçimi veya terfi değildir.",
       "Scan sayısı bağımsız örnek kanıtı değildir; moving-block bootstrap sabit UTC bloklarını yeniden örnekler. Yetersiz/tek sınıf/çelişkili/gelecek/eksik kanıt ABSTAIN/BLOCKED döner.",
       "Spearman betimseldir; nedensellik veya yatırım tavsiyesi değildir. canTrade=false, canChangePolicy=false, modelPromotion=false sabittir.",
+      ...(config.synthetic === true
+        ? ["Bu çıktı açıkça sentetik test verisi üzerinden üretildi; gerçek bilimsel kanıt sayılmaz ve scientificEvidence=false'dır."]
+        : ["Bu çıktı yeniden doğrulanmış A00/B4/C1.2a kanıt zincirine bağlı panel üzerinden üretildi; yalnız betimseldir."]),
     ],
   };
   const output = { ...core };

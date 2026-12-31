@@ -136,6 +136,7 @@ function protocolFor(overrides = {}) {
     bootstrapIterations: 200,
     seed: 42,
     minValidReplicas: 100,
+    synthetic: true,
     ...overrides,
   };
 }
@@ -146,6 +147,9 @@ test("C1.2b sentetik panel pozitif kontrolde rsi bağımsız katkısını göste
   const input = { rows, scope: { experimentId: EXP, collectionPeriod: PERIOD, scoreDefinitionId: SCORE_DEF }, cutoff: CUTOFF, boundaries: BOUNDARIES };
   const report = mod.runPredictiveContribution(input, protocolFor());
   assert.equal(report.status, "OK", JSON.stringify({ issues: report.issues, folds: report.folds }));
+  assert.equal(report.synthetic, true);
+  assert.equal(report.scientificEvidence, false);
+  assert.equal(report.evidenceStatus, "SYNTHETIC_NOT_SCIENTIFIC_EVIDENCE");
   assert.equal(report.canTrade, false);
   assert.equal(report.canChangePolicy, false);
   assert.equal(report.modelPromotion, false);
@@ -393,4 +397,66 @@ test("C1.2b gerçek C1.2a matched panel raporu üzerinden çalışır; holdout y
   assert.equal(JSON.stringify(report).includes("HOLD_SECRET"), false);
   const rsiAdd = report.results.scanEqual.tests.find(item => item.comparison === "add:M0:rsi" && item.metric === "brier");
   assert.ok(rsiAdd && rsiAdd.difference < 0, JSON.stringify(rsiAdd));
+});
+
+test("C1.2b ham panel satırları sentetik işaret olmadan bilimsel kanıt sayılmaz ve gerçek panel kanıt zinciri ister", async () => {
+  const mod = await loadModule();
+  const scope = { experimentId: EXP, collectionPeriod: PERIOD, scoreDefinitionId: SCORE_DEF };
+  const raw = mod.runPredictiveContribution(
+    { rows: makeRows(), scope, cutoff: CUTOFF, boundaries: BOUNDARIES },
+    protocolFor({ synthetic: false }),
+  );
+  assert.equal(raw.status, "ABSTAIN", JSON.stringify(raw.issues));
+  assert.equal(raw.scientificEvidence, false);
+  assert.ok(raw.issues.includes("verified_chain_missing"));
+
+  // A forged panel/report that only declares verified flags without the raw
+  // A00/B4/C1.2a chain is rejected.
+  const rows = makeRows();
+  const forged = {
+    status: "OK",
+    transfer: { status: "OK", verified: true, channelComplete: true, snapshotId: "a".repeat(64), featureSnapshotId: "b".repeat(64), scoreDefinitionId: SCORE_DEF },
+    panel: { rows, hash: "c".repeat(64) },
+    holdout: { locked: true, count: 0, hash: "d".repeat(64) },
+    scope,
+    cutoff: CUTOFF,
+    boundaries: BOUNDARIES,
+    evidenceChain: {
+      status: "OK", verified: true, channelComplete: true,
+      snapshotId: "a".repeat(64), featureSnapshotId: "b".repeat(64), scoreDefinitionId: SCORE_DEF,
+      panelHash: "c".repeat(64), labelEvidenceHash: "e".repeat(64),
+      transferInput: { chain: null, scope, cutoff: CUTOFF },
+      observations: [], boundaries: BOUNDARIES, cutoff: CUTOFF, panelOptions: {},
+    },
+  };
+  const forgedResult = mod.runPredictiveContribution(forged, protocolFor({ synthetic: false }));
+  assert.notEqual(forgedResult.status, "OK");
+  assert.equal(forgedResult.scientificEvidence, false);
+  assert.ok(forgedResult.issues.includes("verified_chain_not_ok") || forgedResult.issues.includes("verified_chain_missing"));
+});
+
+test("C1.2b eksik period, geçersiz featureValid/paired ve çelişkili G/Y reddedilir", async () => {
+  const mod = await loadModule();
+  const scope = { experimentId: EXP, collectionPeriod: PERIOD, scoreDefinitionId: SCORE_DEF };
+  const base = () => makeRows();
+
+  const missingPeriod = base().map((row, index) => index === 0 ? { ...row, collectionPeriod: "" } : row);
+  const missingPeriodResult = mod.runPredictiveContribution({ rows: missingPeriod, scope, cutoff: CUTOFF, boundaries: BOUNDARIES }, protocolFor());
+  assert.equal(missingPeriodResult.status, "ABSTAIN");
+  assert.ok(missingPeriodResult.issues.includes("row_collection_period_missing"));
+
+  const badFeature = base().map((row, index) => index === 0 ? { ...row, featureValid: false } : row);
+  const badFeatureResult = mod.runPredictiveContribution({ rows: badFeature, scope, cutoff: CUTOFF, boundaries: BOUNDARIES }, protocolFor());
+  assert.equal(badFeatureResult.status, "ABSTAIN");
+  assert.ok(badFeatureResult.issues.includes("row_feature_valid_invalid"));
+
+  const badPaired = base().map((row, index) => index === 0 ? { ...row, paired: false } : row);
+  const badPairedResult = mod.runPredictiveContribution({ rows: badPaired, scope, cutoff: CUTOFF, boundaries: BOUNDARIES }, protocolFor());
+  assert.equal(badPairedResult.status, "ABSTAIN");
+  assert.ok(badPairedResult.issues.includes("row_paired_invalid"));
+
+  const conflictGY = base().map((row, index) => index === 0 ? { ...row, Y: !row.Y } : row);
+  const conflictGYResult = mod.runPredictiveContribution({ rows: conflictGY, scope, cutoff: CUTOFF, boundaries: BOUNDARIES }, protocolFor());
+  assert.equal(conflictGYResult.status, "BLOCKED");
+  assert.ok(conflictGYResult.issues.includes("conflicting_g_y"));
 });

@@ -170,30 +170,57 @@ function accessRecordsFrom(input) {
 function accessTimeOf(record) {
   return timeValue(field(record, "firstVerifiedAccessAt", "first_verified_access_at", "availableAt", "available_at", "at", "timestamp", "accessAt", "access_at"));
 }
-// Flags alone are not access proof. The access record must carry a scoped
-// provenance object (source, candidateId, horizon, verified, recordedAt).
-function accessProofOf(record, { candidateId, K, collectionPeriod, endAt }) {
-  if (!isObject(record)) return false;
+// Access proof is bound to verified chain facts, not caller provenance fields
+// alone: the provenance source must be a manifest source version, the access
+// record must match a raw candidate row, and the access/recorded times must sit
+// after the verified close row and inside the verified acquisition window.
+function accessScopeOf(record, { candidateId, K, collectionPeriod, sourceVersions, verifiedSnapshotId }) {
+  if (!isObject(record)) return null;
   const provenance = isObject(record.provenance) ? record.provenance : null;
-  if (!provenance) return false;
+  if (!provenance) return null;
+  if (!Array.isArray(sourceVersions) || !sourceVersions.length) return null;
   const source = text(field(provenance, "source"));
   const provenanceCandidate = text(field(provenance, "candidateId", "candidate_id"));
   const provenanceHorizon = integer(field(provenance, "horizonHours", "horizon_hours"));
+  if (!source || !sourceVersions.includes(source)) return null;
+  if (provenanceCandidate !== candidateId || provenanceHorizon !== TRANSFER_HORIZON_HOURS) return null;
+  const provenanceSourceVersion = text(field(provenance, "sourceVersion", "source_version"));
+  if (provenanceSourceVersion && !sourceVersions.includes(provenanceSourceVersion)) return null;
+  const provenanceSnapshot = text(field(provenance, "snapshotId", "snapshot_id"));
+  if (provenanceSnapshot && verifiedSnapshotId && provenanceSnapshot !== verifiedSnapshotId) return null;
+  const recordSnapshot = text(field(record, "snapshotId", "snapshot_id"));
+  if (recordSnapshot && verifiedSnapshotId && recordSnapshot !== verifiedSnapshotId) return null;
+  for (const source of [record, provenance]) {
+    const exp = text(field(source, "experimentId", "experiment_id"));
+    const period = text(field(source, "collectionPeriod", "collection_period"));
+    const symbol = text(field(source, "symbol"));
+    if (exp && exp !== K[0]) return null;
+    if (period && collectionPeriod && period !== collectionPeriod) return null;
+    if (symbol && symbol !== K[2]) return null;
+  }
+  return { provenance, source, at: accessTimeOf(record) };
+}
+
+function accessProofOf(record, context) {
+  const { candidateId, K, collectionPeriod, endAt, cutoff, sourceVersions, acquisitionAt, verifiedSnapshotId, observedAt } = context;
+  const scope = accessScopeOf(record, { candidateId, K, collectionPeriod, sourceVersions, verifiedSnapshotId });
+  if (!scope) return false;
+  const { provenance, at } = scope;
+  if (at === null) return false;
   const provenanceVerified = provenance.verified === true || provenance.provenanceVerified === true;
-  if (!source || provenanceCandidate !== candidateId || provenanceHorizon !== TRANSFER_HORIZON_HOURS || !provenanceVerified) return false;
+  if (!provenanceVerified) return false;
   if (record.verified !== true) return false;
   if (record.provenanceVerified !== true && provenance.provenanceVerified !== true) return false;
-  const exp = text(field(record, "experimentId", "experiment_id"));
-  const period = text(field(record, "collectionPeriod", "collection_period"));
-  const symbol = text(field(record, "symbol"));
-  if (exp && exp !== K[0]) return false;
-  if (period && collectionPeriod && period !== collectionPeriod) return false;
-  if (symbol && symbol !== K[2]) return false;
-  const at = accessTimeOf(record);
-  if (at === null) return false;
+  // Verified acquisition of the raw export is required; a bare flag or hash is
+  // not an acquisition proof.
+  if (acquisitionAt === null || at > acquisitionAt) return false;
+  if (observedAt === null || at < observedAt) return false;
+  if (endAt === null || at < endAt) return false;
+  if (cutoff !== null && at > cutoff) return false;
   const recordedAt = timeValue(field(provenance, "recordedAt", "recorded_at", "at", "firstVerifiedAccessAt", "first_verified_access_at"));
-  if (recordedAt === null || recordedAt > at) return false;
-  if (endAt !== null && recordedAt < endAt) return false;
+  if (recordedAt === null || recordedAt !== at) return false;
+  if (recordedAt < endAt) return false;
+  if (cutoff !== null && recordedAt > cutoff) return false;
   return true;
 }
 
@@ -405,13 +432,37 @@ export function transferB4LabelsToC1(options = {}) {
   if (requestedScope.experimentId && auditScope.experimentId && requestedScope.experimentId !== auditScope.experimentId) blocked.push("scope_mismatch");
   if (requestedScope.collectionPeriod && auditScope.collectionPeriod && requestedScope.collectionPeriod !== auditScope.collectionPeriod) blocked.push("scope_mismatch");
 
-  // scoreDefinitionId must be bound in the verified manifest/chain evidence.
-  // Supplying scope.scoreDefinitionId alone is not proof.
+  // scoreDefinitionId must be bound to the verified manifest, the verified
+  // score origin audit and raw candidate score rows. A caller-supplied chain
+  // field, scope value, hash or flag alone is never proof.
   const manifestScore = text(field(manifest ?? {}, "scoreDefinitionId", "score_definition_id"));
-  const chainScore = text(field(suppliedChain ?? {}, "scoreDefinitionId", "score_definition_id"));
-  if (manifestScore && chainScore && manifestScore !== chainScore) blocked.push("score_definition_conflict");
-  const scoreDefinitionId = manifestScore ?? chainScore ?? null;
-  if (!scoreDefinitionId) abstain.push("score_definition_missing");
+  const scoreOrigin = audit?.scoreOrigin ?? audit?.provenance?.scoreOrigin ?? null;
+  const scoreOriginVerified = isObject(scoreOrigin) && scoreOrigin.status === "proven" && text(scoreOrigin.manifestOrigin);
+  const scoreRows = rowsOf(merged, ["analysis_candidates", "analysisCandidates", "candidates"]).filter(row => isObject(row));
+  const scoreRowsVerified = Boolean(
+    merged && rawPages.length && rawBytes && audit && audit.status === "OK" && audit.rawHashVerified === true
+    && audit.coverage?.rawPagesVerified === true && audit.coverage?.pageChainVerified === true
+    && scoreRows.length > 0 && scoreRows.every(row => finite(field(row, "score")) !== null),
+  );
+  if (scoreRows.some(row => {
+    const rowScore = finite(field(row, "score"));
+    const snapshotRaw = field(row, "journal_snapshot_json", "journalSnapshotJson", "journal_snapshot");
+    let snapshot = snapshotRaw;
+    if (typeof snapshotRaw === "string") {
+      try { snapshot = JSON.parse(snapshotRaw); } catch { snapshot = null; }
+    }
+    if (!isObject(snapshot)) return false;
+    const snapshotScore = finite(field(snapshot, "score"));
+    return snapshotScore !== null && rowScore !== null && snapshotScore !== rowScore;
+  })) blocked.push("score_row_conflict");
+  let scoreDefinitionId = null;
+  if (!manifestScore) abstain.push("score_definition_missing");
+  else if (!scoreOriginVerified || !scoreRowsVerified) abstain.push("score_definition_unverified");
+  else {
+    const rowOrigins = unique(scoreRows.map(row => text(field(row, "score_origin", "scoreOrigin", "score_source", "scoreSource"))).filter(Boolean));
+    if (rowOrigins.length && rowOrigins.some(origin => origin !== text(scoreOrigin.manifestOrigin))) blocked.push("score_definition_conflict");
+    else scoreDefinitionId = manifestScore;
+  }
   if (scoreDefinitionId && requestedScope.scoreDefinitionId && requestedScope.scoreDefinitionId !== scoreDefinitionId) {
     blocked.push("score_definition_mismatch");
   }
@@ -482,6 +533,22 @@ export function transferB4LabelsToC1(options = {}) {
   const auditOk = Boolean(audit && audit.status === "OK" && audit.rawHashVerified === true && audit.coverage?.rawPagesVerified === true && audit.coverage?.pageChainVerified === true && recomputedLabels && recomputedLabels.trainingEvidence === true && blocked.length === 0);
   const cutoff = timeValue(audit?.cutoff);
   const snapshotId = audit?.snapshotId ?? null;
+  const manifestSourceVersions = unique([
+    ...(isObject(manifest?.sourceVersions) ? Object.values(manifest.sourceVersions) : []),
+    manifest?.collector,
+    manifest?.source,
+    manifest?.risk?.provenance,
+  ].map(text).filter(Boolean));
+  const pageEvidenceList = Array.isArray(chain.pageEvidence) ? chain.pageEvidence : [];
+  const pageAcquiredTimes = pageEvidenceList.map(entry => timeValue(field(entry, "pageAcquiredAt", "page_acquired_at"))).filter(value => value !== null);
+  const acquisitionVerified = Boolean(
+    chain.status === "OK" && chain.verified === true && rawPages.length > 0
+    && pageEvidenceList.length === rawPages.length && pageAcquiredTimes.length === rawPages.length
+    && chain.pageChain?.complete === true && audit && audit.status === "OK" && audit.rawHashVerified === true
+    && audit.coverage?.rawPagesVerified === true && audit.coverage?.pageChainVerified === true,
+  );
+  const verifiedAcquisitionAt = acquisitionVerified ? Math.max(...pageAcquiredTimes) : null;
+  if (!acquisitionVerified) abstain.push("acquisition_unverified");
 
   const labels = [];
   const labelEvidence = [];
@@ -628,17 +695,32 @@ export function transferB4LabelsToC1(options = {}) {
     const accessMatches = [];
     let accessConflict = false;
     let accessAfterCutoff = false;
+    const verifiedObservedAt = followupObservedAt.length === 1 ? followupObservedAt[0] : null;
+    const accessContext = {
+      K,
+      collectionPeriod,
+      endAt: target?.endAt ?? null,
+      cutoff,
+      sourceVersions: manifestSourceVersions,
+      acquisitionAt: verifiedAcquisitionAt,
+      verifiedSnapshotId: snapshotId,
+      observedAt: verifiedObservedAt,
+    };
     for (const candidateId of candidateIds) {
       const matching = accessRows.filter(row => isObject(row)
         && text(field(row, "candidateId", "candidate_id")) === candidateId
         && integer(field(row, "horizonHours", "horizon_hours")) === TRANSFER_HORIZON_HOURS);
       if (!matching.length) continue;
       const times = [];
+      const scopedTimes = [];
       for (const row of matching) {
         const at = accessTimeOf(row);
         if (at === null) continue;
         if (cutoff !== null && at > cutoff) { accessAfterCutoff = true; continue; }
-        if (!accessProofOf(row, { candidateId, K, collectionPeriod, endAt: target?.endAt ?? null })) {
+        const scope = accessScopeOf(row, { candidateId, K, collectionPeriod, sourceVersions: manifestSourceVersions, verifiedSnapshotId: snapshotId });
+        if (!scope) continue;
+        scopedTimes.push(at);
+        if (!accessProofOf(row, { ...accessContext, candidateId })) {
           continue;
         }
         times.push(at);
@@ -646,6 +728,7 @@ export function transferB4LabelsToC1(options = {}) {
           if (text(id)) record.evidenceIds = unique([...record.evidenceIds, String(id)]);
         }
       }
+      if (unique(scopedTimes).length > 1) accessConflict = true;
       const distinctTimes = unique(times);
       if (distinctTimes.length > 1) accessConflict = true;
       if (distinctTimes.length === 1) accessMatches.push({ candidateId, at: distinctTimes[0] });
@@ -811,6 +894,36 @@ export function buildC1InformationPanelFromB4(options = {}) {
     abstain = true;
   }
   const reportBlocked = status === "BLOCKED";
+  const labelEvidenceHash = sha256(stableStringify(transfer.labelEvidence));
+  const evidenceChain = {
+    version: ANALYSIS_C1_LABEL_TRANSFER_VERSION,
+    status: transfer.status,
+    verified: transfer.verified,
+    snapshotId: transfer.snapshotId,
+    featureSnapshotId: transfer.featureSnapshotId,
+    scoreDefinitionId: transfer.scoreDefinitionId,
+    channelComplete: transfer.channelComplete === true,
+    panelHash: report.panel?.hash ?? null,
+    labelEvidenceHash,
+    transferInput: {
+      chain: opts.chain === undefined ? undefined : clone(opts.chain),
+      labels: opts.labels === undefined ? undefined : clone(opts.labels),
+      labelReport: opts.labelReport === undefined ? undefined : clone(opts.labelReport),
+      access: opts.access === undefined ? undefined : clone(opts.access),
+      labelAccess: opts.labelAccess === undefined ? undefined : clone(opts.labelAccess),
+      accessEvidence: opts.accessEvidence === undefined ? undefined : clone(opts.accessEvidence),
+      manifest: opts.manifest === undefined ? undefined : clone(opts.manifest),
+      featureEvents: opts.featureEvents === undefined ? undefined : clone(opts.featureEvents),
+      responses: opts.responses === undefined ? undefined : clone(opts.responses),
+      scope: opts.scope === undefined ? undefined : clone(opts.scope),
+      cutoff: opts.cutoff ?? null,
+    },
+    observations: Array.isArray(opts.observations) ? clone(opts.observations) : [],
+    features: Array.isArray(opts.features) ? clone(opts.features) : null,
+    boundaries: isObject(opts.boundaries) ? clone(opts.boundaries) : null,
+    cutoff: opts.cutoff ?? null,
+    panelOptions: isObject(opts.panelOptions) ? clone(opts.panelOptions) : {},
+  };
   return {
     ...report,
     status,
@@ -836,7 +949,9 @@ export function buildC1InformationPanelFromB4(options = {}) {
       featureSnapshotId: transfer.featureSnapshotId,
       scoreDefinitionId: transfer.scoreDefinitionId,
       channelComplete: transfer.channelComplete,
+      labelEvidenceHash,
     },
+    evidenceChain,
   };
 }
 

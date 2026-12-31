@@ -54,8 +54,9 @@ async function modules() {
       import(pathToFileURL(path.resolve("server/analysis-c1-information.mjs")).href),
       import(pathToFileURL(path.resolve("server/analysis-c1-registry.mjs")).href),
       import(pathToFileURL(path.resolve("server/analysis-c1-label-transfer.mjs")).href),
-    ]).then(([route, b2, audit, b1, b3, labels, trusted, info, registry, transfer]) => ({
-      route, b2, audit, b1, b3, labels, trusted, info, registry, transfer,
+      import(pathToFileURL(path.resolve("server/analysis-c1-predictive-contribution.mjs")).href),
+    ]).then(([route, b2, audit, b1, b3, labels, trusted, info, registry, transfer, predictive]) => ({
+      route, b2, audit, b1, b3, labels, trusted, info, registry, transfer, predictive,
     }));
   }
   return modulePromise;
@@ -1080,4 +1081,277 @@ test("A00-1c köprü caller bayrakları, sadece scope puan kimliği ve erken/gel
   });
   assert.equal(wrongScope.status, "BLOCKED", JSON.stringify({ issues: wrongScope.issues }));
   assert.ok(wrongScope.issues.includes("score_definition_mismatch"));
+});
+
+test("A00-1d erişim kanıtı ve puan kimliği doğrulanmış manifest/erişim/satır kanıtına bağlanır; dış provenance ve chain puan alanı geçmez", async t => {
+  const chainBundle = await buildAkelmaChain(t);
+  const { m, chain, labels, dataset } = chainBundle;
+
+  // Forged provenance source that is not a verified manifest source version fails.
+  const forgedSource = clone(dataset.access);
+  forgedSource.records = forgedSource.records.map(record => ({
+    ...record,
+    provenance: { ...record.provenance, source: "forged-source" },
+  }));
+  const forged = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: forgedSource, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.equal(forged.status, "ABSTAIN", JSON.stringify(forged.issues));
+  assert.ok(forged.issues.includes("label_access_unverified"));
+  assert.equal(forged.labelEvidence.every(item => item.accessVerified === false), true);
+
+  // provenance.recordedAt must equal the verified access time; a mismatched
+  // recorded time is not accepted even when flags are true.
+  const recordedMismatch = clone(dataset.access);
+  recordedMismatch.records = recordedMismatch.records.map(record => record.candidateId === "c-0-AAA" && record.horizonHours === 4
+    ? { ...record, provenance: { ...record.provenance, recordedAt: record.firstVerifiedAccessAt - 1000 } }
+    : record);
+  const mismatch = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: recordedMismatch, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.equal(mismatch.status, "ABSTAIN", JSON.stringify(mismatch.issues));
+  assert.ok(mismatch.issues.includes("label_access_unverified"));
+
+  // suppliedChain.scoreDefinitionId alone is not proof when the verified
+  // manifest has no scoreDefinitionId.
+  const noManifestScoreChain = clone(chain);
+  delete noManifestScoreChain.manifest.scoreDefinitionId;
+  noManifestScoreChain.scoreDefinitionId = SCORE_DEF;
+  const noManifestScore = m.transfer.transferB4LabelsToC1({
+    chain: noManifestScoreChain, labels, access: dataset.access, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.equal(noManifestScore.status, "ABSTAIN", JSON.stringify(noManifestScore.issues));
+  assert.ok(noManifestScore.issues.includes("score_definition_missing"));
+  assert.equal(noManifestScore.scoreDefinitionId, null);
+});
+
+function makeMultiScanDataset(exp, period, scanHours, symbols) {
+  const m5 = FIVE_MIN;
+  const hour = HOUR;
+  const base = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const symbolsList = symbols;
+  const rsiValues = [30, 40, 45, 55, 60, 70];
+  const scans = [];
+  const candidates = [];
+  const followups = [];
+  const featureEvents = [];
+  const access = [];
+  const observations = [];
+  const targetForHours = (decisionTime, hours) => {
+    const targetTime = decisionTime + hours * hour;
+    const close = Math.ceil(targetTime / m5) * m5;
+    return { targetTime, open: close - m5, close };
+  };
+  for (let scanIndex = 0; scanIndex < scanHours.length; scanIndex += 1) {
+    const scanTime = base + scanHours[scanIndex] * hour;
+    const decisionTime = scanTime + 2 * 60_000;
+    scans.push({
+      scan_key: `${exp}:${scanTime}`, experiment_id: exp, scan_time: scanTime,
+      quoted_at: scanTime + 1000, decision_time: decisionTime,
+      source_code_version: "akelma-c12b-fixture", collection_period: period,
+      coverage_json: JSON.stringify({ complete: true, gaps: [] }), metrics_json: null, report_json: null,
+    });
+    for (let symbolIndex = 0; symbolIndex < symbolsList.length; symbolIndex += 1) {
+      const symbol = symbolsList[symbolIndex];
+      const candidateId = `c-${scanIndex}-${symbol}`;
+      const rsi = rsiValues[symbolIndex % rsiValues.length];
+      const score = 65 + ((symbolIndex * 17 + scanIndex * 7) % 35);
+      const closePrice = rsi > 50 ? 102 : 99;
+      const regime = (symbolIndex + scanIndex) % 3;
+      const breadth = regime === 0 ? 0.6 : regime === 1 ? 0.4 : 0.5;
+      candidates.push({
+        candidate_id: candidateId, experiment_id: exp, scan_time: scanTime, symbol,
+        strategy: "champion", decision: "accepted", reject_reason: null, score, entry_price: 100,
+        fee_rate: null, slippage_rate: null, volume_24h: 5000,
+        btc_15m_change_pct: regime === 1 ? -1 : 1, eth_15m_change_pct: regime === 0 ? 1 : -1,
+        rvol_5m: 2, rvol_15m: 2, ema21_distance_pct: 1, ema21_reference_json: null,
+        vwap_distance_pct: -1, vwap_reference_json: null, market_breadth: breadth,
+        data_time: scanTime, decision_time: decisionTime, missing_data_json: "[]",
+        journal_snapshot_json: JSON.stringify({
+          at: scanTime, candle: scanTime, strategies: ["champion"], score, rsi, adx: 25,
+          macdHistogram: 0.5, atr: 2, vwap: 100, ema: [100, 100, 100, 100], trend: true,
+          patterns: ["choch"], factors: ["breakout"], breadth, volume_24h: 5000,
+        }),
+        source_code_version: "akelma-c12b-fixture", collection_period: period,
+      });
+      for (const horizon of [1, 4, 24]) {
+        const target = targetForHours(decisionTime, horizon);
+        followups.push({
+          followup_id: `${candidateId}:${horizon}h`, candidate_id: candidateId,
+          experiment_id: exp, scan_time: scanTime, decision_time: decisionTime, symbol,
+          strategy: "champion", horizon_hours: horizon,
+          target_time: target.targetTime, target_candle_open_time: target.open,
+          target_candle_close_time: target.close, entry_price: 100, status: "recorded",
+          close_price: closePrice, candle_open_time: target.open, candle_close_time: target.close,
+          observed_at: target.close, return_pct: closePrice - 100, missing_reason: null,
+          source_code_version: "akelma-c12b-fixture", collection_period: period,
+        });
+        if (horizon === 4) {
+          access.push({
+            candidateId, horizonHours: 4, firstVerifiedAccessAt: target.close + 1000,
+            verified: true, provenanceVerified: true,
+            provenance: {
+              source: "akelma-c12b-fixture", candidateId, horizonHours: 4,
+              recordedAt: target.close + 1000, verified: true, provenanceVerified: true,
+            },
+            evidenceIds: [`access:${candidateId}:4`],
+          });
+        }
+      }
+      featureEvents.push({
+        id: `feat-${candidateId}`, candidateId, name: "rsi",
+        eventAt: scanTime - 10_000, availableAt: decisionTime - 5000, decisionTime,
+        sequence: 1, sequenceVerified: true, closed: true, verified: true,
+        value: rsi, unit: "index", version: "rsi-14-v1",
+        origin: "akelma-c12b-fixture", provenanceVerified: true,
+      });
+      for (const [indicatorId, value, unit] of [["rsi", rsi, "index"], ["score", score, "point"]]) {
+        const source = "web/quant.js:Quant.analyze";
+        const sourceVersion = "quant.js:analyze-v1";
+        const snapshotId = `quant-snap-${indicatorId}-${symbol}-${scanTime}`;
+        observations.push({
+          indicatorId, value, unit, timeframe: "1h", experimentId: exp,
+          scanTime, symbol, collectionPeriod: period, scoreDefinitionId: SCORE_DEF,
+          decisionTime, decisionTimeVerified: true,
+          evidence: {
+            source, sourceVersion, snapshotId, snapshotVerified: true,
+            asOf: scanTime, asOfVerified: true, provenanceVerified: true, verified: true,
+            provenance: { source, sourceVersion, snapshotId, asOf: scanTime, verified: true, experimentId: exp, collectionPeriod: period, symbol },
+            eventTime: scanTime, verifiedAccessAt: scanTime + 1000, observedAt: scanTime + 1000,
+            readyAt: scanTime + 2000, unit, timeframe: "1h", lookback: 200,
+            barsAvailable: 200, closed: true, candleCloseTime: scanTime,
+            oldestBarOpenTime: scanTime - 200 * hour, latestBarOpenTime: scanTime - hour,
+          },
+        });
+      }
+    }
+  }
+  return { scans, candidates, followups, featureEvents, access: { records: access }, observations, counts: { scans: scans.length, candidates: candidates.length, followups: followups.length } };
+}
+
+test("A00-1e gerçek A00/B4/C1.2a zincirine bağlı panel C1.2b bilimsel kanıt sayılır ve bozuk/taklit panel reddedilir", async t => {
+  const m = await modules();
+  const exp = "exp-akelma-c12b";
+  const period = "period-akelma-c12b";
+  const base = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const hour = HOUR;
+  const cutoff = base + 200 * hour;
+  const boundaries = {
+    trainStartAt: base,
+    validationStartAt: base + 40 * hour,
+    testStartAt: base + 100 * hour,
+    holdoutStartAt: base + 120 * hour,
+    holdoutEndAt: base + 140 * hour,
+  };
+  const symbols = SYMBOLS;
+  const dataset = makeMultiScanDataset(exp, period, [2, 6, 10, 14, 41, 61, 66, 86], symbols);
+  const manifest = {
+    ...makeManifest(dataset),
+    experimentId: exp,
+    collectionPeriod: period,
+    cutoff,
+    scanWatermark: base + 86 * hour,
+    counts: { ...dataset.counts },
+    scoreDefinitionId: SCORE_DEF,
+    scoreOrigin: { id: "quant", verified: true },
+    featureEvents: clone(dataset.featureEvents),
+    sourceVersions: { ...makeManifest(dataset).sourceVersions, collector: "akelma-c12b-fixture" },
+  };
+  const raw = new DatabaseSync(":memory:");
+  t.after(() => raw.close());
+  raw.exec("PRAGMA foreign_keys = ON;");
+  raw.exec(fs.readFileSync(path.resolve("server/analysis-journal-d1-schema-draft.sql"), "utf8"));
+  for (const table of Object.keys(TABLE_COLUMNS)) {
+    const columns = TABLE_COLUMNS[table];
+    const rows = dataset[table === "analysis_scans" ? "scans" : table === "analysis_candidates" ? "candidates" : "followups"];
+    const statement = raw.prepare(`INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`);
+    for (const row of rows) statement.run(...columns.map(column => row[column] ?? null));
+  }
+  const fake = createFakeD1(raw);
+  let next = cutoff;
+  const route = m.route.createAnalysisB5ExportRoute({
+    db: fake.db,
+    ownerId: "owner-1",
+    ownerAuth: async () => ({ verified: true, owner: true, userId: "owner-1" }),
+    now: () => { const value = next; next += 1000; return value; },
+    activeScope: { active: true, experimentId: exp, collectionPeriod: period },
+    verifyActiveScope: async scope => (scope.experimentId === exp && scope.collectionPeriod === period ? { active: true, experimentId: exp, collectionPeriod: period } : false),
+    synthetic: true,
+    maxLimit: 500,
+  });
+  const request = cursor => {
+    const url = new URL("https://worker.example/analysis-export");
+    url.searchParams.set("experiment_id", exp);
+    url.searchParams.set("collection_period", period);
+    url.searchParams.set("limit", "500");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    return new Request(url, { method: "GET" });
+  };
+  const responses = [];
+  let cursor = null;
+  do {
+    const response = await route.handle(request(cursor));
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.status, "OK");
+    responses.push(body);
+    cursor = body.page.nextCursor;
+    if (responses.length > 100) throw new Error("page loop");
+  } while (cursor);
+  const pages = responses.map(response => response.page);
+  const rawBytes = { bytes: responses.map(response => response.rawBytes.bytes).join("\n"), encoding: "utf8" };
+  manifest.rawSha256 = sha256(rawBytes.bytes);
+  const firstAudit = m.audit.auditSnapshot({
+    merged: m.b2.mergeAnalysisB2ExportPages(pages), manifest, rawPages: pages,
+    featureEvents: dataset.featureEvents, rawBytes,
+  });
+  manifest.canonicalContentSha256 = firstAudit.snapshotId;
+  manifest.rawContentBinding = { verified: true, canonicalContentSha256: firstAudit.snapshotId, rawSha256: manifest.rawSha256 };
+  const chain = m.trusted.verifyB5ExportChain({ responses, scope: { experimentId: exp, collectionPeriod: period }, manifest, featureEvents: dataset.featureEvents });
+  assert.equal(chain.status, "OK", JSON.stringify(chain.issues));
+  const panelReport = m.transfer.buildC1InformationPanelFromB4({
+    chain, access: dataset.access, scope: { experimentId: exp, collectionPeriod: period, scoreDefinitionId: SCORE_DEF },
+    observations: dataset.observations, boundaries, cutoff,
+  });
+  assert.equal(panelReport.status, "OK", JSON.stringify({ reasons: panelReport.reasons, transfer: panelReport.transfer }));
+  assert.equal(panelReport.transfer.verified, true);
+  assert.equal(panelReport.holdout.locked, true);
+  const protocol = {
+    experimentId: exp, collectionPeriod: period, scoreDefinitionId: SCORE_DEF,
+    cutoff, boundaries, indicators: ["rsi"],
+    folds: [{ id: "f1", startAt: base + 40 * hour, endAt: base + 90 * hour }],
+    alpha: 0.2, effectThreshold: { brier: 0.002, logLoss: 0.002 },
+    kappa: 10, l2: 0.001, minTrainRows: 20, minEvalRows: 10, minEvalScans: 2,
+    minClassCount: 1, minFolds: 1, minTimeBlocks: 2, blockHours: 25, blockLength: 1,
+    bootstrapIterations: 200, seed: 42, minValidReplicas: 100,
+    synthetic: false,
+  };
+  const report = m.predictive.runPredictiveContribution(panelReport, protocol);
+  assert.equal(report.status, "OK", JSON.stringify({ issues: report.issues, folds: report.folds }));
+  assert.equal(report.synthetic, false);
+  assert.equal(report.scientificEvidence, true);
+  assert.equal(report.evidenceStatus, "VERIFIED_CHAIN_BOUND");
+  assert.equal(report.evidenceBinding.chainVerified, undefined);
+  assert.equal(report.evidenceBinding.snapshotId, panelReport.transfer.snapshotId);
+  assert.equal(report.evidenceBinding.scoreDefinitionId, SCORE_DEF);
+  assert.equal(report.holdout.locked, true);
+  assert.equal(report.holdout.exposeRecords, false);
+  assert.equal(report.readsHoldout, false);
+
+  // Tampered panel rows are rejected even with the original evidence bundle.
+  const tampered = clone(panelReport);
+  const targetRow = tampered.panel.rows.find(row => row.paired === true);
+  targetRow.G = targetRow.G + 1;
+  const tamperedResult = m.predictive.runPredictiveContribution(tampered, protocol);
+  assert.notEqual(tamperedResult.status, "OK");
+  assert.equal(tamperedResult.scientificEvidence, false);
+  assert.ok(tamperedResult.issues.includes("verified_chain_panel_rows_mismatch"));
+
+  // A forged report without the raw chain bundle is rejected.
+  const forged = clone(panelReport);
+  delete forged.evidenceChain;
+  const forgedResult = m.predictive.runPredictiveContribution(forged, protocol);
+  assert.equal(forgedResult.status, "ABSTAIN");
+  assert.equal(forgedResult.scientificEvidence, false);
+  assert.ok(forgedResult.issues.includes("verified_chain_missing"));
 });

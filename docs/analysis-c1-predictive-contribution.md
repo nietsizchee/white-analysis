@@ -6,7 +6,10 @@
 
 `runPredictiveContribution(input, protocol)` fonksiyonu şunları kabul eder:
 
-- `input`: C1.2a `buildInformationPanel` raporu, `{ rows }` / `{ panel: { rows } }` veya doğrudan pooled `K` satırları. Holdout rapor metadata'sı yalnız sayım/hash olarak taşınır; holdout satırlarının feature/G/Y değerleri okunmaz.
+- Üretim/araştırma modunda `input`: `buildC1InformationPanelFromB4` çıktısı ve yeniden doğrulama paketi (`evidenceChain`: ham chain/manifest/erişim/labels/gözlemler, `snapshotId`, `featureSnapshotId`, `scoreDefinitionId`, `panelHash`, `labelEvidenceHash`). Modül A00/B4/C1.2a zincirini yeniden doğrular, panel satırlarını ve hash'leri karşılaştırır; eksik/taklit/değiştirilmiş panel `verified_chain_missing`, `verified_chain_not_ok`, `verified_chain_panel_rows_mismatch` gibi nedenlerle `ABSTAIN`/`BLOCKED` olur.
+- Ham `{ rows }` / `{ panel: { rows } }` satırları yalnız `synthetic: true` açık işaretiyle kabul edilir; bu çıktı `synthetic=true`, `scientificEvidence=false`, `evidenceStatus=SYNTHETIC_NOT_SCIENTIFIC_EVIDENCE` taşır ve gerçek bilimsel kanıt sayılmaz.
+- Satır kanıtı doğrulaması: `collectionPeriod` zorunlu, `featureValid=true`, `paired=true`, `validOutcome=true`, `G`/`Y`/`zero` yönü tutarlı, `decisionTime`/`endAt`/`targetTime`/`availableAt`/`scoreDefinitionId` eşleşmeli; eksik/geçersiz kanıt `ABSTAIN`, çelişki `BLOCKED` döner.
+- Holdout rapor metadata'sı yalnız sayım/hash olarak taşınır; holdout satırlarının feature/G/Y değerleri okunmaz ve holdout kilidi aynen korunur.
 - `protocol`: sabit `experimentId`, `collectionPeriod`, `scoreDefinitionId`, `cutoff`, önceden sabit UTC `boundaries` (`validationStartAt`, `holdoutStartAt`, isteğe bağlı `trainStartAt`, `testStartAt`, `holdoutEndAt`), `indicators`, predeclared `folds` (`{id,startAt,endAt}`), `alpha`, `effectThreshold` (`brier`, `logLoss`), `kappa`, `l2`, minimum örnek/scan/sınıf/fold/zaman bloğu, `blockHours`, `blockLength`, `bootstrapIterations`, `seed` ve `minValidReplicas`.
 
 Fold'lar kronolojik, çakışmasız ve yalnız validation penceresinde (`validationStartAt` ile `testStartAt`/`holdoutStartAt` arasında) olmalıdır. `protocolHash` sabit protokol alanlarından üretilir. `scoreDefinitionId` satırlarla ve protokolle eşleşmezse `BLOCKED`, eksikse `ABSTAIN` olur.
