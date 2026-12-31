@@ -1,15 +1,21 @@
 // A00 compatibility bridge: verified B4 pooled 4h labels -> C1.2a panel.
-// Offline only. The bridge never trusts label.labelValid/modelFitEligible or a
-// caller-supplied verified flag. It re-reads the trusted-reader raw export,
-// recomputes the B4 audit, and projects label evidence from raw export rows.
-// Missing or conflicting evidence yields ABSTAIN/BLOCKED.
+// Offline only. The bridge never trusts opts.chain, opts.access, caller
+// verified/provenanceVerified flags or scope.scoreDefinitionId by themselves.
+// It rebuilds the trusted-reader chain from the raw paged export, recomputes
+// the B4 audit and B4 pooled 4h labels, and binds each label to raw candidate,
+// followup, access, target time, feature snapshot and score identity evidence.
+// Missing, conflicting or future evidence yields ABSTAIN/BLOCKED.
 import { createHash } from "node:crypto";
 import { mergeAnalysisB2ExportPages } from "./analysis-b2-export.mjs";
 import { auditSnapshot } from "./analysis-b4-audit.mjs";
+import { buildAnalysisB1Report } from "./analysis-b1-report.mjs";
+import { buildAnalysisB3Report } from "./analysis-b3-indicators.mjs";
+import { buildLabels } from "./analysis-b4-labels.mjs";
 import { verifyB5ExportChain } from "./analysis-b5-trusted-reader.mjs";
+import { ANALYSIS_B5_EXPORT_ROUTE_VERSION } from "./analysis-b5-export-route.mjs";
 import { buildInformationPanel } from "./analysis-c1-information.mjs";
 
-export const ANALYSIS_C1_LABEL_TRANSFER_VERSION = "analysis-c1-label-transfer-v1";
+export const ANALYSIS_C1_LABEL_TRANSFER_VERSION = "analysis-c1-label-transfer-v2";
 export const ANALYSIS_B4_LABELS_VERSION = "analysis-b4-labels-v1";
 export const TRANSFER_HORIZON_HOURS = 4;
 export const FIVE_MIN_MS = 300_000;
@@ -119,10 +125,8 @@ function targetFor(decisionTime) {
   return { targetTime, targetCandleOpenTime: endAt - FIVE_MIN_MS, targetCandleCloseTime: endAt, endAt };
 }
 function rowsOf(container, keys) {
-  for (const source of [container]) {
-    if (!isObject(source)) continue;
-    for (const key of keys) if (Array.isArray(source[key])) return source[key];
-  }
+  if (!isObject(container)) return [];
+  for (const key of keys) if (Array.isArray(container[key])) return container[key];
   return [];
 }
 function normalizeScopeValue(scope) {
@@ -147,72 +151,195 @@ function pooledLabelsFrom(input) {
   }
   return [];
 }
+function pooled4hFrom(input) {
+  return pooledLabelsFrom(input).filter(record => {
+    if (!isObject(record)) return false;
+    if (integer(field(record, "horizonHours", "horizon_hours")) !== TRANSFER_HORIZON_HOURS) return false;
+    const strategy = text(field(record, "strategy"));
+    return !strategy;
+  });
+}
 
 function accessRecordsFrom(input) {
   if (Array.isArray(input)) return input;
   if (!isObject(input)) return [];
   for (const key of ["records", "items", "rows"]) if (Array.isArray(input[key])) return input[key];
-  if (["records", "items", "rows"].some(key => Array.isArray(input.labelAccess?.records))) return input.labelAccess.records;
+  if (Array.isArray(input.labelAccess?.records)) return input.labelAccess.records;
   return [];
 }
-
 function accessTimeOf(record) {
   return timeValue(field(record, "firstVerifiedAccessAt", "first_verified_access_at", "availableAt", "available_at", "at", "timestamp", "accessAt", "access_at"));
 }
-function accessVerifiedOf(record) {
-  const verified = record.verified === true
-    || record.provenanceVerified === true
-    || record.evidenceVerified === true
-    || record.provenance?.verified === true
-    || record.provenance?.provenanceVerified === true;
-  const provenance = record.provenanceVerified === true
-    || record.evidenceVerified === true
-    || record.provenance?.verified === true
-    || record.provenance?.provenanceVerified === true;
-  return verified && provenance;
+// Flags alone are not access proof. The access record must carry a scoped
+// provenance object (source, candidateId, horizon, verified, recordedAt).
+function accessProofOf(record, { candidateId, K, collectionPeriod, endAt }) {
+  if (!isObject(record)) return false;
+  const provenance = isObject(record.provenance) ? record.provenance : null;
+  if (!provenance) return false;
+  const source = text(field(provenance, "source"));
+  const provenanceCandidate = text(field(provenance, "candidateId", "candidate_id"));
+  const provenanceHorizon = integer(field(provenance, "horizonHours", "horizon_hours"));
+  const provenanceVerified = provenance.verified === true || provenance.provenanceVerified === true;
+  if (!source || provenanceCandidate !== candidateId || provenanceHorizon !== TRANSFER_HORIZON_HOURS || !provenanceVerified) return false;
+  if (record.verified !== true) return false;
+  if (record.provenanceVerified !== true && provenance.provenanceVerified !== true) return false;
+  const exp = text(field(record, "experimentId", "experiment_id"));
+  const period = text(field(record, "collectionPeriod", "collection_period"));
+  const symbol = text(field(record, "symbol"));
+  if (exp && exp !== K[0]) return false;
+  if (period && collectionPeriod && period !== collectionPeriod) return false;
+  if (symbol && symbol !== K[2]) return false;
+  const at = accessTimeOf(record);
+  if (at === null) return false;
+  const recordedAt = timeValue(field(provenance, "recordedAt", "recorded_at", "at", "firstVerifiedAccessAt", "first_verified_access_at"));
+  if (recordedAt === null || recordedAt > at) return false;
+  if (endAt !== null && recordedAt < endAt) return false;
+  return true;
+}
+
+// Rebuild the trusted-reader response chain from the raw paged export carried
+// by a supplied chain. Any mismatch between raw pages and raw bytes blocks.
+function reconstructResponses(chain) {
+  const rawPages = Array.isArray(chain.rawPages) ? chain.rawPages : Array.isArray(chain.pages) ? chain.pages : [];
+  const rawBytes = isObject(chain.rawBytes) && typeof chain.rawBytes.bytes === "string" ? chain.rawBytes : null;
+  const pageEvidence = Array.isArray(chain.pageEvidence) ? chain.pageEvidence : [];
+  if (!rawPages.length) return { error: "raw_export_pages_missing", abstain: true };
+  if (!rawBytes) return { error: "raw_export_bytes_missing", abstain: true };
+  const expectedBytes = rawPages.map(page => JSON.stringify(page)).join("\n");
+  if (rawBytes.bytes !== expectedBytes) return { error: "chain_raw_bytes_mismatch" };
+  const expectedHash = sha256(expectedBytes);
+  if (text(chain.rawSha256) && text(chain.rawSha256) !== expectedHash) return { error: "chain_raw_hash_mismatch" };
+  if (pageEvidence.length !== rawPages.length) return { error: "page_evidence_missing" };
+  const byPage = new Map();
+  for (const entry of pageEvidence) {
+    if (!isObject(entry)) return { error: "page_evidence_invalid" };
+    const pageNumber = integer(field(entry, "page"));
+    if (pageNumber === null) return { error: "page_evidence_invalid" };
+    byPage.set(pageNumber, entry);
+  }
+  const responses = [];
+  for (let index = 0; index < rawPages.length; index += 1) {
+    const page = rawPages[index];
+    const evidence = byPage.get(page?.page ?? index + 1);
+    if (!evidence) return { error: "page_evidence_missing" };
+    const requestStartedAt = timeValue(field(evidence, "requestStartedAt", "request_started_at"));
+    const exportStartedAt = timeValue(field(evidence, "exportStartedAt", "export_started_at"));
+    const pageAcquiredAt = timeValue(field(evidence, "pageAcquiredAt", "page_acquired_at"));
+    if (requestStartedAt === null || exportStartedAt === null || pageAcquiredAt === null) {
+      return { error: "page_access_time_missing" };
+    }
+    const rawText = JSON.stringify(page);
+    const rawSha = sha256(rawText);
+    const canonicalSha = sha256(stableStringify(page));
+    responses.push({
+      version: ANALYSIS_B5_EXPORT_ROUTE_VERSION,
+      status: "OK",
+      readOnly: true,
+      selection: "SELECT_ONLY",
+      canTrain: false,
+      canTrade: false,
+      canChangePolicy: false,
+      prospectiveEvidence: false,
+      scope: page.scope ?? { experimentId: page.experimentId, collectionPeriod: page.collectionPeriod },
+      acquisition: {
+        requestStartedAt,
+        exportStartedAt,
+        pageAcquiredAt,
+        pageAccessSeparated: true,
+        clockMonotonic: true,
+        cutoffExtended: false,
+      },
+      page,
+      rawBytes: { bytes: rawText, encoding: "utf8" },
+      evidence: {
+        rawSha256: rawSha,
+        canonicalPageSha256: canonicalSha,
+        pageChain: {
+          page: page.page,
+          cursor: page.cursor,
+          nextCursor: page.nextCursor,
+          done: page.done,
+          startedAt: page.startedAt,
+          requestStartedAt,
+          exportStartedAt,
+          pageAcquiredAt,
+          clockMonotonic: true,
+          cutoffExtended: false,
+          scanWatermark: page.scanWatermark,
+        },
+      },
+    });
+  }
+  return { responses };
 }
 
 export function transferB4LabelsToC1(options = {}) {
   const opts = isObject(options) ? options : {};
   const blocked = [];
   const abstain = [];
-  let chain = isObject(opts.chain) ? opts.chain : null;
-  if (!chain) {
-    if (!Array.isArray(opts.responses) || !opts.responses.length) {
-      return transferResult({ status: "ABSTAIN", scope: normalizeScopeValue(opts.scope), issues: ["trusted_chain_missing"], blocked: [], abstain: ["trusted_chain_missing"] });
+  const requestedScope = normalizeScopeValue(opts.scope);
+  const suppliedChain = isObject(opts.chain) ? opts.chain : null;
+  const suppliedLabels = opts.labels ?? opts.labelReport ?? null;
+  const accessInput = opts.access ?? opts.labelAccess ?? opts.accessEvidence ?? null;
+
+  let responses = Array.isArray(opts.responses) ? opts.responses : null;
+  if (!responses || !responses.length) {
+    if (!suppliedChain) {
+      return transferResult({ status: "ABSTAIN", scope: requestedScope, issues: ["trusted_chain_missing"], blocked: [], abstain: ["trusted_chain_missing"] });
     }
-    chain = verifyB5ExportChain({
-      responses: opts.responses,
-      scope: opts.scope,
-      manifest: opts.manifest,
-      featureEvents: opts.featureEvents,
-    });
+    // A supplied chain is only a carrier of raw paged export evidence; it is
+    // rebuilt through the trusted reader, never accepted on its own flags.
+    const reconstructed = reconstructResponses(suppliedChain);
+    if (reconstructed.error) {
+      if (reconstructed.abstain) abstain.push(reconstructed.error);
+      else blocked.push(reconstructed.error);
+      if (!reconstructed.responses) {
+        return transferResult({
+          status: statusFrom(blocked, abstain),
+          scope: requestedScope,
+          issues: [...blocked, ...abstain],
+          blocked,
+          abstain,
+          snapshotId: null,
+        });
+      }
+    }
+    responses = reconstructed.responses;
   }
+  if (!responses || !responses.length) {
+    return transferResult({ status: statusFrom(blocked, abstain), scope: requestedScope, issues: [...blocked, ...abstain], blocked, abstain });
+  }
+
+  const manifestInput = isObject(opts.manifest) ? opts.manifest : suppliedChain?.manifest;
+  const featureEventsInput = opts.featureEvents ?? suppliedChain?.featureEvents;
+  const scopeForReader = {
+    experimentId: requestedScope.experimentId ?? text(field(suppliedChain?.manifest ?? {}, "experimentId", "experiment_id")),
+    collectionPeriod: requestedScope.collectionPeriod ?? text(field(suppliedChain?.manifest ?? {}, "collectionPeriod", "collection_period")),
+  };
+  const chain = verifyB5ExportChain({
+    responses,
+    scope: scopeForReader,
+    manifest: manifestInput,
+    featureEvents: featureEventsInput,
+  });
   if (!isObject(chain)) {
-    return transferResult({ status: "BLOCKED", scope: normalizeScopeValue(opts.scope), issues: ["trusted_chain_invalid"], blocked: ["trusted_chain_invalid"], abstain: [] });
+    return transferResult({ status: "BLOCKED", scope: requestedScope, issues: ["trusted_chain_invalid"], blocked: ["trusted_chain_invalid"], abstain: [] });
   }
   if (chain.status === "BLOCKED") blocked.push(...(chain.blockedIssues ?? chain.issues ?? ["trusted_chain_blocked"]));
   else if (chain.status !== "OK") abstain.push(...(chain.abstainIssues ?? chain.issues ?? ["trusted_chain_not_ok"]));
 
-  // The audit is rebuilt from the raw export bytes and pages. A supplied
-  // chain.audit or manifest snapshotId is checked against the recomputation,
-  // never used as proof by itself.
-  const rawPages = Array.isArray(chain.rawPages) ? chain.rawPages : Array.isArray(chain.pages) ? chain.pages : [];
+  const rawPages = Array.isArray(chain.rawPages) ? chain.rawPages : [];
   const manifest = isObject(chain.manifest) ? chain.manifest : null;
   const featureEvents = Array.isArray(chain.featureEvents) ? chain.featureEvents : manifest?.featureEvents;
   const rawBytes = isObject(chain.rawBytes) && typeof chain.rawBytes.bytes === "string" ? chain.rawBytes : null;
   let merged = null;
   let audit = null;
-  if (!rawPages.length) abstain.push("raw_export_pages_missing");
-  if (!rawBytes) abstain.push("raw_export_bytes_missing");
-  if (!manifest) abstain.push("manifest_missing");
-  if (!Array.isArray(featureEvents)) abstain.push("feature_events_missing");
+  let recomputedLabels = null;
   if (rawPages.length && rawBytes && manifest && Array.isArray(featureEvents)) {
     try {
       merged = mergeAnalysisB2ExportPages(rawPages);
       const recomputedRawHash = sha256(rawBytes.bytes);
-      const auditInput = { merged, manifest, rawPages, featureEvents, rawBytes };
-      audit = auditSnapshot(auditInput);
+      audit = auditSnapshot({ merged, manifest, rawPages, featureEvents, rawBytes });
       if (audit.status === "BLOCKED") blocked.push(...(audit.issues?.length ? audit.issues : ["audit_blocked"]));
       else if (audit.status !== "OK") abstain.push(...(audit.issues?.length ? audit.issues : ["audit_abstain"]));
       if (audit.rawHashVerified !== true) blocked.push("audit_raw_hash_unverified");
@@ -231,55 +358,135 @@ export function transferB4LabelsToC1(options = {}) {
         if (text(chain.audit.snapshotId) && text(chain.audit.snapshotId) !== audit.snapshotId) blocked.push("supplied_audit_snapshot_mismatch");
         if (text(chain.audit.rawHash) && text(chain.audit.rawHash) !== recomputedRawHash) blocked.push("supplied_audit_raw_hash_mismatch");
       }
+      if (isObject(suppliedChain?.audit)) {
+        if (suppliedChain.audit.status && suppliedChain.audit.status !== audit.status) blocked.push("supplied_audit_status_mismatch");
+        if (text(suppliedChain.audit.snapshotId) && text(suppliedChain.audit.snapshotId) !== audit.snapshotId) blocked.push("supplied_audit_snapshot_mismatch");
+        if (text(suppliedChain.audit.rawHash) && text(suppliedChain.audit.rawHash) !== recomputedRawHash) blocked.push("supplied_audit_raw_hash_mismatch");
+      }
       if (text(chain.rawSha256) && text(chain.rawSha256) !== recomputedRawHash) blocked.push("chain_raw_hash_mismatch");
+
+      if (audit.status === "OK" && !blocked.length) {
+        const cutoff = timeValue(audit.cutoff);
+        const targetRule = text(audit.targetRule);
+        const b1 = buildAnalysisB1Report(merged, { now: cutoff, targetRule });
+        const b3 = buildAnalysisB3Report(merged, { now: cutoff, targetRule });
+        recomputedLabels = buildLabels(audit, b1, b3, {
+          merged,
+          manifest,
+          rawPages,
+          rawBytes,
+          featureEvents,
+          access: accessInput,
+          snapshotId: audit.snapshotId,
+          targetRule,
+          cutoff,
+          now: cutoff,
+        });
+        if (recomputedLabels.status === "BLOCKED") blocked.push(...(recomputedLabels.issues?.length ? recomputedLabels.issues.map(issue => `b4_recompute_${issue}`) : ["b4_recompute_blocked"]));
+        else if (recomputedLabels.status !== "OK") abstain.push("b4_recompute_not_ok");
+        if (recomputedLabels.trainingEvidence !== true) abstain.push("b4_recompute_training_evidence_missing");
+        if (text(recomputedLabels.snapshotId) && recomputedLabels.snapshotId !== audit.snapshotId) blocked.push("b4_recompute_snapshot_mismatch");
+        if (text(recomputedLabels.version) && recomputedLabels.version !== ANALYSIS_B4_LABELS_VERSION) blocked.push("b4_recompute_version_mismatch");
+      }
     } catch (error) {
       blocked.push(text(error?.code) ? `raw_export_${text(error.code)}` : "raw_export_invalid");
     }
-  }
-
-  const labelReport = opts.labels ?? opts.labelReport ?? null;
-  const pooled = pooledLabelsFrom(labelReport);
-  const pooled4h = pooled.filter(record => {
-    if (!isObject(record)) return false;
-    if (integer(field(record, "horizonHours", "horizon_hours")) !== TRANSFER_HORIZON_HOURS) return false;
-    const strategy = text(field(record, "strategy"));
-    return !strategy;
-  });
-  if (!pooled4h.length) abstain.push("b4_pooled_4h_labels_missing");
-
-  if (isObject(labelReport)) {
-    if (labelReport.status === "BLOCKED") blocked.push("b4_labels_blocked");
-    else if (labelReport.status && labelReport.status !== "OK") abstain.push("b4_labels_not_ok");
-    const labelSnapshot = text(field(labelReport, "snapshotId", "canonicalContentSha256"));
-    if (!labelSnapshot) abstain.push("b4_labels_snapshot_missing");
-    else if (audit?.snapshotId && labelSnapshot !== audit.snapshotId) blocked.push("b4_labels_snapshot_mismatch");
-    if (labelReport.version && labelReport.version !== ANALYSIS_B4_LABELS_VERSION) blocked.push("b4_labels_version_mismatch");
+  } else {
+    if (!rawPages.length) abstain.push("raw_export_pages_missing");
+    if (!rawBytes) abstain.push("raw_export_bytes_missing");
+    if (!manifest) abstain.push("manifest_missing");
+    if (!Array.isArray(featureEvents)) abstain.push("feature_events_missing");
   }
 
   const auditScope = normalizeScopeValue(audit?.coverage?.scope);
-  const reportScope = normalizeScopeValue(labelReport?.scope);
-  const explicitScope = normalizeScopeValue(opts.scope);
-  const experimentId = explicitScope.experimentId ?? auditScope.experimentId ?? reportScope.experimentId;
-  const collectionPeriod = explicitScope.collectionPeriod ?? auditScope.collectionPeriod ?? reportScope.collectionPeriod;
-  const scoreDefinitionId = explicitScope.scoreDefinitionId ?? reportScope.scoreDefinitionId ?? null;
+  const experimentId = requestedScope.experimentId ?? auditScope.experimentId;
+  const collectionPeriod = requestedScope.collectionPeriod ?? auditScope.collectionPeriod;
   if (!experimentId || !collectionPeriod) abstain.push("scope_missing");
-  if (auditScope.experimentId && experimentId && auditScope.experimentId !== experimentId) blocked.push("scope_mismatch");
-  if (auditScope.collectionPeriod && collectionPeriod && auditScope.collectionPeriod !== collectionPeriod) blocked.push("scope_mismatch");
-  if (reportScope.experimentId && experimentId && reportScope.experimentId !== experimentId) blocked.push("scope_mismatch");
-  if (reportScope.collectionPeriod && collectionPeriod && reportScope.collectionPeriod !== collectionPeriod) blocked.push("scope_mismatch");
+  if (requestedScope.experimentId && auditScope.experimentId && requestedScope.experimentId !== auditScope.experimentId) blocked.push("scope_mismatch");
+  if (requestedScope.collectionPeriod && auditScope.collectionPeriod && requestedScope.collectionPeriod !== auditScope.collectionPeriod) blocked.push("scope_mismatch");
+
+  // scoreDefinitionId must be bound in the verified manifest/chain evidence.
+  // Supplying scope.scoreDefinitionId alone is not proof.
+  const manifestScore = text(field(manifest ?? {}, "scoreDefinitionId", "score_definition_id"));
+  const chainScore = text(field(suppliedChain ?? {}, "scoreDefinitionId", "score_definition_id"));
+  if (manifestScore && chainScore && manifestScore !== chainScore) blocked.push("score_definition_conflict");
+  const scoreDefinitionId = manifestScore ?? chainScore ?? null;
   if (!scoreDefinitionId) abstain.push("score_definition_missing");
+  if (scoreDefinitionId && requestedScope.scoreDefinitionId && requestedScope.scoreDefinitionId !== scoreDefinitionId) {
+    blocked.push("score_definition_mismatch");
+  }
+  const featureSnapshotId = text(recomputedLabels?.featureSnapshotId);
+  if (!featureSnapshotId) abstain.push("feature_snapshot_missing");
+
+  if (isObject(suppliedLabels)) {
+    if (suppliedLabels.status === "BLOCKED") blocked.push("b4_labels_blocked");
+    else if (suppliedLabels.status && suppliedLabels.status !== "OK") abstain.push("b4_labels_not_ok");
+    const labelSnapshot = text(field(suppliedLabels, "snapshotId", "canonicalContentSha256"));
+    if (!labelSnapshot) abstain.push("b4_labels_snapshot_missing");
+    else if (audit?.snapshotId && labelSnapshot !== audit.snapshotId) blocked.push("b4_labels_snapshot_mismatch");
+    if (suppliedLabels.version && suppliedLabels.version !== ANALYSIS_B4_LABELS_VERSION) blocked.push("b4_labels_version_mismatch");
+    const suppliedScope = normalizeScopeValue(suppliedLabels.scope);
+    if (suppliedScope.experimentId && experimentId && suppliedScope.experimentId !== experimentId) blocked.push("b4_labels_scope_mismatch");
+    if (suppliedScope.collectionPeriod && collectionPeriod && suppliedScope.collectionPeriod !== collectionPeriod) blocked.push("b4_labels_scope_mismatch");
+  }
+
+  const recomputedPooled4h = pooled4hFrom(recomputedLabels);
+  if (!recomputedPooled4h.length) abstain.push("b4_pooled_4h_labels_missing");
+
+  // If a caller supplies B4 labels, they must match the recomputed labels on
+  // the bound fields. Extra caller flags cannot replace recomputed evidence.
+  if (suppliedLabels !== null && suppliedLabels !== undefined && recomputedPooled4h.length) {
+    const suppliedPooled = pooled4hFrom(suppliedLabels);
+    const suppliedByK = new Map();
+    for (const record of suppliedPooled) {
+      const K = kOf(record);
+      if (!K) continue;
+      suppliedByK.set(kKey(K), record);
+    }
+    const recomputedKeys = new Set();
+    for (const record of recomputedPooled4h) {
+      const K = kOf(record);
+      if (!K) continue;
+      const key = kKey(K);
+      recomputedKeys.add(key);
+      const supplied = suppliedByK.get(key);
+      if (!supplied) {
+        blocked.push("label_recompute_conflict");
+        continue;
+      }
+      const recomputedG = finite(field(record, "G", "value")) ?? (isObject(record.gross) ? finite(record.gross.G) : null);
+      const suppliedG = finite(field(supplied, "G", "value")) ?? (isObject(supplied.gross) ? finite(supplied.gross.G) : null);
+      if (recomputedG !== null && suppliedG !== null && !approximate(recomputedG, suppliedG)) {
+        blocked.push("label_gross_formula_mismatch");
+        continue;
+      }
+      const checks = [
+        [timeValue(field(record, "decisionTime", "decision_time")), timeValue(field(supplied, "decisionTime", "decision_time"))],
+        [timeValue(field(record, "targetTime", "target_time")), timeValue(field(supplied, "targetTime", "target_time"))],
+        [timeValue(field(record, "targetCandleCloseTime", "target_candle_close_time", "endAt", "end_at")), timeValue(field(supplied, "targetCandleCloseTime", "target_candle_close_time", "endAt", "end_at"))],
+        [timeValue(field(record, "targetCandleOpenTime", "target_candle_open_time")), timeValue(field(supplied, "targetCandleOpenTime", "target_candle_open_time"))],
+      ];
+      if (checks.some(([left, right]) => left !== null && right !== null && left !== right)) {
+        blocked.push("label_recompute_conflict");
+      }
+    }
+    for (const key of suppliedByK.keys()) if (!recomputedKeys.has(key)) blocked.push("label_recompute_conflict");
+  } else if (suppliedLabels !== null && suppliedLabels !== undefined && !Array.isArray(suppliedLabels)) {
+    // Labels report with empty pooled rows while recomputation produced none is
+    // handled above; a report with rows when recomputation failed is conflict.
+  }
 
   const candidateRows = rowsOf(merged, ["analysis_candidates", "analysisCandidates", "candidates"]);
   const followupRows = rowsOf(merged, ["analysis_followups", "analysisFollowups", "followups"]);
-  const accessRows = accessRecordsFrom(opts.access ?? opts.labelAccess ?? opts.accessEvidence);
-  const auditOk = Boolean(audit && audit.status === "OK" && audit.rawHashVerified === true && audit.coverage?.rawPagesVerified === true && audit.coverage?.pageChainVerified === true && blocked.length === 0);
-  const cutoff = timeValue(opts.cutoff) ?? timeValue(audit?.cutoff) ?? timeValue(audit?.now);
+  const accessRows = accessRecordsFrom(accessInput);
+  const auditOk = Boolean(audit && audit.status === "OK" && audit.rawHashVerified === true && audit.coverage?.rawPagesVerified === true && audit.coverage?.pageChainVerified === true && recomputedLabels && recomputedLabels.trainingEvidence === true && blocked.length === 0);
+  const cutoff = timeValue(audit?.cutoff);
   const snapshotId = audit?.snapshotId ?? null;
 
   const labels = [];
   const labelEvidence = [];
   const byK = new Map();
-  for (const rawLabel of pooled4h) {
+  for (const rawLabel of recomputedPooled4h) {
     const K = kOf(rawLabel);
     if (!K) {
       blocked.push("label_identity_missing");
@@ -298,6 +505,7 @@ export function transferB4LabelsToC1(options = {}) {
       decisionTime: null,
       availableAt: null,
       snapshotId,
+      featureSnapshotId,
       scoreDefinitionId,
       collectionPeriod,
       source: text(field(rawLabel, "source")) ?? "b4.labels",
@@ -333,6 +541,9 @@ export function transferB4LabelsToC1(options = {}) {
     for (const row of candidates) {
       const period = text(field(row, "collection_period", "collectionPeriod"));
       if (period && collectionPeriod && period !== collectionPeriod) conflictReasons.push("raw_collection_period_mismatch");
+      const dataTime = timeValue(field(row, "data_time", "dataTime"));
+      const rowDecision = timeValue(field(row, "decision_time", "decisionTime"));
+      if (dataTime !== null && rowDecision !== null && dataTime > rowDecision) conflictReasons.push("raw_feature_future");
     }
     const candidateDecisionTime = candidateDecisionTimes.length === 1 ? candidateDecisionTimes[0] : null;
     const decisionTime = candidateDecisionTime ?? labelDecision;
@@ -354,10 +565,12 @@ export function transferB4LabelsToC1(options = {}) {
       const scan = timeValue(field(row, "scan_time", "scanTime"));
       const symbol = text(field(row, "symbol"));
       const period = text(field(row, "collection_period", "collectionPeriod"));
+      const rowDecision = timeValue(field(row, "decision_time", "decisionTime"));
       if (exp && exp !== K[0]) conflictReasons.push("raw_followup_scope_conflict");
       if (scan !== null && scan !== K[1]) conflictReasons.push("raw_followup_scope_conflict");
       if (symbol && symbol !== K[2]) conflictReasons.push("raw_followup_scope_conflict");
       if (period && collectionPeriod && period !== collectionPeriod) conflictReasons.push("raw_followup_scope_conflict");
+      if (rowDecision !== null && candidateDecisionTime !== null && rowDecision !== candidateDecisionTime) conflictReasons.push("raw_followup_decision_conflict");
     }
     const followupEntryPrices = unique(followups.map(row => positive(field(row, "entry_price", "entryPrice"))).filter(value => value !== null));
     const followupCloses = unique(followups.map(row => positive(field(row, "close_price", "closePrice"))).filter(value => value !== null));
@@ -410,10 +623,11 @@ export function transferB4LabelsToC1(options = {}) {
       conflictReasons.push("label_zero_conflict");
     }
 
-    // Access evidence is verified against the raw candidate ids and the B4
-    // availableAt time; a label flag is never accepted as access proof.
+    // Access evidence is verified against raw candidate ids, the real close
+    // boundary and a scoped provenance object. Caller flags alone are rejected.
     const accessMatches = [];
     let accessConflict = false;
+    let accessAfterCutoff = false;
     for (const candidateId of candidateIds) {
       const matching = accessRows.filter(row => isObject(row)
         && text(field(row, "candidateId", "candidate_id")) === candidateId
@@ -421,15 +635,12 @@ export function transferB4LabelsToC1(options = {}) {
       if (!matching.length) continue;
       const times = [];
       for (const row of matching) {
-        const exp = text(field(row, "experimentId", "experiment_id"));
-        const period = text(field(row, "collectionPeriod", "collection_period"));
-        const symbol = text(field(row, "symbol"));
-        if (exp && exp !== K[0]) { accessConflict = true; continue; }
-        if (period && collectionPeriod && period !== collectionPeriod) { accessConflict = true; continue; }
-        if (symbol && symbol !== K[2]) { accessConflict = true; continue; }
         const at = accessTimeOf(row);
-        if (at === null || !accessVerifiedOf(row)) continue;
-        if (cutoff !== null && at > cutoff) { accessConflict = true; continue; }
+        if (at === null) continue;
+        if (cutoff !== null && at > cutoff) { accessAfterCutoff = true; continue; }
+        if (!accessProofOf(row, { candidateId, K, collectionPeriod, endAt: target?.endAt ?? null })) {
+          continue;
+        }
         times.push(at);
         for (const id of Array.isArray(row.evidenceIds) ? row.evidenceIds : []) {
           if (text(id)) record.evidenceIds = unique([...record.evidenceIds, String(id)]);
@@ -439,6 +650,7 @@ export function transferB4LabelsToC1(options = {}) {
       if (distinctTimes.length > 1) accessConflict = true;
       if (distinctTimes.length === 1) accessMatches.push({ candidateId, at: distinctTimes[0] });
     }
+    if (accessAfterCutoff) conflictReasons.push("access_after_cutoff");
     if (accessConflict) conflictReasons.push("access_evidence_conflict");
     const allAccessFound = candidateIds.length > 0 && accessMatches.length === candidateIds.length;
     const maxAccessAt = accessMatches.length ? Math.max(...accessMatches.map(item => item.at)) : null;
@@ -461,6 +673,7 @@ export function transferB4LabelsToC1(options = {}) {
       K,
       horizonHours: TRANSFER_HORIZON_HOURS,
       snapshotId,
+      featureSnapshotId,
       scoreDefinitionId,
       collectionPeriod,
       source: record.source,
@@ -474,7 +687,7 @@ export function transferB4LabelsToC1(options = {}) {
       decisionTimeVerified: Boolean(chainOk && decisionMatches && candidateDecisionTime !== null),
       closeVerified: Boolean(chainOk && decisionMatches && targetMatches && closeRecorded && referencePrice !== null && verifiedClose !== null),
       accessVerified: Boolean(chainOk && allAccessFound && accessTimeValid),
-      provenanceVerified: Boolean(chainOk && decisionMatches && targetMatches && referencePrice !== null && verifiedClose !== null && candidateIds.length > 0),
+      provenanceVerified: Boolean(chainOk && decisionMatches && targetMatches && referencePrice !== null && verifiedClose !== null && candidateIds.length > 0 && featureSnapshotId && scoreDefinitionId),
     };
     if (localReasons.length && !conflictReasons.length) abstain.push(...localReasons.map(reason => `label_${reason}`));
     record.decisionTime = decisionTime;
@@ -486,6 +699,7 @@ export function transferB4LabelsToC1(options = {}) {
     record.accessVerified = evidenceRecord.accessVerified;
     record.provenanceVerified = evidenceRecord.provenanceVerified;
     record.snapshotId = snapshotId;
+    record.featureSnapshotId = featureSnapshotId;
     record.scoreDefinitionId = scoreDefinitionId;
     record.collectionPeriod = collectionPeriod;
     evidence.push(evidenceRecord);
@@ -509,6 +723,8 @@ export function transferB4LabelsToC1(options = {}) {
         source: record.source,
         sourceVersion: ANALYSIS_B4_LABELS_VERSION,
         snapshotId: record.snapshotId,
+        featureSnapshotId: record.featureSnapshotId,
+        scoreDefinitionId: record.scoreDefinitionId,
         collectionPeriod: record.collectionPeriod,
       };
     }
@@ -523,6 +739,7 @@ export function transferB4LabelsToC1(options = {}) {
     blocked: [...blocked],
     abstain: [...abstain],
     snapshotId,
+    featureSnapshotId,
     scoreDefinitionId,
     audit: audit ? clone(audit) : null,
     labels: publicLabels,
@@ -546,6 +763,7 @@ function transferResult(input) {
     blockedIssues,
     abstainIssues,
     snapshotId: input.snapshotId ?? null,
+    featureSnapshotId: input.featureSnapshotId ?? null,
     scoreDefinitionId: input.scoreDefinitionId ?? null,
     audit: input.audit ?? null,
     labels: input.labels ?? [],
@@ -615,6 +833,7 @@ export function buildC1InformationPanelFromB4(options = {}) {
       blockedIssues: transfer.blockedIssues,
       abstainIssues: transfer.abstainIssues,
       snapshotId: transfer.snapshotId,
+      featureSnapshotId: transfer.featureSnapshotId,
       scoreDefinitionId: transfer.scoreDefinitionId,
       channelComplete: transfer.channelComplete,
     },

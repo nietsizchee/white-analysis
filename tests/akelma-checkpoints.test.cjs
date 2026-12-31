@@ -165,6 +165,14 @@ function makeAkelmaDataset() {
         firstVerifiedAccessAt: target.close + 1000,
         verified: true,
         provenanceVerified: true,
+        provenance: {
+          source: "akelma-a00-fixture",
+          candidateId,
+          horizonHours: horizon,
+          recordedAt: target.close + 1000,
+          verified: true,
+          provenanceVerified: true,
+        },
         evidenceIds: [`access:${candidateId}:${horizon}`],
       });
     }
@@ -222,6 +230,7 @@ function makeManifest(dataset) {
     targetRule: "core_at_or_after",
     counts: { ...dataset.counts },
     parentId: null,
+    scoreDefinitionId: SCORE_DEF,
     scoreOrigin: { id: "quant", verified: true },
     featureEvidenceVerified: true,
     featureSequenceVerified: true,
@@ -1006,4 +1015,69 @@ test("A00-1b eksik/çelişkili kanıt ve kurcalanmış ham export/audit ABSTAIN/
   const accessConflict = m.transfer.transferB4LabelsToC1({ ...baseOptions(), access: conflictingAccess });
   assert.equal(accessConflict.status, "BLOCKED", JSON.stringify({ issues: accessConflict.issues }));
   assert.ok(accessConflict.issues.includes("label_access_evidence_conflict"));
+});
+
+test("A00-1c köprü caller bayrakları, sadece scope puan kimliği ve erken/gelecek erişimle kanıt uydurmaz", async t => {
+  const chainBundle = await buildAkelmaChain(t);
+  const { m, chain, labels, dataset } = chainBundle;
+
+  // Flags-only access records without scoped provenance are rejected.
+  const flagsOnlyAccess = clone(dataset.access);
+  flagsOnlyAccess.records = flagsOnlyAccess.records.map(record => {
+    const copy = { ...record, verified: true, provenanceVerified: true };
+    delete copy.provenance;
+    return copy;
+  });
+  const noProvenance = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: flagsOnlyAccess, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.equal(noProvenance.status, "ABSTAIN", JSON.stringify({ issues: noProvenance.issues }));
+  assert.ok(noProvenance.issues.includes("label_access_unverified"));
+  assert.equal(noProvenance.labelEvidence.every(item => item.accessVerified === false), true);
+
+  // Access before the real 14:05 close is not valid.
+  const beforeClose = clone(dataset.access);
+  beforeClose.records = beforeClose.records.map(record => record.candidateId === "c-0-AAA" && record.horizonHours === 4
+    ? {
+      ...record,
+      firstVerifiedAccessAt: TARGET_CLOSE - 1000,
+      provenance: { ...record.provenance, recordedAt: TARGET_CLOSE - 1000 },
+    }
+    : record);
+  const early = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: beforeClose, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.notEqual(early.status, "OK", JSON.stringify({ issues: early.issues }));
+  assert.ok(early.issues.some(issue => issue.includes("access") || issue.includes("available")));
+
+  // Access after the frozen cutoff / in the future is blocked.
+  const futureAccess = clone(dataset.access);
+  futureAccess.records = futureAccess.records.map(record => record.candidateId === "c-0-AAA" && record.horizonHours === 4
+    ? {
+      ...record,
+      firstVerifiedAccessAt: CUTOFF + 60_000,
+      provenance: { ...record.provenance, recordedAt: CUTOFF + 60_000 },
+    }
+    : record);
+  const future = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: futureAccess, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.notEqual(future.status, "OK", JSON.stringify({ issues: future.issues }));
+  assert.ok(future.issues.some(issue => issue.includes("access_after_cutoff") || issue.includes("available")));
+
+  // scope.scoreDefinitionId alone is not proof: no manifest binding => not OK.
+  const noScoreChain = clone(chain);
+  delete noScoreChain.manifest.scoreDefinitionId;
+  const noScore = m.transfer.transferB4LabelsToC1({
+    chain: noScoreChain, labels, access: dataset.access, scope: SCOPE, cutoff: CUTOFF,
+  });
+  assert.notEqual(noScore.status, "OK", JSON.stringify({ issues: noScore.issues }));
+  assert.ok(noScore.status === "BLOCKED" || noScore.issues.includes("score_definition_missing"));
+
+  // A forged label snapshot/score binding or mismatching supplied score id conflicts.
+  const wrongScope = m.transfer.transferB4LabelsToC1({
+    chain, labels, access: dataset.access, scope: { ...SCOPE, scoreDefinitionId: "other-score" }, cutoff: CUTOFF,
+  });
+  assert.equal(wrongScope.status, "BLOCKED", JSON.stringify({ issues: wrongScope.issues }));
+  assert.ok(wrongScope.issues.includes("score_definition_mismatch"));
 });
