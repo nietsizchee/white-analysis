@@ -325,8 +325,7 @@ test("B5.4 kesinti/restart, duplicate runId ve lease aynı checkpoint zincirini 
 
   const restartStore = chain.m.loop.createShadowCheckpointStore({ backend, clock: () => chain.runAt });
   const duplicate = await runLoop(chain, reader, restartStore, "e2e-restart-1");
-  assert.equal(duplicate.idempotent, true);
-  assert.equal(duplicate.committed, false);
+  assert.deepEqual(duplicate, first);
   assert.equal(duplicate.checkpointHash, first.checkpointHash);
   assert.equal(duplicate.report.counts.predictions, first.report.counts.predictions);
 

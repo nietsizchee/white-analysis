@@ -121,6 +121,7 @@ function makeRecord(scope, revision, extra = {}) {
     version: ANALYSIS_B5_SHADOW_STORE_VERSION,
     scope: { experimentId: scope.experimentId, collectionPeriod: scope.collectionPeriod },
     revision,
+    fence: 0,
     checkpoint: null,
     checkpointHash: null,
     lastRun: null,
@@ -143,6 +144,9 @@ function validateRecord(record, expectedScope) {
     issues.push("store_scope_mismatch");
   }
   if (!Number.isSafeInteger(record.revision) || record.revision < 1) issues.push("store_revision_invalid");
+  const legacyLeaseRecord = !Object.hasOwn(record, "fence");
+  if (!legacyLeaseRecord && (!Number.isSafeInteger(record.fence) || record.fence < 0)) issues.push("store_fence_invalid");
+  if (!Object.hasOwn(record, "checkpointHash")) issues.push("store_checkpoint_hash_missing");
   if (typeof record.recordHash !== "string" || recordHash(record) !== record.recordHash) issues.push("store_hash_mismatch");
   if (record.checkpoint !== null && record.checkpoint !== undefined) {
     const restored = restoreShadowCheckpoint(record.checkpoint);
@@ -153,8 +157,18 @@ function validateRecord(record, expectedScope) {
   }
   if (record.lease !== null && record.lease !== undefined) {
     const lease = record.lease;
-    if (!isObject(lease) || !text(lease.owner) || !text(lease.runId) ||
-      !Number.isSafeInteger(lease.acquiredAt) || !Number.isSafeInteger(lease.expiresAt)) {
+    const legacy = legacyLeaseRecord && isObject(lease) &&
+      !Object.hasOwn(lease, "processId") && !Object.hasOwn(lease, "fence") &&
+      !Object.hasOwn(lease, "checkpointHash");
+    const validLegacy = legacy && text(lease.owner) && text(lease.runId) &&
+      Number.isSafeInteger(lease.acquiredAt) && Number.isSafeInteger(lease.expiresAt) &&
+      lease.expiresAt > lease.acquiredAt;
+    const validCurrent = isObject(lease) && text(lease.owner) && text(lease.processId) && text(lease.runId) &&
+      Number.isSafeInteger(lease.fence) && lease.fence >= 1 && lease.fence === record.fence &&
+      Number.isSafeInteger(lease.acquiredAt) && Number.isSafeInteger(lease.expiresAt) &&
+      lease.expiresAt > lease.acquiredAt &&
+      (lease.checkpointHash ?? null) === (record.checkpointHash ?? null);
+    if (!validLegacy && !validCurrent) {
       issues.push("store_lease_invalid");
     }
   }
@@ -197,6 +211,11 @@ export function createShadowCheckpointStore(options = {}) {
   const leaseTtlMs = integer(field(opts, "leaseTtlMs", "lease_ttl_ms")) ?? DEFAULT_SHADOW_LEASE_MS;
   if (!Number.isSafeInteger(leaseTtlMs) || leaseTtlMs <= 0) throw new Error("invalid leaseTtlMs");
 
+  function storeNow(requested) {
+    const value = typeof backend.databaseNow === "function" ? backend.databaseNow() : requested;
+    return timeValue(value);
+  }
+
   async function read(scopeInput) {
     const scope = normalizeScope(scopeInput);
     if (!scopeComplete(scope)) {
@@ -206,8 +225,9 @@ export function createShadowCheckpointStore(options = {}) {
     let record;
     try {
       record = await backend.read(key);
-    } catch {
-      return { ok: false, code: "store_unavailable", issues: ["store_unavailable"], record: null, checkpoint: null, revision: 0 };
+    } catch (error) {
+      const code = text(error?.code) ?? "store_unavailable";
+      return { ok: false, code, issues: [code], record: null, checkpoint: null, revision: 0 };
     }
     const validity = validateRecord(record, scope);
     if (!validity.ok) {
@@ -230,20 +250,28 @@ export function createShadowCheckpointStore(options = {}) {
     };
   }
 
-  async function acquireLease({ scope: scopeInput, owner, runId, now, ttlMs } = {}) {
+  async function acquireLease({ scope: scopeInput, owner, processId, runId, now, ttlMs } = {}) {
     const scope = normalizeScope(scopeInput);
     const ownerText = text(owner);
+    const processText = text(processId) ?? ownerText;
     const runText = text(runId);
-    const nowValue = timeValue(now);
+    const nowValue = storeNow(now);
     const ttl = integer(ttlMs) ?? leaseTtlMs;
     if (!scopeComplete(scope)) return { ok: false, code: "scope_invalid", issues: ["scope_invalid"] };
-    if (!ownerText || !runText) return { ok: false, code: "lease_owner_required", issues: ["lease_owner_required"] };
+    if (!ownerText || !processText || !runText) return { ok: false, code: "lease_owner_required", issues: ["lease_owner_required"] };
     if (nowValue === null || !Number.isSafeInteger(ttl) || ttl <= 0) return { ok: false, code: "lease_time_invalid", issues: ["lease_time_invalid"] };
     const current = await read(scope);
     if (!current.ok) return { ...current, ok: false };
     const record = current.record;
     const activeLease = record?.lease;
-    if (activeLease && activeLease.expiresAt > nowValue && activeLease.owner !== ownerText) {
+    const active = activeLease && activeLease.expiresAt > nowValue;
+    const sameLease = active &&
+      activeLease.owner === ownerText &&
+      activeLease.processId === processText &&
+      activeLease.runId === runText &&
+      activeLease.fence === record.fence &&
+      (activeLease.checkpointHash ?? null) === (record.checkpointHash ?? null);
+    if (active && !sameLease) {
       return {
         ok: false,
         code: "lease_held",
@@ -254,24 +282,40 @@ export function createShadowCheckpointStore(options = {}) {
       };
     }
     const base = record ?? makeRecord(scope, 0, { updatedAt: nowValue });
+    const currentFence = Number.isSafeInteger(base.fence) ? base.fence : 0;
+    const fence = sameLease ? currentFence : currentFence + 1;
+    const expiresAt = nowValue + ttl;
+    if (!Number.isSafeInteger(fence) || !Number.isSafeInteger(expiresAt) || expiresAt <= nowValue) {
+      return { ok: false, code: "lease_time_invalid", issues: ["lease_time_invalid"] };
+    }
     const next = makeRecord(scope, base.revision + 1, {
+      fence,
       checkpoint: base.checkpoint ?? null,
       checkpointHash: base.checkpointHash ?? null,
       lastRun: base.lastRun ?? null,
-      lease: { owner: ownerText, runId: runText, acquiredAt: nowValue, expiresAt: nowValue + ttl },
+      lease: {
+        owner: ownerText,
+        processId: processText,
+        runId: runText,
+        fence,
+        checkpointHash: base.checkpointHash ?? null,
+        acquiredAt: sameLease ? activeLease.acquiredAt : nowValue,
+        expiresAt,
+      },
       updatedAt: nowValue,
     });
     let stored;
     try {
       stored = await backend.compareAndSwap(scopeKey(scope), base.revision, next);
-    } catch {
-      return { ok: false, code: "store_unavailable", issues: ["store_unavailable"] };
+    } catch (error) {
+      const code = text(error?.code) ?? "store_unavailable";
+      return { ok: false, code, issues: [code] };
     }
     if (!stored.ok) {
       return {
         ok: false,
-        code: "lease_held",
-        issues: ["lease_held"],
+        code: stored.code ?? "lease_held",
+        issues: [stored.code ?? "lease_held"],
         checkpoint: stored.record?.checkpoint ?? null,
         revision: stored.record?.revision ?? 0,
         record: stored.record ?? null,
@@ -285,18 +329,21 @@ export function createShadowCheckpointStore(options = {}) {
       revision: stored.record.revision,
       checkpoint: stored.record.checkpoint,
       lease: stored.record.lease,
+      fence: stored.record.lease.fence,
     };
   }
 
-  async function commit({ scope: scopeInput, owner, runId, expectedRevision, checkpoint, report, status, now, runAt, timing } = {}) {
+  async function commit({ scope: scopeInput, owner, processId, runId, fence: fenceInput, expectedRevision, checkpoint, report, status, sourceBindingHash, runResult, now, runAt, timing } = {}) {
     const scope = normalizeScope(scopeInput);
     const ownerText = text(owner);
+    const processText = text(processId) ?? ownerText;
     const runText = text(runId);
+    const fence = integer(fenceInput);
     const revision = integer(expectedRevision);
-    const nowValue = timeValue(now);
+    const nowValue = storeNow(now);
     const runAtValue = timeValue(runAt) ?? nowValue;
     if (!scopeComplete(scope)) return { ok: false, code: "scope_invalid", issues: ["scope_invalid"] };
-    if (!ownerText || !runText) return { ok: false, code: "lease_owner_required", issues: ["lease_owner_required"] };
+    if (!ownerText || !processText || !runText) return { ok: false, code: "lease_owner_required", issues: ["lease_owner_required"] };
     if (revision === null || revision < 0) return { ok: false, code: "revision_invalid", issues: ["revision_invalid"] };
     if (nowValue === null) return { ok: false, code: "time_invalid", issues: ["time_invalid"] };
     const restored = checkpoint === null || checkpoint === undefined ? null : restoreShadowCheckpoint(checkpoint);
@@ -318,21 +365,39 @@ export function createShadowCheckpointStore(options = {}) {
     if (record.lease.runId !== runText) {
       return { ok: false, code: "lease_run_mismatch", issues: ["lease_run_mismatch"], checkpoint: record.checkpoint, revision: record.revision };
     }
+    if (record.lease.processId !== processText) {
+      return { ok: false, code: "lease_process_mismatch", issues: ["lease_process_mismatch"], checkpoint: record.checkpoint, revision: record.revision };
+    }
     if (!Number.isSafeInteger(record.lease.expiresAt) || record.lease.expiresAt <= nowValue) {
       return { ok: false, code: "lease_expired", issues: ["lease_expired"], checkpoint: record.checkpoint, revision: record.revision };
+    }
+    if (fence === null || fence < 1) {
+      return { ok: false, code: "lease_fence_required", issues: ["lease_fence_required"], checkpoint: record.checkpoint, revision: record.revision };
+    }
+    if (record.lease.fence !== fence || record.fence !== fence) {
+      return { ok: false, code: "stale_fence", issues: ["stale_fence"], checkpoint: record.checkpoint, revision: record.revision };
+    }
+    if ((record.lease.checkpointHash ?? null) !== (record.checkpointHash ?? null)) {
+      return { ok: false, code: "lease_checkpoint_mismatch", issues: ["lease_checkpoint_mismatch"], checkpoint: record.checkpoint, revision: record.revision };
     }
     if ((record?.revision ?? 0) !== revision) {
       return { ok: false, code: "commit_conflict", issues: ["commit_conflict"], checkpoint: record?.checkpoint ?? null, revision: record?.revision ?? 0 };
     }
     const nextHash = checkpoint?.checkpointHash ?? null;
-    if ((record?.checkpointHash ?? null) === nextHash) {
+    if ((record?.checkpointHash ?? null) === nextHash &&
+      record.lastRun?.runId === runText && record.lastRun?.fence === fence) {
       return { ok: true, code: "OK", idempotent: true, record, revision: record?.revision ?? 0, checkpoint: record?.checkpoint ?? null };
     }
     const next = makeRecord(scope, revision + 1, {
+      fence: record.fence,
       checkpoint: checkpoint ?? null,
       checkpointHash: nextHash,
       lastRun: {
+        owner: ownerText,
+        processId: processText,
         runId: runText,
+        fence,
+        sourceBindingHash: text(sourceBindingHash),
         runAt: runAtValue,
         commitAt: nowValue,
         timing: isObject(timing) ? clone(timing) : null,
@@ -343,40 +408,60 @@ export function createShadowCheckpointStore(options = {}) {
         reportIssues: sortedUnique(report?.issues ?? []),
         counts: isObject(report?.counts) ? clone(report.counts) : null,
         evaluationCount: Array.isArray(report?.evaluations) ? report.evaluations.length : 0,
+        runResult: isObject(runResult) ? clone(runResult) : null,
       },
-      lease: record?.lease ?? null,
+      lease: null,
       updatedAt: nowValue,
     });
     let stored;
     try {
       stored = await backend.compareAndSwap(scopeKey(scope), revision, next);
-    } catch {
-      return { ok: false, code: "store_unavailable", issues: ["store_unavailable"] };
+    } catch (error) {
+      const code = text(error?.code) ?? "store_unavailable";
+      return { ok: false, code, issues: [code] };
     }
     if (!stored.ok) {
       const latest = await read(scope);
-      if (latest.ok && (latest.record?.checkpointHash ?? null) === nextHash) {
+      if (latest.ok && (latest.record?.checkpointHash ?? null) === nextHash &&
+        latest.record?.lastRun?.runId === runText &&
+        latest.record?.lastRun?.fence === fence &&
+        latest.record?.lease == null) {
         return { ok: true, code: "OK", idempotent: true, record: latest.record, revision: latest.revision, checkpoint: latest.checkpoint };
       }
-      return { ok: false, code: "commit_conflict", issues: ["commit_conflict"], checkpoint: latest.ok ? latest.checkpoint : null, revision: latest.ok ? latest.revision : 0 };
+      return { ok: false, code: stored.code ?? "commit_conflict", issues: [stored.code ?? "commit_conflict"], checkpoint: latest.ok ? latest.checkpoint : null, revision: latest.ok ? latest.revision : 0 };
     }
     return { ok: true, code: "OK", idempotent: false, record: stored.record, revision: stored.record.revision, checkpoint: stored.record.checkpoint };
   }
 
-  async function releaseLease({ scope: scopeInput, owner, expectedRevision, now } = {}) {
+  async function releaseLease({ scope: scopeInput, owner, processId, runId, fence: fenceInput, expectedRevision, now } = {}) {
     const scope = normalizeScope(scopeInput);
     const ownerText = text(owner);
+    const processText = text(processId) ?? ownerText;
+    const runText = text(runId);
+    const fence = integer(fenceInput);
     const revision = integer(expectedRevision);
-    const nowValue = timeValue(now);
-    if (!scopeComplete(scope) || !ownerText || revision === null || nowValue === null) {
+    const nowValue = storeNow(now);
+    if (!scopeComplete(scope) || !ownerText || !processText || revision === null || nowValue === null) {
       return { ok: false, code: "release_invalid", issues: ["release_invalid"] };
     }
     const current = await read(scope);
     if (!current.ok || !current.record) return { ok: current.ok, code: current.code, issues: current.issues };
-    if (current.record.lease?.owner !== ownerText) {
+    const lease = current.record.lease;
+    if (!lease) {
       return { ok: true, code: "OK", released: false, revision: current.revision };
     }
+    if (lease.owner !== ownerText || lease.processId !== processText ||
+      (runText !== null && lease.runId !== runText)) {
+      return { ok: true, code: "OK", released: false, revision: current.revision };
+    }
+    if (fence !== null && (lease.fence !== fence || current.record.fence !== fence)) {
+      return { ok: false, code: "stale_fence", issues: ["stale_fence"], revision: current.revision };
+    }
+    if (current.revision !== revision) {
+      return { ok: false, code: "release_conflict", issues: ["release_conflict"], revision: current.revision };
+    }
     const next = makeRecord(scope, current.revision + 1, {
+      fence: current.record.fence,
       checkpoint: current.record.checkpoint ?? null,
       checkpointHash: current.record.checkpointHash ?? null,
       lastRun: current.record.lastRun ?? null,
@@ -386,8 +471,9 @@ export function createShadowCheckpointStore(options = {}) {
     let stored;
     try {
       stored = await backend.compareAndSwap(scopeKey(scope), current.revision, next);
-    } catch {
-      return { ok: false, code: "store_unavailable", issues: ["store_unavailable"] };
+    } catch (error) {
+      const code = text(error?.code) ?? "store_unavailable";
+      return { ok: false, code, issues: [code] };
     }
     if (!stored.ok) return { ok: false, code: "release_conflict", issues: ["release_conflict"], revision: current.revision };
     return { ok: true, code: "OK", released: true, revision: stored.record.revision, record: stored.record };
@@ -408,6 +494,8 @@ function loopResultBase(scope, runId, runAt) {
     ...baseSafety(),
     scope,
     runId,
+    processId: null,
+    fence: null,
     runAt,
     plannedSlotAt: runAt,
     leaseStartedAt: null,
@@ -463,10 +551,27 @@ export async function runScheduledShadowCycle(options = {}) {
   const scope = normalizeScope(field(opts, "scope", "scopeInput") ?? opts.protocol);
   const runId = text(field(opts, "runId", "run_id")) ?? defaultRunId(plannedSlotAt, intervalMs);
   const owner = text(field(opts, "owner", "leaseOwner")) ?? runId;
+  const processId = text(field(opts, "processId", "process_id")) ?? owner;
   if (!scopeComplete(scope)) return blockedResult(scope, runId, runAt, ["scope_invalid"]);
   const store = opts.store;
   if (!store || typeof store.acquireLease !== "function" || typeof store.commit !== "function" || typeof store.releaseLease !== "function") {
     return blockedResult(scope, runId, runAt, ["store_unavailable"]);
+  }
+  if (typeof store.read === "function") {
+    const prior = await store.read(scope);
+    if (!prior.ok) return blockedResult(scope, runId, runAt, prior.issues ?? [prior.code ?? "store_unavailable"]);
+    const completed = prior.record?.lastRun;
+    if (completed?.runId === runId) {
+      if (completed.owner !== owner) {
+        return abstainResult(scope, runId, runAt, ["run_id_conflict"]);
+      }
+      if (!isObject(completed.runResult)) {
+        return abstainResult(scope, runId, runAt, ["completed_run_result_missing"], {
+          checkpointHash: prior.record?.checkpointHash ?? null,
+        });
+      }
+      return deepFreeze(clone(completed.runResult));
+    }
   }
   let leaseStartedAt;
   try {
@@ -485,6 +590,7 @@ export async function runScheduledShadowCycle(options = {}) {
   const lease = await store.acquireLease({
     scope,
     owner,
+    processId,
     runId,
     now: leaseStartedAt,
     ttlMs: field(opts, "leaseTtlMs", "lease_ttl_ms"),
@@ -504,6 +610,7 @@ export async function runScheduledShadowCycle(options = {}) {
   }
 
   let revision = lease.revision;
+  const fence = lease.fence;
   let releaseNow = leaseStartedAt;
   const baseCheckpoint = lease.checkpoint ?? null;
   try {
@@ -635,6 +742,7 @@ export async function runScheduledShadowCycle(options = {}) {
     }
     const events = Array.isArray(bundle.events) ? bundle.events : [];
     const evidence = isObject(bundle.evidence) ? bundle.evidence : {};
+    const sourceBindingHash = text(bundle.sourceBindingHash);
     const cycle = {
       runId,
       runAt: evaluationAt,
@@ -684,12 +792,7 @@ export async function runScheduledShadowCycle(options = {}) {
         });
       }
     }
-    const baseEventCount = baseCheckpoint?.ledger?.events?.length ?? 0;
-    const nextEventCount = shadow.ledger?.events?.length ?? 0;
-    const idempotent = shadow.idempotent === true;
-    const reportOk = report.status === "OK";
-    const madeProgress = nextCheckpoint !== null && (reportOk || nextEventCount > baseEventCount || idempotent);
-    if (!madeProgress || nextCheckpoint === null) {
+    if (nextCheckpoint === null) {
       return abstainResult(scope, runId, plannedSlotAt, sortedUnique([...(report.issues ?? []), "checkpoint_not_advanced"]), {
         ...timingFields,
         previousCheckpointHash: previousHash,
@@ -700,26 +803,26 @@ export async function runScheduledShadowCycle(options = {}) {
         report,
       });
     }
-    if (idempotent) {
-      return deepFreeze({
-        ...loopResultBase(scope, runId, plannedSlotAt),
-        ...baseSafety(),
-        ...timingFields,
-        commitAt: null,
-        timing: { ...timing, commitAt: null },
-        status: report.status,
-        idempotent: true,
-        committed: false,
-        checkpointPreserved: true,
-        checkpointHash: nextCheckpoint.checkpointHash,
-        previousCheckpointHash: previousHash,
-        reportHash: report.reportHash ?? null,
-        reportStatus: report.status,
-        canTrain: report.status === "OK" && report.canTrain === true,
-        issues: sortedUnique(report.issues ?? []),
+    let finalization = null;
+    if (typeof opts.beforeFinalize === "function") {
+      finalization = await opts.beforeFinalize({
+        scope,
+        owner,
+        processId,
+        runId,
+        fence,
+        bundle,
         report,
-        prospective: shadow.prospective ?? null,
+        checkpoint: nextCheckpoint,
+        sourceBindingHash,
+        previousCheckpointHash: previousHash,
       });
+      if (finalization !== null && !isObject(finalization)) {
+        return abstainResult(scope, runId, plannedSlotAt, ["finalization_result_invalid"], {
+          checkpointHash: previousHash,
+          previousCheckpointHash: previousHash,
+        });
+      }
     }
     let commitAt;
     try {
@@ -733,16 +836,43 @@ export async function runScheduledShadowCycle(options = {}) {
     releaseNow = commitAt;
     const finalTiming = { ...timing, commitAt };
     const finalTimingFields = { ...timingFields, commitAt, timing: finalTiming, previousCheckpointHash: previousHash, checkpointHash: previousHash };
-    let commit = await store.commit({
+    const runResult = deepFreeze({
+      ...loopResultBase(scope, runId, plannedSlotAt),
+      ...baseSafety(),
+      ...finalTimingFields,
+      processId,
+      fence,
+      sourceBindingHash,
+      checkpointHash: nextCheckpoint.checkpointHash,
+      previousCheckpointHash: previousHash,
+      status: report.status,
+      committed: true,
+      idempotent: false,
+      checkpointPreserved: nextCheckpoint.checkpointHash === previousHash,
+      checkpointAdvanced: nextCheckpoint.checkpointHash !== previousHash,
+      revision: revision + 1,
+      reportHash: report.reportHash ?? null,
+      reportStatus: report.status,
+      canTrain: report.status === "OK" && report.canTrain === true,
+      issues: sortedUnique(report.issues ?? []),
+      report,
+      prospective: shadow.prospective ?? null,
+      finalization,
+    });
+    const commit = await store.commit({
       scope,
       owner,
+      processId,
       runId,
+      fence,
+      sourceBindingHash,
       runAt: plannedSlotAt,
       timing: finalTiming,
       expectedRevision: revision,
       checkpoint: nextCheckpoint,
       report,
       status: report.status,
+      runResult,
       now: commitAt,
     });
     if (!commit.ok) {
@@ -756,26 +886,19 @@ export async function runScheduledShadowCycle(options = {}) {
           reportStatus: report.status,
         });
     }
-    return deepFreeze({
-      ...loopResultBase(scope, runId, plannedSlotAt),
-      ...baseSafety(),
-      ...finalTimingFields,
-      checkpointHash: nextCheckpoint.checkpointHash,
-      previousCheckpointHash: previousHash,
-      status: report.status,
-      committed: commit.idempotent !== true,
-      idempotent: commit.idempotent === true,
-      checkpointPreserved: false,
-      revision: commit.revision,
-      reportHash: report.reportHash ?? null,
-      reportStatus: report.status,
-      canTrain: report.status === "OK" && report.canTrain === true,
-      issues: sortedUnique(report.issues ?? []),
-      report,
-      prospective: shadow.prospective ?? null,
-    });
+    return commit.idempotent === true
+      ? deepFreeze(clone(commit.record?.lastRun?.runResult ?? runResult))
+      : runResult;
   } finally {
-    await store.releaseLease({ scope, owner, expectedRevision: revision, now: releaseNow });
+    await store.releaseLease({
+      scope,
+      owner,
+      processId,
+      runId,
+      fence,
+      expectedRevision: revision,
+      now: releaseNow,
+    });
   }
 }
 

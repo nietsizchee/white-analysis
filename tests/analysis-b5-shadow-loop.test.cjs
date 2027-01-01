@@ -207,6 +207,8 @@ test("B5.3 aynı runId idempotent, kesinti sonrası checkpoint'ten devam eder ve
     store,
     clock: () => now,
     scope: SCOPE,
+    owner: "owner-replay",
+    processId: "process-original",
     runId: "run-1",
     exportReader: async () => predictionBundle(predictions),
   });
@@ -219,14 +221,14 @@ test("B5.3 aynı runId idempotent, kesinti sonrası checkpoint'ten devam eder ve
     store: restartedStore,
     clock: () => now,
     scope: SCOPE,
+    owner: "owner-replay",
+    processId: "process-restarted",
     runId: "run-1",
     exportReader: async () => predictionBundle(predictions),
   });
   assertSafety(replay);
-  assert.equal(replay.idempotent, true);
-  assert.equal(replay.committed, false);
+  assert.deepEqual(replay, first);
   assert.equal(replay.checkpointHash, first.checkpointHash);
-  assert.equal(replay.previousCheckpointHash, first.checkpointHash);
   assert.equal(replay.report.reportHash, first.report.reportHash);
   assert.equal(replay.report.counts.predictions, 2);
 
