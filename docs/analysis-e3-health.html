@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>AKELMA E3 — Yerel Mobil Sağlık</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --text: #142033;
+      --muted: #4b5b73;
+      --line: #c7d2e1;
+      --accent: #1d4ed8;
+      --ok: #166534;
+      --ok-bg: #dcfce7;
+      --unknown: #854d0e;
+      --unknown-bg: #fef3c7;
+      --blocked: #991b1b;
+      --blocked-bg: #fee2e2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --surface: #111b2e;
+        --text: #e6eefb;
+        --muted: #aab8cf;
+        --line: #334155;
+        --accent: #93c5fd;
+        --ok: #bbf7d0;
+        --ok-bg: #14532d;
+        --unknown: #fde68a;
+        --unknown-bg: #713f12;
+        --blocked: #fecaca;
+        --blocked-bg: #7f1d1d;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { max-width: 100%; overflow-x: hidden; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .skip {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      padding: 8px 12px;
+      background: var(--surface);
+      color: var(--text);
+      z-index: 10;
+    }
+    .skip:focus { left: 12px; top: 12px; outline: 3px solid var(--accent); }
+    .wrap { width: 100%; max-width: 1280px; margin: 0 auto; }
+    header, main, footer { width: 100%; }
+    header { margin-bottom: 12px; }
+    h1 { margin: 0 0 4px; font-size: clamp(1.4rem, 4vw, 2rem); line-height: 1.2; }
+    h2 { margin: 0 0 12px; font-size: clamp(1.15rem, 3vw, 1.45rem); line-height: 1.25; }
+    h3 { margin: 0 0 6px; font-size: 1rem; color: var(--muted); }
+    p { margin: 0 0 8px; overflow-wrap: anywhere; }
+    ul, ol { margin: 6px 0 0; padding-left: 22px; }
+    li { margin-bottom: 6px; overflow-wrap: anywhere; }
+    .muted { color: var(--muted); font-size: 0.9rem; }
+    .value { font-weight: 700; overflow-wrap: anywhere; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid currentColor;
+    }
+    .badge-ok { color: var(--ok); background: var(--ok-bg); }
+    .badge-unknown { color: var(--unknown); background: var(--unknown-bg); }
+    .badge-blocked { color: var(--blocked); background: var(--blocked-bg); }
+    section {
+      margin: 16px 0;
+      padding: 12px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+    }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .card {
+      min-width: 0;
+      padding: 12px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+    }
+    .card-ok { border-left: 4px solid var(--ok); }
+    .card-unknown { border-left: 4px solid var(--unknown); }
+    .card-blocked { border-left: 4px solid var(--blocked); }
+    .table-scroll { overflow-x: auto; max-width: 100%; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.94rem; }
+    caption { text-align: left; font-weight: 700; margin-bottom: 6px; }
+    th, td {
+      padding: 8px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+    tbody th { font-weight: 650; }
+    .note {
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--unknown-bg);
+      color: var(--unknown);
+    }
+    .note a, a { color: var(--accent); }
+    a:focus, [tabindex]:focus { outline: 3px solid var(--accent); outline-offset: 2px; }
+    footer { margin-top: 12px; color: var(--muted); font-size: 0.86rem; }
+    code {
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--line);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9em;
+      overflow-wrap: anywhere;
+    }
+    @media (min-width: 768px) {
+      body { padding: 16px; }
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+      section { padding: 16px; }
+    }
+    @media (min-width: 1280px) {
+      body { padding: 24px; }
+      .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+      section { padding: 20px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">İçeriğe geç</a>
+  <div class="wrap">
+    <header>
+      <h1>AKELMA E3 — Yerel Mobil Sağlık</h1>
+      <p class="muted">Çevrimdışı, salt okunur araştırma sağlığı ve kurtarma görünümü. Ağ, cron, bildirim, sinyal, emir, işlem veya terfi denetimi içermez.</p>
+    </header>
+    <main id="main" tabindex="-1">
+      <section aria-labelledby="overview-heading">
+        <h2 id="overview-heading">Sağlık özeti</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>Motor ve sürüm</h3>
+            <p class="value">akelma-e3-health</p>
+            <p class="muted"><code>health.v1</code> · yerel salt okunur prototip</p>
+          </article>
+          <article class="card card-unknown">
+            <h3>Sağlık durumu</h3>
+            <p class="value"><span class="badge badge-unknown">UNKNOWN</span></p>
+            <p class="muted">Veri yoksa değer uydurulmaz; rapor yerel çıktıdan okunur.</p>
+          </article>
+          <article class="card">
+            <h3>Heartbeat ve son başarılı tarama</h3>
+            <p class="value">Ayrı zaman damgaları ve yaşları</p>
+            <p class="muted">Eksik veya eski bilgi <code>UNKNOWN</code> olarak işaretlenir.</p>
+          </article>
+          <article class="card card-unknown">
+            <h3>Son doğrulanmış kotasyon</h3>
+            <p class="value">Eski fiyat gizlenir</p>
+            <p class="muted">Doğrulanmamış veya süresi geçmiş kotasyon güncel sayılmaz.</p>
+          </article>
+          <article class="card">
+            <h3>Takip, kanıt ve defter</h3>
+            <p class="value">Gecikmiş takip · eksik kanıt · eksik defter</p>
+            <p class="muted">Her sayaç ayrı raporlanır; bilinmeyen sayaç <code>UNKNOWN</code> kalır.</p>
+          </article>
+          <article class="card">
+            <h3>CAS ve fence çakışmaları</h3>
+            <p class="value">Ayrı çakışma sayaçları</p>
+            <p class="muted">Eski fence, yanlış kapsam veya hash uyuşmazlığı <code>BLOCKED</code> üretir.</p>
+          </article>
+          <article class="card card-unknown">
+            <h3>Kota</h3>
+            <p class="value">UNKNOWN</p>
+            <p class="muted">Yalnız doğrulanmış girdi kullanılır; eşik %70'tir.</p>
+          </article>
+          <article class="card">
+            <h3>En son yedek</h3>
+            <p class="value">Doğrulanmış manifest ve checksum</p>
+            <p class="muted">RPO hedefi 24 saat; eski veya doğrulanmamış yedek güncel sayılmaz.</p>
+          </article>
+          <article class="card">
+            <h3>Durma nedeni</h3>
+            <p class="value"><code>scheduler_disabled</code></p>
+            <p class="muted">Otomatik karar yok, canlı durdurma yok.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="schedule-heading">
+        <h2 id="schedule-heading">Zamanlama ve bütçe</h2>
+        <div class="table-scroll" role="region" aria-label="Zamanlama tablosu" tabindex="0">
+          <table>
+            <caption>Saatlik ana tarama ve ileri tahmin penceresi ayrıdır</caption>
+            <thead>
+              <tr><th scope="col">Bileşen</th><th scope="col">Aralık / bütçe</th><th scope="col">Not</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Saatlik ana tarama</th><td>60 dakika</td><td>Ana tarama penceresi</td></tr>
+              <tr><th scope="row">İleri tahmin penceresi</th><td>300 saniye (5 dakika)</td><td>4 saatlik ufuk; ana taramadan ayrı</td></tr>
+              <tr><th scope="row">Okuyucu kontrolü</th><td>60 saniye</td><td>Salt okunur okuyucu kontrolü</td></tr>
+              <tr><th scope="row">Teyit bütçesi</th><td>300 saniye</td><td>Karar sonrası teyit sınırı</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="recommendation-heading">
+        <h2 id="recommendation-heading">Araştırma önerisi</h2>
+        <div class="note" role="status" aria-live="polite">
+          <p class="value">Yeni araştırmayı durdurma önerisi yalnız tavsiyedir</p>
+          <p>7 günlük pencerede zamanında yakalama oranı %95 altına inerse, geçerli etiket oranı %95 altında kalırsa veya doğrulanmış kota kullanımı %70 ve üzerindeyse yeni araştırma için durdurma önerilir.</p>
+          <p class="muted">Otomatik karar <code>false</code> · canlı durdurma <code>false</code> · insan incelemesi gerekir. Eksik metrik öneriyi <code>UNKNOWN</code> yapar.</p>
+        </div>
+      </section>
+
+      <section aria-labelledby="backup-heading">
+        <h2 id="backup-heading">Yedekleme ve güvenli geri yükleme</h2>
+        <div class="grid">
+          <article class="card card-ok">
+            <h3>Çevrimiçi SQLite yedeği</h3>
+            <p class="value">WAL dahil tutarlı anlık görüntü</p>
+            <p class="muted">Manifest, dosya checksum'ları, şema/kapsam, revizyon ve fence, tekil run/K ve özet doğrulanır.</p>
+          </article>
+          <article class="card card-ok">
+            <h3>Güvenli geri yükleme</h3>
+            <p class="value">Yalnız ayrı hedefe</p>
+            <p class="muted">Özgün veritabanı ve yedek asla üzerine yazılmaz; hata durumunda otomatik eski kopyaya dönüş yoktur.</p>
+          </article>
+          <article class="card">
+            <h3>RPO ve RTO</h3>
+            <p class="value">24 saat · 4 saat</p>
+            <p class="muted">Gerçek ölçüm ve sentetik ölçüm ayrı etiketlenir; ölçüm yoksa <code>UNKNOWN</code> kalır.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="safety-heading">
+        <h2 id="safety-heading">Güvenlik sınırları</h2>
+        <ul>
+          <li>Salt okunur yerel prototip; ağ, zamanlayıcı, bildirim, gerçek emir ve Testnet kullanılmaz.</li>
+          <li><code>canTrade=false</code>, <code>canPromote=false</code>, gerçek C7 durumu <code>UNKNOWN/ABSTAIN</code>.</li>
+          <li>Ek bütçe sıfır; sanal araştırma sermayesi 1000 USDT, ücret dahil en çok 50 USDT/emir, en çok 20 pozisyon, 24 saatlik hacim en az 1.000.000 USDT.</li>
+          <li>Gizli bilgi, kimlik bilgisi, tam sembol defteri veya ham özel kayıt bu sayfada gösterilmez.</li>
+          <li>Varsayılan komut satırı kipi salt okunur/dry-run'dır; yazma yalnız açık <code>--execute</code> ve ayrı hedefle yapılır.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="status-heading">
+        <h2 id="status-heading">Durum anlamları</h2>
+        <ul>
+          <li><span class="badge badge-ok">OK</span> Doğrulanmış ve güncel yerel veri.</li>
+          <li><span class="badge badge-unknown">UNKNOWN</span> Eksik veya doğrulanmamış veri; değer uydurulmaz.</li>
+          <li><span class="badge badge-blocked">BLOCKED</span> Yanlış kapsam/hesap, hash uyuşmazlığı, tekrar veya eski fence.</li>
+        </ul>
+      </section>
+    </main>
+    <footer>
+      <p>Yerel dosya · çevrimdışı · cron yok · otomatik kurtarma yok · yalnız ayrı hedefte yedek/geri yükleme. Bu sayfada etkileşimli işlem denetimi yoktur.</p>
+    </footer>
+  </div>
+</body>
+</html>
