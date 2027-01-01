@@ -1,0 +1,51 @@
+{
+  "schemaVersion": "E1-DEMO-FIXTURE/1.0.0",
+  "synthetic": true,
+  "network": "NONE",
+  "containsCredentials": false,
+  "responses": {
+    "fake-time": {
+      "httpStatus": 200,
+      "serverTimeMs": 1800000000000
+    },
+    "accepted": {
+      "httpStatus": 200,
+      "orderStatus": "NEW"
+    },
+    "partial-fill": {
+      "httpStatus": 200,
+      "orderStatus": "PARTIALLY_FILLED"
+    },
+    "filled": {
+      "httpStatus": 200,
+      "orderStatus": "FILLED"
+    },
+    "timestamp-rejected": {
+      "httpStatus": 400,
+      "exchangeCode": -1021
+    },
+    "signature-rejected": {
+      "httpStatus": 400,
+      "exchangeCode": -1022
+    },
+    "credential-ip-permission-family": {
+      "httpStatus": 401,
+      "exchangeCode": -2015
+    },
+    "parameter-mismatch": {
+      "httpStatus": 400,
+      "exchangeCode": -1104,
+      "unexpectedParameterNames": ["unexpectedField"],
+      "duplicateParameterNames": ["symbol"]
+    },
+    "rate-limited": {
+      "httpStatus": 429
+    },
+    "ip-banned": {
+      "httpStatus": 418
+    },
+    "post-timeout": {
+      "kind": "timeout"
+    }
+  }
+}
