@@ -2,6 +2,7 @@
 import { createHash, verify as verifySignature } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { FIXTURE_CHAIN, verifyFixtureChain } from "./analysis-d2-fixture-chain.mjs";
 import { parseUtcInstant } from "./analysis-d2-time.mjs";
 
 export const ANALYSIS_D2_BANK_VERSION = "analysis-d2-bank-v1";
@@ -145,6 +146,7 @@ export function verifyD1Envelope(rawBytes) {
   } catch {
     return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "invalid_d1_json", envelope: null };
   }
+  if (envelope?.version === FIXTURE_CHAIN) return verifyFixtureChain(text);
   if (!isObject(envelope) || envelope.version !== D1_VERSION || envelope.status !== "OK") {
     return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_envelope_rejected", envelope: null };
   }
@@ -672,6 +674,15 @@ export function createD2EvidenceBank(options = {}) {
     if (!verifiedReceipt.ok) return { status: D2_EVIDENCE_STATUS.BLOCKED, code: verifiedReceipt.code, rawHash, ...D2_FIXED_POLICY };
     const envelopeResult = verifyD1Envelope(bytes);
     if (!envelopeResult.envelope) return { status: D2_EVIDENCE_STATUS.BLOCKED, code: envelopeResult.code, rawHash, ...D2_FIXED_POLICY };
+    // A fixture chain must never mint a prospective proof, even if misregistered.
+    if (envelopeResult.synthetic && verifiedReceipt.source.synthetic !== true) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "fixture_source_required", ...D2_FIXED_POLICY };
+    }
+    if (envelopeResult.synthetic && (receipt.kind !== D2_EVIDENCE_CLASS.PROSPECTIVE ||
+        receipt.parserVersion !== FIXTURE_CHAIN ||
+        verifiedReceipt.sentAtUs > envelopeResult.envelope.acquisition.requestStartedAt * 1000)) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "fixture_receipt_mismatch", ...D2_FIXED_POLICY };
+    }
     const d1AcquiredAtUs = envelopeResult.envelope.acquisition.acquiredAt * 1_000;
     if (!Number.isSafeInteger(d1AcquiredAtUs) || d1AcquiredAtUs > verifiedReceipt.receivedAtUs) {
       return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_acquisition_after_receipt", rawHash, ...D2_FIXED_POLICY };
