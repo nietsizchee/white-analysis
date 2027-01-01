@@ -1,0 +1,95 @@
+{
+  "fixtureVersion": "E2-SYNTHETIC/1.0.0",
+  "sourceKind": "synthetic_fixture",
+  "baseTimeMs": 1800000000000,
+  "symbol": "BTCUSDT",
+  "rules": {
+    "version": "analysis-e2-margin-v1",
+    "modelStatus": "MODEL_ONLY",
+    "sourceKind": "synthetic_fixture",
+    "sourceId": "e2-local-maintenance-tiers-001",
+    "exchangeCompatibility": "UNKNOWN",
+    "marginMode": "ISOLATED",
+    "crossMargin": false,
+    "autoAddMargin": false,
+    "minLeverage": 1,
+    "maxLeverage": 20,
+    "takerFeeRateExact": "0.001",
+    "takerFeeRateUnit": "fraction_per_notional",
+    "maintenanceTiers": [
+      {
+        "notionalFloorUsdtExact": "0",
+        "notionalCapUsdtExact": "100",
+        "maintenanceRateExact": "0.005",
+        "maintenanceDeductionUsdtExact": "0",
+        "maxLeverage": 20
+      },
+      {
+        "notionalFloorUsdtExact": "100",
+        "notionalCapUsdtExact": "500",
+        "maintenanceRateExact": "0.02",
+        "maintenanceDeductionUsdtExact": "1",
+        "maxLeverage": 10
+      },
+      {
+        "notionalFloorUsdtExact": "500",
+        "notionalCapUsdtExact": null,
+        "maintenanceRateExact": "0.05",
+        "maintenanceDeductionUsdtExact": "16",
+        "maxLeverage": 5
+      }
+    ]
+  },
+  "initialMarket": {
+    "mark": {
+      "valueExact": "10000",
+      "unit": "USDT/BASE"
+    },
+    "index": {
+      "valueExact": "10000",
+      "unit": "USDT/BASE"
+    },
+    "last": {
+      "valueExact": "9998",
+      "unit": "USDT/BASE"
+    },
+    "depth": {
+      "bids": [
+        {
+          "priceExact": "9999",
+          "quantityExact": "1"
+        },
+        {
+          "priceExact": "9998",
+          "quantityExact": "1"
+        }
+      ],
+      "asks": [
+        {
+          "priceExact": "10001",
+          "quantityExact": "1"
+        },
+        {
+          "priceExact": "10002",
+          "quantityExact": "1"
+        }
+      ],
+      "complete": true,
+      "priceUnit": "USDT/BASE",
+      "quantityUnit": "BASE"
+    },
+    "openInterest": {
+      "valueExact": "10",
+      "unit": "BASE"
+    },
+    "basis": {
+      "valueExact": "2",
+      "unit": "USDT/BASE"
+    },
+    "funding": {
+      "rateExact": "0.01",
+      "rateUnit": "fraction_per_interval",
+      "fundingTimeMs": 1800000000100
+    }
+  }
+}
