@@ -1,0 +1,44 @@
+# AKELMA AWS isolated research runtime — PASSIVE TEMPLATE.
+# Disabled by default. Do not enable or start until an explicit operator
+# approval and the AWS free-plan/credit checklist are complete.
+# This unit runs the offline synthetic fixture only; it does not enable network
+# access, order execution, live D1, Dark Analysis or live learning.
+
+[Unit]
+Description=AKELMA isolated offline research runtime (disabled by default)
+Documentation=file:/opt/akelma-research/docs/akelma-aws-runtime.md
+ConditionPathExists=/etc/akelma-research/APPROVED
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=akelma
+Group=akelma
+WorkingDirectory=/opt/akelma-research
+Environment=AKELMA_AWS_NETWORK=disabled
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/akelma-research/scripts/akelma-aws-runtime.mjs --execute --offline-fixture --fixture /opt/akelma-research/tests/fixtures/akelma-aws-public-pages-synthetic.json --store /var/lib/akelma-research/runtime.sqlite --log-dir /var/log/akelma-research
+StateDirectory=akelma-research
+StateDirectoryMode=0700
+LogsDirectory=akelma-research
+LogsDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=512M
+MemoryHigh=384M
+CPUQuota=50%
+TasksMax=64
+LimitNOFILE=1024
+Restart=no
+
+# Intentionally has no install section: this passive template cannot be
+# enabled accidentally by a preset. Enable only through the documented manual step.

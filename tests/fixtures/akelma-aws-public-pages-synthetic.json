@@ -1,0 +1,45 @@
+{
+  "version": "akelma-aws-offline-fixture-v1",
+  "synthetic": true,
+  "declaredReal": false,
+  "sourceId": "synthetic-public-fixture",
+  "symbol": "BTCUSDT",
+  "interval": "5m",
+  "timeProof": {
+    "rawText": "{ \"serverTime\": 1767225600000 }",
+    "receivedAt": 1767225600500,
+    "synthetic": true
+  },
+  "pages": [
+    {
+      "endpoint": "binance_public_klines",
+      "params": {
+        "symbol": "BTCUSDT",
+        "interval": "5m",
+        "startTime": 1767225600000,
+        "endTime": 1767226200000,
+        "limit": 2
+      },
+      "pageIndex": 0,
+      "rawText": "[\n  [1767225600000, \"100.00\", \"101.00\", \"99.50\", \"100.50\", \"12.5\", 1767225899999, \"1260.0\", 42, \"6.0\", \"600.0\", \"0\"],\n  [1767225900000, \"100.50\", \"102.00\", \"100.00\", \"101.50\", \"10.0\", 1767226199999, \"1010.0\", 35, \"5.0\", \"505.0\", \"0\"]\n]",
+      "observedAt": 1767225601000,
+      "receivedAt": 1767225601100,
+      "synthetic": true
+    },
+    {
+      "endpoint": "binance_public_klines",
+      "params": {
+        "symbol": "BTCUSDT",
+        "interval": "5m",
+        "startTime": 1767226200000,
+        "endTime": 1767226800000,
+        "limit": 2
+      },
+      "pageIndex": 1,
+      "rawText": "[\n  [1767226200000, \"101.50\", \"102.50\", \"101.00\", \"102.00\", \"11.0\", 1767226499999, \"1120.0\", 38, \"5.5\", \"560.0\", \"0\"],\n  [1767226500000, \"102.00\", \"103.00\", \"101.50\", \"102.50\", \"9.0\", 1767226799999, \"920.0\", 30, \"4.5\", \"460.0\", \"0\"]\n]",
+      "observedAt": 1767225602000,
+      "receivedAt": 1767225602100,
+      "synthetic": true
+    }
+  ]
+}

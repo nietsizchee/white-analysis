@@ -1,0 +1,17 @@
+# AKELMA AWS isolated research runtime — PASSIVE TIMER TEMPLATE.
+# Disabled by default. The service has no [Install] section and additionally
+# requires /etc/akelma-research/APPROVED. Do not enable until approved.
+
+[Unit]
+Description=AKELMA isolated offline research timer (disabled by default)
+Documentation=file:/opt/akelma-research/docs/akelma-aws-runtime.md
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+RandomizedDelaySec=30s
+Persistent=false
+Unit=akelma-research.service
+
+[Install]
+WantedBy=timers.target
