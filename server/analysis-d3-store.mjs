@@ -32,6 +32,22 @@ function fail(code) {
   return Object.assign(new Error(code), { code });
 }
 
+const SQLITE_INIT_MAX_ATTEMPTS = 20;
+const SQLITE_INIT_RETRY_BASE_MS = 10;
+const SQLITE_INIT_RETRY_MAX_MS = 100;
+const sqliteInitRetryWait = new Int32Array(new SharedArrayBuffer(4));
+
+function isSqliteBusyOrLocked(error) {
+  if (error?.code !== "ERR_SQLITE_ERROR" || !Number.isInteger(error.errcode)) return false;
+  const primaryCode = error.errcode & 0xff;
+  return primaryCode === 5 || primaryCode === 6;
+}
+
+function waitBeforeSqliteInitRetry(attempt) {
+  const delay = Math.min(SQLITE_INIT_RETRY_BASE_MS * 2 ** (attempt - 1), SQLITE_INIT_RETRY_MAX_MS);
+  Atomics.wait(sqliteInitRetryWait, 0, 0, delay);
+}
+
 function text(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -139,26 +155,34 @@ export function createSqliteD3ShadowStorage(options = {}) {
   mkdirSync(dirname(location), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(location);
   try {
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA journal_mode = WAL;");
-    const journalMode = db.prepare("PRAGMA journal_mode;").get()?.journal_mode;
-    if (journalMode !== "wal") throw fail("sqlite_wal_required");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS d3_shadow_records (
-        scope_key TEXT PRIMARY KEY,
-        revision INTEGER NOT NULL,
-        record_json TEXT NOT NULL,
-        record_hash TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS d3_run_ids (
-        run_id TEXT PRIMARY KEY,
-        scope_key TEXT NOT NULL,
-        owner TEXT NOT NULL,
-        process_id TEXT NOT NULL,
-        fence INTEGER NOT NULL,
-        acquired_at INTEGER NOT NULL
-      );
-    `);
-    chmodSync(location, 0o600);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA journal_mode = WAL;");
+        const journalMode = db.prepare("PRAGMA journal_mode;").get()?.journal_mode;
+        if (journalMode !== "wal") throw fail("sqlite_wal_required");
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS d3_shadow_records (
+            scope_key TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            record_json TEXT NOT NULL,
+            record_hash TEXT NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS d3_run_ids (
+            run_id TEXT PRIMARY KEY,
+            scope_key TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            process_id TEXT NOT NULL,
+            fence INTEGER NOT NULL,
+            acquired_at INTEGER NOT NULL
+          );
+        `);
+        chmodSync(location, 0o600);
+        break;
+      } catch (error) {
+        if (!isSqliteBusyOrLocked(error) || attempt >= SQLITE_INIT_MAX_ATTEMPTS) throw error;
+        waitBeforeSqliteInitRetry(attempt);
+      }
+    }
   } catch (error) {
     db.close();
     throw error;

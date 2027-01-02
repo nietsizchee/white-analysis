@@ -307,6 +307,55 @@ function makeProspectiveD1(chain) {
   };
 }
 
+function gatedChildAcquire(databasePath, owner, processId, runId) {
+  const storeUrl = pathToFileURL(path.resolve("server/analysis-d3-store.mjs")).href;
+  const b5Url = pathToFileURL(path.resolve("server/analysis-b5-shadow-loop.mjs")).href;
+  const source = `
+    const [{ createSqliteD3ShadowStorage }, { createShadowCheckpointStore }] = await Promise.all([
+      import(${JSON.stringify(storeUrl)}), import(${JSON.stringify(b5Url)})
+    ]);
+    process.send("ready");
+    await new Promise(resolve => process.once("message", resolve));
+    try {
+      const backend = createSqliteD3ShadowStorage({ path: process.argv[1] });
+      const store = createShadowCheckpointStore({ backend, leaseTtlMs: 30000 });
+      const result = await store.acquireLease({
+        scope: ${JSON.stringify(SCOPE)},
+        owner: process.argv[2], processId: process.argv[3], runId: process.argv[4], ttlMs: 30000
+      });
+      process.stdout.write(JSON.stringify({ ok: result.ok, code: result.code ?? null, fence: result.fence ?? null }));
+      process.exit(result.ok || result.code === "lease_held" ? 0 : 1);
+    } catch (error) {
+      process.stderr.write(error?.stack ?? String(error));
+      process.exit(1);
+    }
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source, databasePath, owner, processId, runId], {
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  let stdout = "";
+  let stderr = "";
+  const timeout = setTimeout(() => child.kill("SIGKILL"), 15_000);
+  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const ready = new Promise((resolve, reject) => {
+    child.once("message", resolve);
+    child.once("error", reject);
+    child.once("close", (status, signal) => reject(new Error(stderr || `child exited before ready: ${signal ?? status}`)));
+  });
+  const done = new Promise(resolve => {
+    child.on("error", error => {
+      clearTimeout(timeout);
+      resolve({ status: 1, stdout, stderr: `${stderr}${error?.stack ?? error}` });
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timeout);
+      resolve({ status: status ?? (signal ? 1 : 0), stdout, stderr });
+    });
+  });
+  return { child, ready, done };
+}
+
 function childAcquire(databasePath, owner, processId, runId) {
   const storeUrl = pathToFileURL(path.resolve("server/analysis-d3-store.mjs")).href;
   const b5Url = pathToFileURL(path.resolve("server/analysis-b5-shadow-loop.mjs")).href;
@@ -515,24 +564,36 @@ test("D3 SQLite kira aynı owner'ın farklı run'ını reddeder; yenileme ve sü
   backend.close();
 });
 test("D3 iki ayrı işletim sistemi süreci aynı anda tek bir fence alabilir", async t => {
-  const { path: databasePath } = tempDatabase(t);
-  const outcomes = await Promise.all([
-    childAcquire(databasePath, "shared-owner", "process-one", "run-one"),
-    childAcquire(databasePath, "shared-owner", "process-two", "run-two"),
-  ]);
-  assert.deepEqual(outcomes.map(result => result.status), [0, 0]);
-  const parsed = outcomes.map(result => JSON.parse(result.stdout));
-  assert.equal(parsed.filter(result => result.ok).length, 1);
-  assert.equal(parsed.filter(result => result.code === "lease_held").length, 1);
-
   const { store: d3, b5 } = await modules();
-  const backend = d3.createSqliteD3ShadowStorage({ path: databasePath });
-  const store = b5.createShadowCheckpointStore({ backend });
-  const persisted = await store.read(SCOPE);
-  assert.equal(persisted.ok, true);
-  assert.equal(persisted.record.fence, 1);
-  assert.ok(["run-one", "run-two"].includes(persisted.record.lease.runId));
-  backend.close();
+  const { directory } = tempDatabase(t);
+  for (let round = 0; round < 16; round += 1) {
+    const databasePath = path.join(directory, `race-${round}.sqlite`);
+    const left = gatedChildAcquire(databasePath, "shared-owner", "process-one", `run-one-${round}`);
+    const right = gatedChildAcquire(databasePath, "shared-owner", "process-two", `run-two-${round}`);
+    await Promise.all([left.ready, right.ready]);
+    left.child.send("go");
+    right.child.send("go");
+    const outcomes = await Promise.all([left.done, right.done]);
+    assert.deepEqual(
+      outcomes.map(result => result.status),
+      [0, 0],
+      `round ${round}: ${outcomes.map(result => result.stderr).join(" | ")}`,
+    );
+    const parsed = outcomes.map(result => JSON.parse(result.stdout));
+    assert.equal(parsed.filter(result => result.ok).length, 1, `round ${round}`);
+    assert.equal(parsed.filter(result => result.code === "lease_held").length, 1, `round ${round}`);
+
+    const backend = d3.createSqliteD3ShadowStorage({ path: databasePath });
+    try {
+      const store = b5.createShadowCheckpointStore({ backend });
+      const persisted = await store.read(SCOPE);
+      assert.equal(persisted.ok, true, `round ${round}`);
+      assert.equal(persisted.record.fence, 1, `round ${round}`);
+      assert.ok([`run-one-${round}`, `run-two-${round}`].includes(persisted.record.lease.runId), `round ${round}`);
+    } finally {
+      backend.close();
+    }
+  }
 });
 
 test("D3 WAL yazısı süreç kapandıktan sonra okunur; CAS hatası rollback olur ve bozuk hash reddedilir", async t => {
