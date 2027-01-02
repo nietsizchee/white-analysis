@@ -2,8 +2,15 @@
 // Offline only: no network, no D1 write, no order, no policy change.
 // A ready "OK" or "evidenceValid" flag is never trusted by itself.
 
-import { createHash } from "node:crypto";
 import { mergeAnalysisB2ExportPages } from "./analysis-b2-export.mjs";
+import {
+  ANALYSIS_DATA_SCOPE,
+  canonicalJsonSha256,
+  canonicalJsonStringify,
+  compareUtf8Bytes,
+  sha256TextHex,
+  validateDataContractBinding,
+} from "./analysis-data-contract.mjs";
 import { auditSnapshot } from "./analysis-b4-audit.mjs";
 import {
   runAnalysisB5Integration,
@@ -68,18 +75,13 @@ function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 function compareText(left, right) {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (isObject(value)) return Object.fromEntries(Object.keys(value).sort(compareText).map(key => [key, canonical(value[key])]));
-  return value === undefined ? null : value;
+  return compareUtf8Bytes(left, right);
 }
 function stableStringify(value) {
-  return JSON.stringify(canonical(value));
+  return canonicalJsonStringify(value);
 }
 function sha256(text) {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+  return sha256TextHex(text);
 }
 function deepFreeze(value) {
   if (isObject(value) || Array.isArray(value)) {
@@ -236,8 +238,23 @@ export function verifyB5ExportChain(options = {}) {
       if (rawText !== JSON.stringify(page)) blocked.push(`raw_bytes_not_page_${index + 1}`);
       const rawHash = sha256(rawText);
       if (text(response.evidence?.rawSha256) !== rawHash) blocked.push(`raw_hash_mismatch_${index + 1}`);
-      const canonicalHash = sha256(stableStringify(page));
+      const canonicalHash = canonicalJsonSha256(page);
       if (text(response.evidence?.canonicalPageSha256) !== canonicalHash) blocked.push(`canonical_hash_mismatch_${index + 1}`);
+      if (response.dataContract !== undefined) {
+        const contractCheck = validateDataContractBinding(response.dataContract, {
+          rawSourceSha256: rawHash,
+          canonicalDataSha256: canonicalHash,
+          rawSourceScope: ANALYSIS_DATA_SCOPE.B5_PAGE_RAW,
+          canonicalDataScope: ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL,
+          synthetic: page.synthetic === true,
+        });
+        if (!contractCheck.ok) blocked.push(`${contractCheck.code}_${index + 1}`);
+        if (response.dataContract?.version !== undefined &&
+            (response.evidence?.dataContractVersion !== response.dataContract.version ||
+             response.evidence?.canonicalization !== response.dataContract.canonicalization)) {
+          blocked.push(`data_contract_evidence_mismatch_${index + 1}`);
+        }
+      }
       rawStrings.push(rawText);
     }
     if (!Number.isSafeInteger(page.startedAt) || !Number.isSafeInteger(page.scanWatermark)) {

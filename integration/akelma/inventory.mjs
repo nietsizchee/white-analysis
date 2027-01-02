@@ -5,7 +5,7 @@ import { posix } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const server = new URL("../../server/",import.meta.url);
-const worker = ["analysis-d1-readonly.mjs","analysis-b5-export-route.mjs","analysis-b2-export.mjs"];
+const worker = ["analysis-d1-readonly.mjs","analysis-b5-export-route.mjs","analysis-b2-export.mjs","analysis-data-contract.mjs"];
 export async function inventory() {
   const rows = [];
   for (const name of readdirSync(server).filter(n=>/^analysis-[a-z0-9-]+\.mjs$/.test(n)).sort()) {

@@ -57,6 +57,14 @@ Başarılı yanıt:
   "prospectiveEvidence": false,
   "historicalRecordsAreNotProspective": true,
   "scope": { "experimentId": "...", "collectionPeriod": "..." },
+  "dataContract": {
+    "version": "analysis-data-contract-v1",
+    "canonicalization": "sorted-key-json-utf8-v1",
+    "hashAlgorithm": "SHA-256",
+    "rawSource": { "sha256": "...", "scope": "b2_export_page_raw_bytes_utf8", "encoding": "utf8" },
+    "canonicalData": { "sha256": "...", "scope": "b2_export_page_canonical_json", "encoding": "utf8" },
+    "synthetic": false
+  },
   "acquisition": { "requestStartedAt": 0, "exportStartedAt": 0, "pageAcquiredAt": 0, "clock": "dependency_injected_clock" },
   "page": { "...": "B2 analysis-b2-export-v1 sayfası" },
   "rawBytes": { "bytes": "...", "encoding": "utf8" },
@@ -64,6 +72,8 @@ Başarılı yanıt:
     "algorithm": "SHA-256",
     "rawSha256": "...",
     "canonicalPageSha256": "...",
+    "canonicalization": "sorted-key-json-utf8-v1",
+    "dataContractVersion": "analysis-data-contract-v1",
     "pageChain": { "page": 1, "cursor": null, "nextCursor": "...", "requestStartedAt": 0, "exportStartedAt": 0, "pageAcquiredAt": 0, "scanWatermark": 0 },
     "exactSnapshot": false,
     "snapshotGuarantee": "none",
@@ -74,7 +84,7 @@ Başarılı yanıt:
 ```
 
 - `page`, B2'nin gerçek sayfa çıktısıdır; sabit tablo/kolon allowlist'i, bind `SELECT`, bounded keyset pagination ve deterministic cursor B2'den gelir.
-- `rawBytes.bytes` sayfanın birebir JSON byte'larıdır; `evidence.rawSha256` bu byte'ların SHA-256 değeridir. `evidence.canonicalPageSha256` sıralı anahtarlı canonical JSON hash'idir.
+- `rawBytes.bytes` sayfanın birebir JSON byte'larıdır; `evidence.rawSha256` bu byte'ların SHA-256 değeridir. `evidence.canonicalPageSha256` sıralı anahtarlı canonical JSON hash'idir. Kanonikleştirme ortak `server/analysis-data-contract.mjs` modülünden gelir (`sorted-key-json-utf8-v1`, UTF-8 byte sıralı anahtarlar); `dataContract` ham bayt ve kanonik veri hash'lerini ayrı kapsam ve alanlarda bağlar. `rawSource.sha256` `evidence.rawSha256` ile, `canonicalData.sha256` `evidence.canonicalPageSha256` ile eşleşmek zorundadır; B5.4 okuyucusu bu bağlamayı ve `synthetic` niteliğini doğrular.
 - `acquisition.exportStartedAt` ve `acquisition.startedAt`, ilk istekte sabitlenen export cutoff'udur. Sayfa zinciri boyunca aynı kalır ve hiçbir geç sayfa bunu ileri almaz.
 - `acquisition.requestStartedAt` her HTTP isteğinde DB çağrısından önce okunur.
 - `acquisition.pageAcquiredAt` yalnız SELECT tamamlandıktan sonra okunur. Bu üç zaman ayrıdır: istek başlangıcı, sabit cutoff ve gerçek sayfa erişimi.

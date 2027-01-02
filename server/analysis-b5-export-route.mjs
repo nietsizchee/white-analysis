@@ -10,10 +10,17 @@ import {
   ANALYSIS_B2_MAX_LIMIT,
   ANALYSIS_B2_MAX_JOURNAL_ROWS,
 } from "./analysis-b2-export.mjs";
+import {
+  ANALYSIS_CANONICALIZATION,
+  ANALYSIS_DATA_CONTRACT_VERSION,
+  ANALYSIS_DATA_SCOPE,
+  canonicalJsonSha256,
+  createDataContractBinding,
+  sha256TextHex,
+} from "./analysis-data-contract.mjs";
 
 export const ANALYSIS_B5_EXPORT_ROUTE_VERSION = "analysis-b5-export-route-v1";
 
-const TEXT_ENCODER = new TextEncoder();
 const ALLOWED_QUERY = new Set(["experiment_id", "collection_period", "limit", "cursor"]);
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?key|secret|token|password|private[_-]?key|authorization|authentication|cookie|account(?:[_-]?id)?|portfolio|workspace|testnet|archive|auth)/i;
 
@@ -36,31 +43,6 @@ function text(value) {
 
 function safeInteger(value) {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
-}
-
-function compareText(left, right) {
-  const leftBytes = TEXT_ENCODER.encode(String(left));
-  const rightBytes = TEXT_ENCODER.encode(String(right));
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    if (leftBytes[index] !== rightBytes[index]) return leftBytes[index] < rightBytes[index] ? -1 : 1;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
-function stableValue(value) {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (isObject(value)) return Object.fromEntries(Object.keys(value).sort(compareText).map(key => [key, stableValue(value[key])]));
-  return value === undefined ? null : value;
-}
-
-function stableStringify(value) {
-  return JSON.stringify(stableValue(value));
-}
-
-async function sha256Hex(input) {
-  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(input));
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function containsSensitive(value, depth = 0) {
@@ -612,8 +594,15 @@ async function handleRequest(request, options) {
   if (containsSensitive(page) || containsSensitive(rawBytesString)) {
     return configError(400, "unsafe_response_blocked");
   }
-  const rawSha256 = await sha256Hex(rawBytesString);
-  const canonicalPageSha256 = await sha256Hex(stableStringify(page));
+  const rawSha256 = sha256TextHex(rawBytesString);
+  const canonicalPageSha256 = canonicalJsonSha256(page);
+  const dataContract = createDataContractBinding({
+    rawSourceSha256: rawSha256,
+    canonicalDataSha256: canonicalPageSha256,
+    rawSourceScope: ANALYSIS_DATA_SCOPE.B5_PAGE_RAW,
+    canonicalDataScope: ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL,
+    synthetic: page.synthetic === true,
+  });
   const journalIncluded = isObject(page.journal);
   const body = {
     version: ANALYSIS_B5_EXPORT_ROUTE_VERSION,
@@ -621,6 +610,7 @@ async function handleRequest(request, options) {
     ...baseSafety(),
     cacheControl: "no-store",
     scope: requestedScope,
+    dataContract,
     acquisition: {
       requestStartedAt,
       exportStartedAt: page.startedAt,
@@ -645,7 +635,8 @@ async function handleRequest(request, options) {
       algorithm: "SHA-256",
       rawSha256,
       canonicalPageSha256,
-      canonicalization: "sorted_key_json",
+      canonicalization: ANALYSIS_CANONICALIZATION,
+      dataContractVersion: ANALYSIS_DATA_CONTRACT_VERSION,
       rawBytesEncoding: "utf8",
       pageChain: {
         page: page.page,

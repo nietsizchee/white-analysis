@@ -682,6 +682,63 @@ function b5Config(stub, overrides = {}) {
   };
 }
 
+test("D1 route: entity and analysis envelopes bind raw/canonical hashes through the versioned data contract", async () => {
+  const { readonly } = await loadModules();
+  const contract = await import("../server/analysis-data-contract.mjs");
+  const stub = createStubDb(analysisTables(), { watermark: WATERMARK });
+
+  const entity = await readJson(await readonly.handleAnalysisD1ExportRequest(
+    request(scopeQuery("&view=fills")), await routeOptions(),
+  ));
+  assert.equal(entity.body.status, "OK");
+  assert.equal(entity.body.dataContract.version, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  assert.equal(entity.body.dataContract.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+  assert.equal(entity.body.dataContract.hashAlgorithm, "SHA-256");
+  assert.equal(entity.body.dataContract.synthetic, null);
+  assert.equal(entity.body.dataContract.rawSource.sha256, entity.body.digest.rawBodySha256);
+  assert.equal(entity.body.dataContract.canonicalData.sha256, entity.body.digest.pageHash);
+  assert.equal(entity.body.dataContract.rawSource.scope, contract.ANALYSIS_DATA_SCOPE.D1_ENTITY_RAW);
+  assert.equal(entity.body.dataContract.canonicalData.scope, contract.ANALYSIS_DATA_SCOPE.D1_ENTITY_CANONICAL);
+  assert.notEqual(entity.body.dataContract.rawSource.scope, entity.body.dataContract.canonicalData.scope);
+  assert.equal(entity.body.digest.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+  assert.equal(entity.body.digest.dataContractVersion, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  assert.equal(entity.body.digest.rawBodySha256, sha256(entity.body.rawBytes.bytes));
+  assert.equal(entity.body.digest.pageHash, contract.canonicalJsonSha256(entity.body.page));
+  assert.equal(contract.validateDataContractBinding(entity.body.dataContract, {
+    rawSourceSha256: entity.body.digest.rawBodySha256,
+    canonicalDataSha256: entity.body.digest.pageHash,
+    rawSourceScope: contract.ANALYSIS_DATA_SCOPE.D1_ENTITY_RAW,
+    canonicalDataScope: contract.ANALYSIS_DATA_SCOPE.D1_ENTITY_CANONICAL,
+    synthetic: null,
+  }).ok, true);
+
+  const wrapped = await readJson(await readonly.handleAnalysisD1ExportRequest(
+    request(scopeQuery("&view=analysis&limit=50")),
+    { ...(await routeOptions()), b5: b5Config(stub) },
+  ));
+  assert.equal(wrapped.body.status, "OK");
+  const outer = wrapped.body;
+  const nested = outer.page;
+  assert.equal(outer.dataContract.version, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  assert.equal(outer.dataContract.rawSource.scope, contract.ANALYSIS_DATA_SCOPE.D1_ANALYSIS_RAW);
+  assert.equal(outer.dataContract.canonicalData.scope, contract.ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL);
+  assert.equal(outer.dataContract.rawSource.sha256, outer.digest.rawBodySha256);
+  assert.equal(outer.dataContract.canonicalData.sha256, outer.digest.pageHash);
+  assert.equal(outer.digest.rawBodySha256, nested.evidence.rawSha256);
+  assert.equal(outer.digest.pageHash, nested.evidence.canonicalPageSha256);
+  assert.equal(outer.digest.pageHash, contract.canonicalJsonSha256(nested.page));
+  assert.equal(outer.evidence.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+  assert.equal(outer.evidence.dataContractVersion, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  assert.equal(outer.dataContract.synthetic, nested.page.synthetic === true);
+  assert.equal(nested.dataContract.version, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  assert.equal(nested.dataContract.rawSource.scope, contract.ANALYSIS_DATA_SCOPE.B5_PAGE_RAW);
+  assert.equal(nested.dataContract.canonicalData.scope, contract.ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL);
+  assert.equal(nested.dataContract.rawSource.sha256, nested.evidence.rawSha256);
+  assert.equal(nested.dataContract.canonicalData.sha256, nested.evidence.canonicalPageSha256);
+  assert.equal(nested.evidence.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+  assert.equal(nested.evidence.dataContractVersion, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+});
+
 test("D1 view=analysis reuses B5.2 and leaves the raw page and protocol untouched", async () => {
   const { readonly, b5 } = await loadModules();
   const stub = createStubDb(analysisTables(), { watermark: WATERMARK });

@@ -30,7 +30,7 @@ const bundle = await reader.read({ scope, runAt });
 ## Sayfa ve zaman doğrulaması
 
 - Sayfa numaraları 1..N kesintisiz olmalıdır. `cursor`, `nextCursor`, `startedAt`, `scanWatermark` ve scope her sayfada aynı zinciri izler.
-- `rawBytes.bytes === JSON.stringify(page)` olmalıdır. `rawSha256` ve `canonicalPageSha256` yerel olarak yeniden hesaplanır.
+- `rawBytes.bytes === JSON.stringify(page)` olmalıdır. `rawSha256` ve `canonicalPageSha256` yerel olarak yeniden hesaplanır; kanonik hash ortak `sorted-key-json-utf8-v1` sözleşmesini kullanır. `dataContract` varsa sürüm, kanonikleştirme, algoritma, `rawSource`/`canonicalData` kapsamları, iki hash ve `synthetic` niteliği doğrulanır; `evidence.canonicalization`/`evidence.dataContractVersion` sözleşmeyle eşleşmelidir. Eski `dataContract` alanı olmayan yanıtlar geriye dönük olarak okunabilir.
 - Sayfa birleşimi `mergeAnalysisB2ExportPages` ile yeniden yapılır ve manifest'in `rawSha256`, `canonicalContentSha256`, `rawContentBinding` değerleri B4 audit ile karşılaştırılır.
 - B4 audit `status="OK"`, `rawHashVerified=true`, `coverage.rawPagesVerified=true`, `coverage.pageChainVerified=true` ve `exactSnapshot=false` olmalıdır.
 - Her sayfada `requestStartedAt`, `exportStartedAt` ve `pageAcquiredAt` ayrıdır. `requestStartedAt` önceki sayfanın `pageAcquiredAt` değerinden geriye gidemez. `pageAcquiredAt`, `requestStartedAt` veya `exportStartedAt` değerinden önce olamaz. `cutoffExtended=true` yasaktır.

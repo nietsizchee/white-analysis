@@ -1,4 +1,4 @@
-// Build the complete four-file ESM graph in a new directory. Link it with
+// Build the complete five-file ESM graph in a new directory. Link it with
 // Web APIs only, without Node, wrangler credentials or a network transport.
 import { SourceTextModule, createContext } from "node:vm";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 const source = fileURLToPath(new URL("../../",import.meta.url));
 const root = mkdtempSync(join(tmpdir(),"akelma-worker-"));
 const files = ["integration/akelma/worker.mjs","server/analysis-d1-readonly.mjs",
-  "server/analysis-b5-export-route.mjs","server/analysis-b2-export.mjs"];
+  "server/analysis-b5-export-route.mjs","server/analysis-b2-export.mjs",
+  "server/analysis-data-contract.mjs"];
 const context = createContext({Response,Request,URL,URLSearchParams,Headers,TextEncoder,TextDecoder,
   crypto, structuredClone, btoa, atob}, {codeGeneration:{strings:false,wasm:false}});
 const graph = new Map(), digest = createHash("sha256");
@@ -34,7 +35,7 @@ try {
     return load(relative(root,resolve(root,dirname(parent.identifier),specifier)));
   });
   await entry.evaluate();
-  assert.equal(graph.size,4);
+  assert.equal(graph.size,5);
   const app = entry.namespace.default;
   assert.equal((await app.fetch(new Request("https://fixture.invalid/analysis"),{enabled:true})).status,404);
   assert.deepEqual(Object.keys(app),["fetch"]);

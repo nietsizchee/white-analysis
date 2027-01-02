@@ -3,16 +3,27 @@
 // B5 response objects into fictitious fills or rewrite the signed input.
 import { createHash } from "node:crypto";
 import { mergeAnalysisB2ExportPages } from "./analysis-b2-export.mjs";
+import {
+  ANALYSIS_CANONICALIZATION,
+  ANALYSIS_DATA_SCOPE,
+  canonicalJsonStringify,
+  validateDataContractBinding,
+} from "./analysis-data-contract.mjs";
 
 export const FIXTURE_CHAIN = "akelma-d1-b5-fixture-chain-v1";
 const hash = value => createHash("sha256").update(value).digest("hex");
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value && typeof value === "object")
-    return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
-  return value;
+const digest = value => hash(canonicalJsonStringify(value));
+// Legacy fixture chains predate the data contract and hashed with D2's
+// original UTF-16 key ordering. That path stays readable without weakening
+// hashes for contract-marked envelopes.
+function legacyCanonical(value) {
+  if (Array.isArray(value)) return value.map(legacyCanonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, legacyCanonical(value[key])]));
+  }
+  return value === undefined ? null : value;
 }
-const digest = value => hash(JSON.stringify(canonical(value)));
+const legacyDigest = value => hash(JSON.stringify(legacyCanonical(value)));
 const blocked = () => ({status:"BLOCKED", code:"fixture_chain_invalid", envelope:null});
 
 export function verifyFixtureChain(text) {
@@ -25,9 +36,15 @@ export function verifyFixtureChain(text) {
         scope.experimentId !== "exp-b5-e2e" || scope.collectionPeriod !== "period-b5-e2e" ||
         Object.keys(scope).length !== 2) return blocked();
     let cursor = null, cutoff, watermark, last = 0;
+    let contractVersion = null, rawScope = null, canonicalScope = null;
+    let contractMode = null;
     const rows = [], seen = new Set();
     for (const [i, raw] of envelopes.entries()) {
       const d = JSON.parse(raw), b = d.page, p = b.page, a = d.acquisition, q = d.pacing;
+      const hasContract = d.dataContract !== undefined;
+      if (contractMode === null) contractMode = hasContract;
+      else if (contractMode !== hasContract) return blocked();
+      const envelopeDigest = hasContract ? digest : legacyDigest;
       if (raw !== JSON.stringify(d) || d.version !== "analysis-d1-readonly-v1" || d.view !== "analysis" ||
           d.status !== "OK" || d.readOnly !== true || d.canTrade !== false || d.canPromote !== false ||
           d.canChangePolicy !== false || d.source.selection !== "SELECT_ONLY" || d.source.wrappedUnchanged !== true ||
@@ -40,8 +57,39 @@ export function verifyFixtureChain(text) {
           p.experimentId !== scope.experimentId || p.collectionPeriod !== scope.collectionPeriod ||
           d.rawBytes.encoding !== "utf8" || d.rawBytes.bytes !== b.rawBytes.bytes ||
           d.rawBytes.bytes !== JSON.stringify(p) || d.digest.algorithm !== "SHA-256" ||
-          d.digest.pageHash !== digest(p) || d.digest.rawBodySha256 !== hash(d.rawBytes.bytes) ||
+          d.digest.pageHash !== envelopeDigest(p) || d.digest.rawBodySha256 !== hash(d.rawBytes.bytes) ||
           b.evidence.canonicalPageSha256 !== d.digest.pageHash || b.evidence.rawSha256 !== d.digest.rawBodySha256 || d.digest.matchesB5Evidence !== true) return blocked();
+      if (hasContract) {
+        if (d.digest.canonicalization !== ANALYSIS_CANONICALIZATION ||
+            d.digest.dataContractVersion !== d.dataContract?.version ||
+            d.evidence.canonicalization !== ANALYSIS_CANONICALIZATION ||
+            d.evidence.dataContractVersion !== d.dataContract?.version ||
+            b.evidence.canonicalization !== ANALYSIS_CANONICALIZATION ||
+            b.evidence.dataContractVersion !== b.dataContract?.version) return blocked();
+        const outer = validateDataContractBinding(d.dataContract, {
+          rawSourceSha256: d.digest.rawBodySha256,
+          canonicalDataSha256: d.digest.pageHash,
+          rawSourceScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_RAW,
+          canonicalDataScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL,
+          synthetic: p.synthetic === true,
+        });
+        if (!outer.ok) return blocked();
+        const inner = validateDataContractBinding(b.dataContract, {
+          rawSourceSha256: b.evidence.rawSha256,
+          canonicalDataSha256: b.evidence.canonicalPageSha256,
+          rawSourceScope: ANALYSIS_DATA_SCOPE.B5_PAGE_RAW,
+          canonicalDataScope: ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL,
+          synthetic: p.synthetic === true,
+        });
+        if (!inner.ok) return blocked();
+        if (contractVersion === null) {
+          contractVersion = d.dataContract.version;
+          rawScope = d.dataContract.rawSource.scope;
+          canonicalScope = d.dataContract.canonicalData.scope;
+        } else if (contractVersion !== d.dataContract.version ||
+                   rawScope !== d.dataContract.rawSource.scope ||
+                   canonicalScope !== d.dataContract.canonicalData.scope) return blocked();
+      } else if (b.dataContract !== undefined) return blocked();
       if (i === 0) { watermark = p.scanWatermark; cutoff = p.startedAt; }
       const times = [a.requestStartedAt, b.acquisition.requestStartedAt, a.acquiredAt, a.observedAt];
       if (!Number.isSafeInteger(watermark) || !Number.isSafeInteger(cutoff) || watermark > cutoff ||
@@ -77,7 +125,9 @@ export function verifyFixtureChain(text) {
     mergeAnalysisB2ExportPages(rows.map(r=>r.page));
     return {status:"OK", code:null, synthetic:true, bytesText:text, rawHash:hash(text),
       envelope:{version, synthetic:true, scope, watermark, acquisition:{acquiredAt:last, requestStartedAt:JSON.parse(envelopes[0]).acquisition.requestStartedAt}},
-      rawPageHash:hash(rows.map(r=>r.rawBytes.bytes).join("\n")), pageHash:digest(rows),
+      rawPageHash:hash(rows.map(r=>r.rawBytes.bytes).join("\n")),
+      pageHash:(contractVersion === null ? legacyDigest(rows) : digest(rows)),
+      dataContractVersion:contractVersion, rawHashScope:rawScope, canonicalHashScope:canonicalScope,
       rows, sequence:rows.length, done:true, complete:true};
   } catch { return blocked(); }
 }

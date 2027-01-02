@@ -38,6 +38,31 @@ append-only kalır, eskileri güncellenmez. Archive ve prospective bucket'ları
 birbirine taşınamaz. Archive verisi prospective tahmin oluşturmaz:
 archive C7 durumu `ABSTAIN`, gerçek C7 durumu ise `UNKNOWN` kalır.
 
+## Veri sözleşmesi ve eski zarflar
+
+Yeni D1 zarfları `dataContract` alanında
+`analysis-data-contract-v1` sürümünü, `sorted-key-json-utf8-v1`
+kanonikleştirmesini ve ayrı `rawSource` / `canonicalData` SHA-256 kapsamlarını
+taşır. D2 sözleşmeli zarflarda ham bayt hash'ini, kanonik sayfa hash'ini,
+sürüm/kanonikleştirme/algoritma alanlarını ve kapsamların çakışmamasını birlikte
+doğrular. Ham ve kanonik hash'lerin yer değiştirmesi, yanlış kapsam/sürüm veya
+sentetik etiket uyuşmazlığı `BLOCKED` olur. `view=analysis` zarfında dış zarf
+kapsamı (`d1_wrapped_b2_page_canonical_json`) iç B5 sözleşmesi
+(`b2_export_page_canonical_json`) ile eşleşmeli ve kanonik hedef iç B2
+sayfasıdır; böylece D1'in iç sayfa özeti ile D2'nin doğruladığı içerik aynı
+hale gelir. Sentetik sözleşmeli sayfa veya fixture zinciri, kaynak registry'si
+gerçek (`synthetic=false`) işaretliyse kanıt üretemez
+(`synthetic_source_mismatch` / `fixture_source_required`).
+
+`dataContract` içermeyen eski D1 zarfları, fixture zincirleri, receipt imzaları
+ve store kayıtları önceki UTF-16 anahtar sıralı doğrulama yoluyla okunmaya
+devam eder. Sözleşmesiz eski `view=analysis` zarfı hâlâ tüm gövdeyi hash eden
+eski yola girdiği için özgün `d1_page_hash_mismatch` davranışını korur; bu
+zarf D2 tarafından güvenilir sayılmaz. Kayıtlar sözleşme sürümü ve hash
+kapsamlarını (`dataContractVersion`, `rawHashScope`, `canonicalHashScope`)
+alanlarında taşır. Tüm sentetik testler bu sözleşmeyi ve eski uyumluluğu
+kapsar.
+
 ## UTC zamanı ve mumlar
 
 İç zaman birimi UTC tamsayı mikrosaniyedir. Sayısal epoch değerleri kaynağın

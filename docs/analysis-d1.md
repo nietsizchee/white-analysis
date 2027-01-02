@@ -28,6 +28,32 @@ Pages are independent reads, not a transactional cross-table snapshot.
 page evidence is contiguous, nonempty, digest-backed, untruncated and ends
 with `done=true`.
 
+## Shared data contract
+
+D1 and B5 use the pure, Worker-compatible `server/analysis-data-contract.mjs`
+module (`ANALYSIS_DATA_CONTRACT_VERSION = "analysis-data-contract-v1"`,
+canonicalization `"sorted-key-json-utf8-v1"`, hash `SHA-256`). Each page carries
+a `dataContract` binding with separate `rawSource` and `canonicalData` SHA-256
+values, scopes and a nullable `synthetic` flag. Raw UTF-8 bytes hashes are never
+accepted as canonical page hashes or vice versa:
+
+- Entity page: `d1_entity_page_raw_bytes_utf8` and
+  `d1_entity_page_canonical_json`; `synthetic=null` because entity rows carry
+  no synthetic marker and source trust stays with the caller/source registry.
+- `view=analysis`: the outer envelope uses
+  `d1_wrapped_b5_page_raw_bytes_utf8` and
+  `d1_wrapped_b2_page_canonical_json`. The embedded B5 response must carry its
+  own valid `b2_export_page_raw_bytes_utf8` /
+  `b2_export_page_canonical_json` binding whose hashes match the wrapped page
+  and `evidence.canonicalPageSha256`.
+
+Missing, wrong-version, wrong-algorithm, wrong-scope, swapped or mismatched
+hashes/contracts are rejected before a page is returned. The canonical page
+hash is computed over the nested B2 page (`body.page.page`), not the outer B5
+envelope. Legacy D2 envelopes without a contract keep their original
+pre-contract verification path; a legacy D1 analysis page with the old
+whole-body hash scope remains `d1_page_hash_mismatch` in D2.
+
 ## Ledger reconciliation
 
 `reconcile(snapshot)` recomputes cash, open cost, marks, realized and unrealized

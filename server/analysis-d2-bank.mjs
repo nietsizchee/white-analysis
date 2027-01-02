@@ -4,6 +4,13 @@ import { mkdir, open, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { FIXTURE_CHAIN, verifyFixtureChain } from "./analysis-d2-fixture-chain.mjs";
 import { parseUtcInstant } from "./analysis-d2-time.mjs";
+import {
+  ANALYSIS_CANONICALIZATION,
+  ANALYSIS_DATA_SCOPE,
+  canonicalJsonSha256,
+  canonicalJsonStringify,
+  validateDataContractBinding,
+} from "./analysis-data-contract.mjs";
 
 export const ANALYSIS_D2_BANK_VERSION = "analysis-d2-bank-v1";
 export const D2_EVIDENCE_CLASS = Object.freeze({ ARCHIVE: "archive", PROSPECTIVE: "prospective" });
@@ -54,16 +61,22 @@ function safeText(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function stable(value) {
-  if (Array.isArray(value)) return value.map(stable);
+export function stableStringify(value) {
+  return canonicalJsonStringify(value);
+}
+
+// Exact pre-contract D2 canonicalization (UTF-16 key order) used only while
+// reading unversioned legacy envelopes, receipts and store records.
+function legacyCanonical(value) {
+  if (Array.isArray(value)) return value.map(legacyCanonical);
   if (isObject(value)) {
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])]));
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, legacyCanonical(value[key])]));
   }
   return value === undefined ? null : value;
 }
 
-export function stableStringify(value) {
-  return JSON.stringify(stable(value));
+function legacyStableStringify(value) {
+  return JSON.stringify(legacyCanonical(value));
 }
 
 export function sha256Hex(value) {
@@ -182,7 +195,69 @@ export function verifyD1Envelope(rawBytes) {
   if (sha256Hex(rawPage) !== suppliedDigest) {
     return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_raw_digest_mismatch", envelope: null };
   }
-  if (sha256Hex(stableStringify(envelope.page)) !== envelope.digest.pageHash) {
+  const hasDataContract = envelope.dataContract !== undefined;
+  let contractVersion = null;
+  let rawScope = null;
+  let canonicalScope = null;
+  let envelopeSynthetic = null;
+  if (hasDataContract) {
+    const canonicalTarget = envelope.view === "analysis" ? envelope.page.page : envelope.page;
+    const canonicalDataSha256 = canonicalJsonSha256(canonicalTarget);
+    const expectedRawScope = envelope.view === "analysis"
+      ? ANALYSIS_DATA_SCOPE.D1_ANALYSIS_RAW
+      : ANALYSIS_DATA_SCOPE.D1_ENTITY_RAW;
+    const expectedCanonicalScope = envelope.view === "analysis"
+      ? ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL
+      : ANALYSIS_DATA_SCOPE.D1_ENTITY_CANONICAL;
+    if (envelope.digest?.canonicalization !== ANALYSIS_CANONICALIZATION) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "data_contract_canonicalization_mismatch", envelope: null };
+    }
+    if (envelope.digest?.pageHash !== canonicalDataSha256) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_page_hash_mismatch", envelope: null };
+    }
+    const contractCheck = validateDataContractBinding(envelope.dataContract, {
+      rawSourceSha256: suppliedDigest,
+      canonicalDataSha256,
+      rawSourceScope: expectedRawScope,
+      canonicalDataScope: expectedCanonicalScope,
+      synthetic: envelope.view === "analysis" ? canonicalTarget?.synthetic === true : null,
+    });
+    if (!contractCheck.ok) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: contractCheck.code, envelope: null };
+    }
+    if (envelope.digest?.dataContractVersion !== envelope.dataContract.version) {
+      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "data_contract_version_mismatch", envelope: null };
+    }
+    if (envelope.view === "analysis") {
+      const nestedContractCheck = validateDataContractBinding(envelope.page.dataContract, {
+        rawSourceSha256: suppliedDigest,
+        canonicalDataSha256,
+        rawSourceScope: ANALYSIS_DATA_SCOPE.B5_PAGE_RAW,
+        canonicalDataScope: ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL,
+        synthetic: canonicalTarget?.synthetic === true,
+      });
+      if (!nestedContractCheck.ok) {
+        return { status: D2_EVIDENCE_STATUS.BLOCKED, code: nestedContractCheck.code, envelope: null };
+      }
+      if (envelope.page.evidence?.canonicalPageSha256 !== canonicalDataSha256) {
+        return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_nested_b5_evidence_mismatch", envelope: null };
+      }
+      if (envelope.page.evidence?.canonicalization !== ANALYSIS_CANONICALIZATION ||
+          envelope.page.evidence?.dataContractVersion !== envelope.page.dataContract.version) {
+        return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_nested_b5_evidence_mismatch", envelope: null };
+      }
+      if (envelope.evidence?.dataContractVersion !== envelope.dataContract.version ||
+          envelope.evidence?.canonicalization !== ANALYSIS_CANONICALIZATION) {
+        return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "data_contract_version_mismatch", envelope: null };
+      }
+    }
+    contractVersion = envelope.dataContract.version;
+    rawScope = envelope.dataContract.rawSource.scope;
+    canonicalScope = envelope.dataContract.canonicalData.scope;
+    envelopeSynthetic = envelope.dataContract.synthetic;
+  } else if (sha256Hex(legacyStableStringify(envelope.page)) !== envelope.digest.pageHash) {
+    // Legacy envelopes (without dataContract) keep their original exact
+    // verification semantics so historical checkpoints stay readable.
     return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "d1_page_hash_mismatch", envelope: null };
   }
   if (envelope.view === "analysis") {
@@ -218,6 +293,10 @@ export function verifyD1Envelope(rawBytes) {
     done: pageInfo.done,
     rows,
     complete: provenComplete,
+    synthetic: envelopeSynthetic === true,
+    dataContractVersion: contractVersion,
+    rawHashScope: rawScope,
+    canonicalHashScope: canonicalScope,
   };
 }
 
@@ -226,7 +305,7 @@ function receiptPayload(receipt) {
     signature,
     ...payload
   } = receipt;
-  return stableStringify(payload);
+  return legacyStableStringify(payload);
 }
 
 function trustedSource(receipt, sources) {
@@ -603,7 +682,9 @@ export function createFileAppendOnlyStore(directory) {
       return lines.map(line => {
         const entry = JSON.parse(line);
         const { entryHash, ...payload } = entry;
-        if (typeof entryHash !== "string" || sha256Hex(stableStringify(payload)) !== entryHash) {
+        if (typeof entryHash !== "string" ||
+            (sha256Hex(stableStringify(payload)) !== entryHash &&
+             sha256Hex(legacyStableStringify(payload)) !== entryHash)) {
           throw Object.assign(new Error("append-only store record checksum mismatch"), { code: "store_record_checksum_mismatch" });
         }
         return entry;
@@ -674,11 +755,17 @@ export function createD2EvidenceBank(options = {}) {
     if (!verifiedReceipt.ok) return { status: D2_EVIDENCE_STATUS.BLOCKED, code: verifiedReceipt.code, rawHash, ...D2_FIXED_POLICY };
     const envelopeResult = verifyD1Envelope(bytes);
     if (!envelopeResult.envelope) return { status: D2_EVIDENCE_STATUS.BLOCKED, code: envelopeResult.code, rawHash, ...D2_FIXED_POLICY };
-    // A fixture chain must never mint a prospective proof, even if misregistered.
-    if (envelopeResult.synthetic && verifiedReceipt.source.synthetic !== true) {
-      return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "fixture_source_required", ...D2_FIXED_POLICY };
+    const isFixtureChain = envelopeResult.envelope?.version === FIXTURE_CHAIN;
+    // A fixture chain or a contract-marked synthetic page must never mint a
+    // prospective proof, even if the source registry mislabels it as real.
+    if (envelopeResult.synthetic === true && verifiedReceipt.source.synthetic !== true) {
+      return {
+        status: D2_EVIDENCE_STATUS.BLOCKED,
+        code: isFixtureChain ? "fixture_source_required" : "synthetic_source_mismatch",
+        ...D2_FIXED_POLICY,
+      };
     }
-    if (envelopeResult.synthetic && (receipt.kind !== D2_EVIDENCE_CLASS.PROSPECTIVE ||
+    if (isFixtureChain && (receipt.kind !== D2_EVIDENCE_CLASS.PROSPECTIVE ||
         receipt.parserVersion !== FIXTURE_CHAIN ||
         verifiedReceipt.sentAtUs > envelopeResult.envelope.acquisition.requestStartedAt * 1000)) {
       return { status: D2_EVIDENCE_STATUS.BLOCKED, code: "fixture_receipt_mismatch", ...D2_FIXED_POLICY };
@@ -771,6 +858,9 @@ export function createD2EvidenceBank(options = {}) {
       rawHash,
       rawPageHash: envelopeResult.rawPageHash,
       d1PageHash: envelopeResult.pageHash,
+      dataContractVersion: envelopeResult.dataContractVersion ?? null,
+      rawHashScope: envelopeResult.rawHashScope ?? null,
+      canonicalHashScope: envelopeResult.canonicalHashScope ?? null,
       pageSequence: envelopeResult.sequence,
       pageDone: envelopeResult.done,
       licenseStatus: receipt.licenseStatus,

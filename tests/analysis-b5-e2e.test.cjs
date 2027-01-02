@@ -265,6 +265,69 @@ test("B5.4 gerçek B2/B4/B5 zinciri çok sayfa export'u doğrular ve tahmini son
   assert.deepEqual(backend.snapshot(), snapshot);
 });
 
+test("B5.4 data contract pages verify, tampered or swapped contracts block, legacy responses stay readable", async t => {
+  const chain = await buildChain(t);
+  const contract = await import("../server/analysis-data-contract.mjs");
+  for (const response of chain.responses) {
+    assert.equal(response.dataContract.version, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+    assert.equal(response.dataContract.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+    assert.equal(response.dataContract.hashAlgorithm, "SHA-256");
+    assert.equal(response.dataContract.rawSource.sha256, response.evidence.rawSha256);
+    assert.equal(response.dataContract.canonicalData.sha256, response.evidence.canonicalPageSha256);
+    assert.equal(response.dataContract.rawSource.scope, contract.ANALYSIS_DATA_SCOPE.B5_PAGE_RAW);
+    assert.equal(response.dataContract.canonicalData.scope, contract.ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL);
+    assert.equal(response.dataContract.synthetic, response.page.synthetic === true);
+    assert.equal(response.evidence.canonicalization, contract.ANALYSIS_CANONICALIZATION);
+    assert.equal(response.evidence.dataContractVersion, contract.ANALYSIS_DATA_CONTRACT_VERSION);
+  }
+  const positive = await makeReader(chain).read({ scope: chain.scope, runAt: chain.runAt });
+  assert.equal(positive.status, "OK", JSON.stringify(positive.issues));
+
+  const contractCases = [
+    ["swapped raw/canonical hash", responses => {
+      const c = responses[0].dataContract;
+      const raw = c.rawSource.sha256;
+      c.rawSource.sha256 = c.canonicalData.sha256;
+      c.canonicalData.sha256 = raw;
+    }, issue => issue.startsWith("data_contract_raw_hash_mismatch")],
+    ["swapped raw/canonical scope", responses => {
+      const c = responses[0].dataContract;
+      const scope = c.rawSource.scope;
+      c.rawSource.scope = c.canonicalData.scope;
+      c.canonicalData.scope = scope;
+    }, issue => issue.startsWith("data_contract_raw_scope_mismatch")],
+    ["wrong version", responses => { responses[0].dataContract.version = "analysis-data-contract-v0"; },
+      issue => issue.startsWith("data_contract_version_mismatch")],
+    ["wrong canonicalization", responses => { responses[0].dataContract.canonicalization = "utf16"; },
+      issue => issue.startsWith("data_contract_canonicalization_mismatch")],
+    ["evidence contract mismatch", responses => { responses[0].evidence.dataContractVersion = "analysis-data-contract-v0"; },
+      issue => issue.startsWith("data_contract_evidence_mismatch")],
+    ["synthetic relabel", responses => { responses[0].dataContract.synthetic = false; },
+      issue => issue.startsWith("data_contract_synthetic_mismatch")],
+  ];
+  for (const [label, mutate, matches] of contractCases) {
+    const responses = clone(chain.responses);
+    mutate(responses);
+    const bundle = await makeReader(chain, { responses }).read({ scope: chain.scope, runAt: chain.runAt });
+    assert.equal(bundle.status, "BLOCKED", label);
+    assert.ok(bundle.issues.some(matches), `${label}: ${JSON.stringify(bundle.issues)}`);
+    assert.equal(bundle.verified, false);
+  }
+
+  const legacyResponses = clone(chain.responses);
+  for (const response of legacyResponses) {
+    delete response.dataContract;
+    delete response.evidence.canonicalization;
+    delete response.evidence.dataContractVersion;
+  }
+  const legacyBundle = await makeReader(chain, { responses: legacyResponses }).read({
+    scope: chain.scope,
+    runAt: chain.runAt,
+  });
+  assert.equal(legacyBundle.status, "OK", JSON.stringify(legacyBundle.issues));
+  assert.equal(legacyBundle.verified, true);
+});
+
 test("B5.4 hash-zinciri eksik/bozuk, geç erişim ve clock sıçraması son checkpoint'i değiştirmez", async t => {
   const chain = await buildChain(t);
   const { store } = makeLoopStore(chain);

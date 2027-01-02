@@ -92,6 +92,13 @@ test("AE missing, reordered, replayed, foreign, future, empty, rehashed or malfo
     list=>list[1].acquisition.acquiredAt++,list=>list[0].evidence.exactSnapshot=true,
     list=>list[0].page.page.synthetic=false,list=>list[0].page.page.analysis_scans=[],
     list=>list[0].rawBytes.bytes+=" ",list=>list[0].digest.pageHash="0".repeat(64),
+    list=>{const d=list[0];d.dataContract.rawSource.sha256=d.dataContract.canonicalData.sha256;},
+    list=>{const d=list[0];d.page.dataContract.canonicalData.sha256="0".repeat(64);},
+    list=>{const d=list[0];d.dataContract.version="analysis-data-contract-v0";},
+    list=>{const d=list[0];delete d.dataContract;},
+    list=>{const d=list[1];delete d.dataContract;},
+    list=>{const d=list[0];delete d.page.dataContract;},
+    list=>{const d=list[0];d.page.evidence.canonicalization="sorted_key_json";},
     list=>{const d=list[0];d.page.page.analysis_scans[0].scan_time=d.watermark+1;
       const raw = JSON.stringify(d.page.page);
       d.rawBytes.bytes=d.page.rawBytes.bytes=raw;
@@ -122,6 +129,106 @@ test("AE D2 missing, changed and misregistered receipts cannot create a proof",a
   assert.equal(signed.status,"ABSTAIN");
   assert.equal(signed.sourceProof,null);
   assert.equal((await store.ingest(bytes,receipt)).duplicate,true);
+});
+
+test("AE multi-page D1/B5 fixture transfers all scans, candidates and followups to D2 and rejects tampering",async()=>{
+  const data = await sample();
+  const {verifyD1Envelope,createD2EvidenceBank} = await import("../server/analysis-d2-bank.mjs");
+  const {mergeAnalysisB2ExportPages} = await import("../server/analysis-b2-export.mjs");
+  const contract = await import("../server/analysis-data-contract.mjs");
+  const fixture = require("./fixtures/b5-e2e.cjs");
+  const dataset = fixture.makeDataset();
+  const batch = JSON.parse(data.bytes);
+  const list = batch.envelopes.map(raw=>JSON.parse(raw));
+  assert.ok(list.length>=2);
+  const checked = verifyD1Envelope(data.bytes);
+  assert.equal(checked.status,"OK",JSON.stringify(checked));
+  assert.equal(checked.complete,true);
+  assert.equal(checked.done,true);
+  assert.equal(checked.bytesText,data.bytes);
+  assert.equal(checked.rawHash,hash(data.bytes));
+  assert.equal(checked.rows.length,list.length);
+  let cursor = null;
+  for (const [i,item] of list.entries()) {
+    const page = item.page.page;
+    assert.equal(page.page,i+1);
+    assert.equal(page.cursor,cursor);
+    assert.equal(item.pacing.cursor,cursor);
+    assert.equal(item.pacing.sequence,i+1);
+    assert.equal(item.pacing.previousPageLinked,i?true:null);
+    assert.equal(page.done,i===list.length-1);
+    assert.ok(page.done ? page.nextCursor===null : typeof page.nextCursor==="string" && page.nextCursor.length>0);
+    assert.equal(item.rawBytes.bytes,item.page.rawBytes.bytes);
+    assert.equal(item.rawBytes.bytes,JSON.stringify(page));
+    assert.equal(item.digest.rawBodySha256,hash(item.rawBytes.bytes));
+    assert.equal(item.digest.pageHash,contract.canonicalJsonSha256(page));
+    assert.notEqual(item.digest.rawBodySha256,item.digest.pageHash);
+    assert.equal(item.page.evidence.rawSha256,item.digest.rawBodySha256);
+    assert.equal(item.page.evidence.canonicalPageSha256,item.digest.pageHash);
+    assert.equal(item.dataContract.rawSource.sha256,item.digest.rawBodySha256);
+    assert.equal(item.dataContract.canonicalData.sha256,item.digest.pageHash);
+    assert.equal(item.page.dataContract.rawSource.sha256,item.digest.rawBodySha256);
+    assert.equal(item.page.dataContract.canonicalData.sha256,item.digest.pageHash);
+    cursor = page.nextCursor;
+  }
+  assert.equal(cursor,null);
+  const merged = mergeAnalysisB2ExportPages(checked.rows.map(row=>row.page));
+  assert.equal(merged.analysis_scans.length,dataset.scans.length);
+  assert.equal(merged.analysis_candidates.length,dataset.candidates.length);
+  assert.equal(merged.analysis_followups.length,dataset.followups.length);
+  assert.deepEqual(new Set(merged.analysis_scans.map(row=>row.scan_key)),new Set(dataset.scans.map(row=>row.scan_key)));
+  assert.deepEqual(new Set(merged.analysis_candidates.map(row=>row.candidate_id)),new Set(dataset.candidates.map(row=>row.candidate_id)));
+  assert.deepEqual(new Set(merged.analysis_followups.map(row=>row.followup_id)),new Set(dataset.followups.map(row=>row.followup_id)));
+
+  const {receipt,trustedSources} = (await source).fixtureReceipt(data.bytes,data.runAt);
+  const bank = createD2EvidenceBank({trustedSources,now:()=>data.runAt});
+  const ingested = await bank.ingest(data.bytes,receipt);
+  assert.equal(ingested.status,"ABSTAIN");
+  assert.equal(ingested.code,"synthetic_fixture_only");
+  assert.equal(ingested.sourceProof,null);
+  assert.equal(ingested.entry.dataContractVersion,"analysis-data-contract-v1");
+  assert.equal(ingested.entry.rawHashScope,"d1_wrapped_b5_page_raw_bytes_utf8");
+  assert.equal(ingested.entry.canonicalHashScope,"d1_wrapped_b2_page_canonical_json");
+  assert.equal(ingested.entry.rawPageHash,checked.rawPageHash);
+  assert.equal(ingested.entry.d1PageHash,checked.pageHash);
+  assert.equal(ingested.entry.sourceIsSynthetic,true);
+  assert.equal(ingested.canTrade,false);
+  assert.equal(ingested.canPromote,false);
+
+  const pack = items=>JSON.stringify({version:batch.version,synthetic:true,scope:batch.scope,envelopes:items.map(item=>JSON.stringify(item))});
+  const rehash = item=>{
+    const page = item.page.page;
+    const raw = JSON.stringify(page);
+    const rawHash = hash(raw);
+    const pageHash = contract.canonicalJsonSha256(page);
+    item.rawBytes.bytes = item.page.rawBytes.bytes = raw;
+    item.digest.rawBodySha256 = rawHash;
+    item.digest.pageHash = pageHash;
+    item.dataContract.rawSource.sha256 = rawHash;
+    item.dataContract.canonicalData.sha256 = pageHash;
+    item.page.evidence.rawSha256 = rawHash;
+    item.page.evidence.canonicalPageSha256 = pageHash;
+    item.page.dataContract.rawSource.sha256 = rawHash;
+    item.page.dataContract.canonicalData.sha256 = pageHash;
+    return item;
+  };
+  const cases = [
+    ["missing terminal page",items=>items.slice(0,-1)],
+    ["out-of-order pages",items=>[items[1],items[0],...items.slice(2)]],
+    ["cursor chain mismatch",items=>{items[1].page.page.cursor="forged";return items.map(rehash);}],
+    ["altered cutoff",items=>{items[1].page.page.startedAt+=1;return items.map(rehash);}],
+    ["wrong hash scope",items=>{const c=items[0].dataContract;const s=c.rawSource.scope;c.rawSource.scope=c.canonicalData.scope;c.canonicalData.scope=s;return items;}],
+    ["synthetic relabel",items=>{items[0].page.page.synthetic=false;return items.map(rehash);}],
+  ];
+  for (const [label,mutate] of cases) {
+    const items = mutate(JSON.parse(JSON.stringify(list)));
+    const result = verifyD1Envelope(pack(items));
+    assert.equal(result.status,"BLOCKED",label);
+    assert.equal(result.complete,undefined,label);
+  }
+  const nonSynthetic = JSON.parse(data.bytes);
+  nonSynthetic.synthetic = false;
+  assert.equal(verifyD1Envelope(JSON.stringify(nonSynthetic)).status,"BLOCKED");
 });
 
 test("AE 50 USDT fee inclusive, position 20/21, 1M volume and missing fee",async()=>{
@@ -192,7 +299,7 @@ test("AE pinned E3 build and VM Worker graph have no SQLite or new route in the 
   assert.equal(hash(artifact),"535286320521d7c642f0cb34713416467e53675e58c12348243ad159fcb022cb");
   const result = spawnSync(process.execPath,["--experimental-vm-modules","integration/akelma/check-worker.mjs"],{encoding:"utf8"});
   assert.equal(result.status,0,result.stderr);
-  assert.equal(JSON.parse(result.stdout).modules,4);
+  assert.equal(JSON.parse(result.stdout).modules,5);
 });
 
 test("AE preserves E3 hourly decisions, fees, history, risk, cron, routes, DB writes and fast shadow before/after preview",async t=>{
@@ -223,12 +330,42 @@ test("AE direct legacy D1 analysis page stays untrusted and does not become a fi
   const {verifyD1Envelope} = await import("../server/analysis-d2-bank.mjs");
   const packet = JSON.parse(bytes);
   const first = packet.envelopes[0];
-  assert.equal(verifyD1Envelope(first).code,"d1_page_hash_mismatch");
+  // The contract-marked D1 analysis envelope now verifies its hash against
+  // the nested B2 page, but a single analysis page is still not row evidence.
+  const direct = verifyD1Envelope(first);
+  assert.equal(direct.status,"BLOCKED");
+  assert.equal(direct.code,"d1_rows_missing");
+  // Unversioned legacy envelopes keep the original whole-body hash path and
+  // therefore keep failing with the historical mismatch code.
+  const legacy = JSON.parse(first);
+  delete legacy.dataContract;
+  assert.equal(verifyD1Envelope(JSON.stringify(legacy)).code,"d1_page_hash_mismatch");
   const checked = verifyD1Envelope(bytes);
   assert.equal(checked.synthetic,true);
+  assert.equal(checked.dataContractVersion,"analysis-data-contract-v1");
   assert.equal(checked.rows.length,packet.envelopes.length);
   assert.deepEqual(checked.rows,packet.envelopes.map(raw=>JSON.parse(raw).page));
   assert.equal(checked.rows.some(row=>row.view==="fills"),false);
+  // Legacy fixture batches without any contract fields remain readable.
+  const legacyPacket = JSON.parse(bytes);
+  legacyPacket.envelopes = legacyPacket.envelopes.map(raw=>{
+    const item = JSON.parse(raw);
+    delete item.dataContract;
+    delete item.digest.canonicalization;
+    delete item.digest.dataContractVersion;
+    delete item.digest.hashScope;
+    delete item.evidence.canonicalization;
+    delete item.evidence.dataContractVersion;
+    delete item.evidence.hashScope;
+    delete item.page.dataContract;
+    delete item.page.evidence.canonicalization;
+    delete item.page.evidence.dataContractVersion;
+    return JSON.stringify(item);
+  });
+  const legacyChecked = verifyD1Envelope(JSON.stringify(legacyPacket));
+  assert.equal(legacyChecked.status,"OK",JSON.stringify(legacyChecked));
+  assert.equal(legacyChecked.dataContractVersion,null);
+  assert.equal(legacyChecked.rows.length,legacyPacket.envelopes.length);
 });
 
 test("AE HTML responsive contract (static only) covers 360, 390, 768 and 1280", async()=>{
@@ -251,7 +388,8 @@ test("AE HTML responsive contract (static only) covers 360, 390, 768 and 1280", 
 test("AE entrypoint inventory pins the Worker boundary and keeps data stores outside it",async()=>{
   const rows = await (await import("../integration/akelma/inventory.mjs")).inventory();
   assert.deepEqual(rows.filter(r=>r.workerGraph).map(r=>r.path),
-    ["server/analysis-b2-export.mjs","server/analysis-b5-export-route.mjs","server/analysis-d1-readonly.mjs"]);
+    ["server/analysis-b2-export.mjs","server/analysis-b5-export-route.mjs","server/analysis-d1-readonly.mjs",
+     "server/analysis-data-contract.mjs"]);
   for (const row of rows) {
     assert.equal(row.sha256,hash(readFileSync(row.path)));
     if (row.workerGraph) assert.deepEqual(row.nodeBuiltins,[]);

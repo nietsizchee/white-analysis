@@ -357,6 +357,16 @@ test("B5.2 sayfali export, cursor-scope-watermark zinciri, raw byte ve acquisiti
     assert.equal(body.evidence.snapshotGuarantee, "none");
     assert.equal(body.evidence.rawSha256, sha256(body.rawBytes.bytes));
     assert.equal(body.rawBytes.bytes, JSON.stringify(body.page));
+    assert.equal(body.dataContract.version, "analysis-data-contract-v1");
+    assert.equal(body.dataContract.canonicalization, "sorted-key-json-utf8-v1");
+    assert.equal(body.dataContract.hashAlgorithm, "SHA-256");
+    assert.equal(body.dataContract.rawSource.sha256, body.evidence.rawSha256);
+    assert.equal(body.dataContract.rawSource.scope, "b2_export_page_raw_bytes_utf8");
+    assert.equal(body.dataContract.canonicalData.sha256, body.evidence.canonicalPageSha256);
+    assert.equal(body.dataContract.canonicalData.scope, "b2_export_page_canonical_json");
+    assert.equal(body.dataContract.synthetic, body.page.synthetic === true);
+    assert.equal(body.evidence.canonicalization, "sorted-key-json-utf8-v1");
+    assert.equal(body.evidence.dataContractVersion, "analysis-data-contract-v1");
     assert.equal(body.evidence.pageChain.page, body.page.page);
     assert.equal(body.evidence.pageChain.cursor, body.page.cursor);
     assert.equal(body.evidence.pageChain.nextCursor, body.page.nextCursor);

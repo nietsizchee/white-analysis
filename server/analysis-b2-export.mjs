@@ -1,10 +1,14 @@
+import {
+  canonicalJsonStringify,
+  compareUtf8Bytes,
+} from "./analysis-data-contract.mjs";
+
 export const ANALYSIS_B2_EXPORT_VERSION = "analysis-b2-export-v1";
 export const ANALYSIS_B2_DEFAULT_LIMIT = 100;
 export const ANALYSIS_B2_MAX_LIMIT = 500;
 export const ANALYSIS_B2_MAX_PAGES = 10_000;
 export const ANALYSIS_B2_MAX_JOURNAL_ROWS = 1_000;
 
-const TEXT_ENCODER = new TextEncoder();
 const TABLE_ORDER = ["scans", "candidates", "followups"];
 const TABLES = Object.freeze({
   scans: Object.freeze({
@@ -94,23 +98,11 @@ function text(value) {
 }
 
 function compareText(left, right) {
-  const leftBytes = TEXT_ENCODER.encode(String(left));
-  const rightBytes = TEXT_ENCODER.encode(String(right));
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    if (leftBytes[index] !== rightBytes[index]) return leftBytes[index] < rightBytes[index] ? -1 : 1;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
-function stableValue(value) {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (isObject(value)) return Object.fromEntries(Object.keys(value).sort().map(key => [key, stableValue(value[key])]));
-  return value === undefined ? null : value;
+  return compareUtf8Bytes(left, right);
 }
 
 function stableStringify(value) {
-  return JSON.stringify(stableValue(value));
+  return canonicalJsonStringify(value);
 }
 
 function cloneJson(value, code = "invalid_json_value") {

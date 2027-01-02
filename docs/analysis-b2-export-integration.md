@@ -28,6 +28,7 @@ const b1Input = mergeAnalysisB2ExportPages(pages);
 - Export başlangıcındaki `MAX(analysis_scans.scan_time)` watermark'ından yeni olan taramalar sonraki export'a bırakılır.
 - Cursor scope, watermark, limit veya checksum uyuşmazlığı reddedilir. Sayfa atlama, tekrar ve cursor döngüsü tam export sırasında hata üretir.
 - Birleştirme, aynı primary key'in birebir tekrarını dedup eder; farklı içerikle tekrarını conflict olarak reddeder.
+- Sayfa sıralaması/kanonik JSON üretimi ortak `server/analysis-data-contract.mjs` yardımcılarını (`compareUtf8Bytes`, `canonicalJsonStringify`) kullanır; D1, B5 ve D2 aynı `sorted-key-json-utf8-v1` deterministik sıralamayı paylaşır.
 
 ## Zaman tutarlılığı
 

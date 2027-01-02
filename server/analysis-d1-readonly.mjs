@@ -17,6 +17,17 @@
 // enabled by the caller.
 
 import { handleAnalysisB5ExportRequest } from "./analysis-b5-export-route.mjs";
+import {
+  ANALYSIS_CANONICALIZATION,
+  ANALYSIS_DATA_CONTRACT_VERSION,
+  ANALYSIS_DATA_SCOPE,
+  canonicalJsonSha256,
+  canonicalJsonStringify,
+  compareUtf8Bytes,
+  createDataContractBinding,
+  sha256TextHex,
+  validateDataContractBinding,
+} from "./analysis-data-contract.mjs";
 
 export const ANALYSIS_D1_READONLY_VERSION = "analysis-d1-readonly-v1";
 
@@ -98,7 +109,6 @@ const ENTITY_VIEWS = new Set(Object.keys(D1_ENTITY_SCHEMA));
 const ALLOWED_QUERY = new Set(["view", "experiment_id", "collection_period", "limit", "cursor"]);
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?key|secret|token|password|private[_-]?key|authorization|authentication|cookie|account(?:[_-]?id)?|portfolio|workspace|testnet|archive|auth|email|phone)/i;
 const PSEUDONYMIZED_KEY = /(^|_)id$/;
-const TEXT_ENCODER = new TextEncoder();
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -122,30 +132,15 @@ function safeInteger(value) {
 }
 
 function compareText(left, right) {
-  const leftBytes = TEXT_ENCODER.encode(String(left));
-  const rightBytes = TEXT_ENCODER.encode(String(right));
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    if (leftBytes[index] !== rightBytes[index]) return leftBytes[index] < rightBytes[index] ? -1 : 1;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
-function stableValue(value) {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (isObject(value)) {
-    return Object.fromEntries(Object.keys(value).sort(compareText).map(key => [key, stableValue(value[key])]));
-  }
-  return value === undefined ? null : value;
+  return compareUtf8Bytes(left, right);
 }
 
 function stableStringify(value) {
-  return JSON.stringify(stableValue(value));
+  return canonicalJsonStringify(value);
 }
 
 async function sha256Hex(input) {
-  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(input));
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  return sha256TextHex(input);
 }
 
 // Deterministic, synchronous cursor checksum; same shape as the B2 protocol.
@@ -808,8 +803,15 @@ async function handleEntityView(options, parsed) {
     rows,
   };
   const rawBody = JSON.stringify(innerPage);
-  const rawBodySha256 = await sha256Hex(rawBody);
-  const pageHash = await sha256Hex(stableStringify(innerPage));
+  const rawBodySha256 = sha256TextHex(rawBody);
+  const pageHash = canonicalJsonSha256(innerPage);
+  const dataContract = createDataContractBinding({
+    rawSourceSha256: rawBodySha256,
+    canonicalDataSha256: pageHash,
+    rawSourceScope: ANALYSIS_DATA_SCOPE.D1_ENTITY_RAW,
+    canonicalDataScope: ANALYSIS_DATA_SCOPE.D1_ENTITY_CANONICAL,
+    synthetic: null,
+  });
   const statement = isObject(read.statement) ? read.statement : null;
 
   const body = {
@@ -820,6 +822,7 @@ async function handleEntityView(options, parsed) {
     view,
     scope,
     watermark,
+    dataContract,
     acquisition: {
       requestStartedAt,
       startedAt,
@@ -853,7 +856,8 @@ async function handleEntityView(options, parsed) {
       rawBodySha256,
       pageHash,
       rawBytesEncoding: "utf8",
-      canonicalization: "sorted_key_json",
+      canonicalization: ANALYSIS_CANONICALIZATION,
+      dataContractVersion: ANALYSIS_DATA_CONTRACT_VERSION,
     },
     source: {
       kind: binding,
@@ -936,11 +940,40 @@ async function handleAnalysisView(request, options, parsed) {
     return errorResponse(502, "b5_body_invalid");
   }
   const rawPageText = body.rawBytes.bytes;
-  const recomputed = await sha256Hex(rawPageText);
+  const recomputed = sha256TextHex(rawPageText);
   if (typeof body.evidence.rawSha256 !== "string" || body.evidence.rawSha256 !== recomputed) {
     return errorResponse(409, "digest_mismatch", { body: { digestMismatch: true, source: "b5_export_handler" } });
   }
-  const pageHash = await sha256Hex(stableStringify(body.page));
+  const pageHash = canonicalJsonSha256(body.page);
+  if (typeof body.evidence.canonicalPageSha256 !== "string" || body.evidence.canonicalPageSha256 !== pageHash) {
+    return errorResponse(409, "digest_mismatch", { body: { digestMismatch: true, source: "b5_export_handler", hashScope: "canonical_b2_page" } });
+  }
+  const nestedContract = validateDataContractBinding(body.dataContract, {
+    rawSourceSha256: recomputed,
+    canonicalDataSha256: pageHash,
+    rawSourceScope: ANALYSIS_DATA_SCOPE.B5_PAGE_RAW,
+    canonicalDataScope: ANALYSIS_DATA_SCOPE.B5_PAGE_CANONICAL,
+    synthetic: body.page.synthetic === true,
+  });
+  if (!nestedContract.ok) {
+    return errorResponse(409, "digest_mismatch", {
+      body: {
+        digestMismatch: true,
+        source: "b5_export_handler",
+        dataContractCode: nestedContract.code,
+      },
+    });
+  }
+  if (body.evidence?.canonicalization !== ANALYSIS_CANONICALIZATION ||
+      body.evidence?.dataContractVersion !== body.dataContract.version) {
+    return errorResponse(409, "digest_mismatch", {
+      body: {
+        digestMismatch: true,
+        source: "b5_export_handler",
+        dataContractCode: "data_contract_evidence_mismatch",
+      },
+    });
+  }
   const sequence = safeInteger(body.page.page);
   const startedAt = safeInteger(body.acquisition?.exportStartedAt) ?? safeInteger(body.page.startedAt);
   const acquiredAt = safeInteger(body.acquisition?.pageAcquiredAt);
@@ -962,6 +995,13 @@ async function handleAnalysisView(request, options, parsed) {
   }
 
   const scope = { experimentId: parsed.experimentId, collectionPeriod: parsed.collectionPeriod };
+  const dataContract = createDataContractBinding({
+    rawSourceSha256: recomputed,
+    canonicalDataSha256: pageHash,
+    rawSourceScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_RAW,
+    canonicalDataScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL,
+    synthetic: body.page.synthetic === true,
+  });
   const envelope = {
     version: ANALYSIS_D1_READONLY_VERSION,
     status: D1_STATUS.OK,
@@ -970,6 +1010,7 @@ async function handleAnalysisView(request, options, parsed) {
     view: D1_VIEW.ANALYSIS,
     scope,
     watermark: body.page.scanWatermark ?? null,
+    dataContract,
     acquisition: {
       requestStartedAt,
       startedAt,
@@ -1000,7 +1041,9 @@ async function handleAnalysisView(request, options, parsed) {
       rawBodySha256: recomputed,
       pageHash,
       rawBytesEncoding: "utf8",
-      canonicalization: "sorted_key_json",
+      canonicalization: ANALYSIS_CANONICALIZATION,
+      dataContractVersion: ANALYSIS_DATA_CONTRACT_VERSION,
+      hashScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL,
       matchesB5Evidence: true,
     },
     source: {
@@ -1022,6 +1065,9 @@ async function handleAnalysisView(request, options, parsed) {
       prospectiveEvidence: false,
       historicalRecordsAreNotProspective: true,
       b5PageUnmodified: true,
+      canonicalization: ANALYSIS_CANONICALIZATION,
+      dataContractVersion: ANALYSIS_DATA_CONTRACT_VERSION,
+      hashScope: ANALYSIS_DATA_SCOPE.D1_ANALYSIS_CANONICAL,
     },
     limitations: [
       "view=analysis mevcut B5.2 handler'ını yeniden kullanır; ham sayfa ve eski protokol değiştirilmez.",
